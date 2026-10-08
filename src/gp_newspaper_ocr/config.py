@@ -5,8 +5,8 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
-# .env 파일이 존재하는 경우 자동 로드
-load_dotenv()
+# .env 파일이 존재하는 경우 자동 로드 (시스템 환경변수 우선 덮어쓰기)
+load_dotenv(override=True)
 
 
 class Settings(BaseModel):

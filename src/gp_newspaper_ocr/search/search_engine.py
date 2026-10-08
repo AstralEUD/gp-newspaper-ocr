@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sqlite3
 import json
 from pathlib import Path
@@ -95,9 +96,17 @@ class ArticleSearchEngine:
         if not query:
             return []
 
-        # 한국어 조사(은/는/이/가/을/를 등) 결합을 포괄할 수 있도록 프리픽스(*) 검색 적용
-        clean_q = query.replace('"', '').replace("'", "").strip()
-        safe_query = f'"{clean_q}"*'
+        # 쿼리 파싱: 큰따옴표 감싼 구문은 원문 검색, 띄어쓰기된 개별 단어들은 prefix(*) AND 검색
+        raw_q = query.strip()
+        if raw_q.startswith('"') and raw_q.endswith('"') and len(raw_q) > 2:
+            exact_phrase = raw_q[1:-1].replace('"', '').strip()
+            safe_query = f'"{exact_phrase}"'
+        else:
+            tokens = [re.sub(r'[^\w가-힣]', '', t) for t in raw_q.split()]
+            tokens = [t for t in tokens if t]
+            if not tokens:
+                return []
+            safe_query = " AND ".join(f'"{t}"*' for t in tokens)
 
         with self._get_connection() as conn:
             sql = """
@@ -126,18 +135,30 @@ class ArticleSearchEngine:
                 rows = conn.execute(sql, params).fetchall()
                 return [dict(r) for r in rows]
             except sqlite3.OperationalError:
-                # 쿼리 오류 시 단순 LIKE 폴백
+                # 쿼리 오류 시 단순 LIKE 폴백 (카테고리/연도 필터 유지)
                 fallback_sql = """
                     SELECT 
                         article_id, issue_date, issue_number, page_num, masthead,
                         category, headline, subtitle, byline, output_dir,
                         body_text AS highlight_snippet, 0 AS rank
                     FROM articles_fts
-                    WHERE headline LIKE ? OR body_text LIKE ?
-                    LIMIT ?
+                    WHERE (headline LIKE ? OR body_text LIKE ?)
                 """
                 like_term = f"%{query}%"
-                rows = conn.execute(fallback_sql, (like_term, like_term, limit)).fetchall()
+                fallback_params: List[Any] = [like_term, like_term]
+
+                if category and category != "전체":
+                    fallback_sql += " AND category = ?"
+                    fallback_params.append(category)
+
+                if year and year != "전체":
+                    fallback_sql += " AND issue_date LIKE ?"
+                    fallback_params.append(f"{year}%")
+
+                fallback_sql += " LIMIT ?"
+                fallback_params.append(limit)
+
+                rows = conn.execute(fallback_sql, fallback_params).fetchall()
                 results = []
                 for r in rows:
                     d = dict(r)

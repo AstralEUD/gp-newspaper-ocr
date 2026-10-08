@@ -89,7 +89,11 @@ class BatchOrchestrator:
                     if file_path.suffix.lower() == ".pdf":
                         import pypdfium2 as pdfium
                         doc = pdfium.PdfDocument(str(file_path))
-                        image = doc[0].render(scale=3.0).to_pil()
+                        try:
+                            pdf_idx = (task.page_num - 1) if (task.page_num and 1 <= task.page_num <= len(doc)) else 0
+                            image = doc[pdf_idx].render(scale=3.0).to_pil()
+                        finally:
+                            doc.close()
                     else:
                         image = Image.open(file_path)
 

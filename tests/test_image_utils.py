@@ -142,6 +142,10 @@ def test_render_overlay_and_save_page_assets(tmp_path: Path):
     assert "발행 호수     : 제124호" in content
     assert "신문 제호     : 대학신문" in content
 
+    # 기사 레이아웃 클립 이미지 생성 검증
+    article_img_files = list((out_dir / "articles").glob("*.jpg"))
+    assert len(article_img_files) >= 1
+
     # ZIP 압축 생성 테스트
     from gp_newspaper_ocr.extractor.image_utils import create_page_zip
     zip_path = create_page_zip(out_dir)

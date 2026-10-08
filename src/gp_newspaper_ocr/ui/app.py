@@ -129,6 +129,22 @@ def get_cached_scan(target_dir: Path, force_refresh: bool = False) -> FolderScan
     return st.session_state[key]
 
 
+def load_page_image_safe(file_path: Union[str, Path], page_num: Optional[int] = None) -> Image.Image:
+    """PDF 또는 이미지 지면 파일을 안전하게 PIL Image로 로드합니다."""
+    p = Path(file_path)
+    if not p.exists():
+        return Image.new("RGB", (1200, 1600), (255, 255, 255))
+    if p.suffix.lower() == ".pdf":
+        import pypdfium2 as pdfium
+        doc = pdfium.PdfDocument(str(p))
+        try:
+            target_idx = (page_num - 1) if (page_num and 1 <= page_num <= len(doc)) else 0
+            return doc[target_idx].render(scale=3.0).to_pil()
+        finally:
+            doc.close()
+    return Image.open(p)
+
+
 # -----------------------------------------------------------------------------
 # 3. 사이드바 브랜딩 및 시스템 관리
 # -----------------------------------------------------------------------------
@@ -700,6 +716,9 @@ with tab_batch:
         unsafe_allow_html=True,
     )
 
+    if "batch_toast" in st.session_state:
+        st.success(st.session_state.pop("batch_toast"))
+
     stats = db.get_stats()
     tot = stats["total"]
     comp = stats["completed"]
@@ -783,7 +802,11 @@ with tab_batch:
 
             progress_placeholder.progress(1.0, text=f"✅ 배치 완료: 총 {batch_res.get('total', 0)}건 중 {batch_res.get('success', 0)}건 성공")
             status_text_placeholder.empty()
-            st.success(
+            st.toast(
+                f"🎉 배치 처리 완료! (성공: {batch_res.get('success', 0)}/{batch_res.get('total', 0)}건)",
+                icon="✅",
+            )
+            st.session_state["batch_toast"] = (
                 f"배치 처리가 모두 완료되었어요! (성공: {batch_res.get('success', 0)}/{batch_res.get('total', 0)}건, "
                 f"연계 기사 {batch_res.get('merged_stories', 0)}건 자동 병합됨)"
             )
@@ -1006,7 +1029,7 @@ with tab_qa:
                                 json.dump(meta_d, f, ensure_ascii=False, indent=2)
 
                             up_page = PageLayoutResult.model_validate(meta_d)
-                            save_page_assets(Image.open(curr_t.file_path), up_page, out_dir)
+                            save_page_assets(load_page_image_safe(curr_t.file_path, curr_t.page_num), up_page, out_dir)
                             search_engine.index_page_articles(up_page, out_dir)
                             st.success("수정 사항(한자 독음 자동 병기 포함)이 검색 색인에 안전하게 저장되었어요!")
 
@@ -1063,7 +1086,7 @@ with tab_qa:
 
                                     with open(meta_p, "w", encoding="utf-8") as f:
                                         f.write(up_page_obj.model_dump_json(indent=2))
-                                    save_page_assets(Image.open(curr_t.file_path), up_page_obj, out_dir)
+                                    save_page_assets(load_page_image_safe(curr_t.file_path, curr_t.page_num), up_page_obj, out_dir)
                                     search_engine.index_page_articles(up_page_obj, out_dir)
                                     st.success(f"일괄 교열이 완료되었어요! 총 {v_summary.total_articles}개 기사 중 {v_summary.corrected_articles_count}개 기사에서 {v_summary.total_corrections}건이 수정되었어요.")
                                     st.rerun()
@@ -1077,7 +1100,7 @@ with tab_qa:
                                 annotated_page = annotate_page_hanja(page_obj)
                                 with open(meta_p, "w", encoding="utf-8") as f:
                                     f.write(annotated_page.model_dump_json(indent=2))
-                                save_page_assets(Image.open(curr_t.file_path), annotated_page, out_dir)
+                                save_page_assets(load_page_image_safe(curr_t.file_path, curr_t.page_num), annotated_page, out_dir)
                                 search_engine.index_page_articles(annotated_page, out_dir)
                                 st.success("지면 내 모든 기사의 한자에 한글 독음이 텍스트 자체에 안전하게 병기되었어요!")
                                 st.rerun()

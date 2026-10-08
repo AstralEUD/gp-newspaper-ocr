@@ -55,8 +55,8 @@ class GeminiVisionEngine:
 
     # 고밀도 신문 이미지 분석을 고려한 HTTP 타임아웃 (180초 = 180,000ms)
     DEFAULT_TIMEOUT_MS = 180000
-    # API 전송 시 안정적인 처리를 위한 최대 해상도 상한 (가로/세로 최대 3200px)
-    MAX_IMAGE_DIMENSION = 3200
+    # API 전송 시 안정적인 처리를 위한 최대 해상도 상한 (가로/세로 최대 4096px - 고밀도 한자 판독성 보존)
+    MAX_IMAGE_DIMENSION = 4096
 
     def __init__(
         self,
@@ -346,5 +346,17 @@ class GeminiVisionEngine:
 
         raw_text = response.text or ""
         cleaned_json = self._clean_json_text(raw_text)
-        return PageLayoutResult.model_validate_json(cleaned_json)
+
+        try:
+            return PageLayoutResult.model_validate_json(cleaned_json)
+        except Exception as e:
+            try:
+                parsed_dict = json.loads(cleaned_json)
+                return PageLayoutResult.model_validate(parsed_dict)
+            except Exception:
+                raise ValueError(
+                    f"Gemini 비동기 응답을 PageLayoutResult 스키마로 변환하는데 실패했습니다.\n"
+                    f"원인: {e}\n"
+                    f"원본 응답 앞 500자: {raw_text[:500]}"
+                )
 

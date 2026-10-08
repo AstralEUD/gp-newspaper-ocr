@@ -375,6 +375,22 @@ def save_page_assets(
 
         saved_files.extend([article_txt_sub.name, legacy_txt.name])
 
+        # 3.3 기사 지면 원본 클립 이미지 크롭 저장 (아카이브 대조 검수용)
+        if art.layout_segments:
+            try:
+                min_ymin = min(seg.box.ymin for seg in art.layout_segments)
+                max_ymax = max(seg.box.ymax for seg in art.layout_segments)
+                min_xmin = min(seg.box.xmin for seg in art.layout_segments)
+                max_xmax = max(seg.box.xmax for seg in art.layout_segments)
+                if max_ymax > min_ymin and max_xmax > min_xmin:
+                    art_box = Box(ymin=min_ymin, xmin=min_xmin, ymax=max_ymax, xmax=max_xmax)
+                    cropped_art = crop_rectangle(image, art_box, padding_ratio=0.01)
+                    art_img_path = articles_dir / f"{idx:02d}_{art.id}_{safe_hl}.jpg"
+                    cropped_art.convert("RGB").save(art_img_path, format="JPEG", quality=90)
+                    saved_files.append(art_img_path.name)
+            except Exception:
+                pass
+
     # 4. 시각 자산 크롭 저장 (CMS 미디어 충돌 방지용 전역 고유 파일명 포함)
     clean_date = (page_result.issue_date or "unknown_date").replace(".", "-").replace("/", "-")
     p_num = f"p{page_result.page_num:02d}" if page_result.page_num else "p01"

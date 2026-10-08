@@ -59,3 +59,13 @@ def test_fts5_article_search(tmp_path: Path):
     results_filter = engine.search("등록", category="공고")
     assert len(results_filter) == 1
     assert results_filter[0]["category"] == "공고"
+
+    # 4. 연도 필터 검색
+    results_year = engine.search("민주", year="1987")
+    assert len(results_year) == 1
+    results_year_empty = engine.search("민주", year="1999")
+    assert len(results_year_empty) == 0
+
+    # 5. 다중 어절 검색
+    results_multi = engine.search("민주항쟁 특별")
+    assert len(results_multi) >= 1
