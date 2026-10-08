@@ -75,6 +75,7 @@ class TaskRecord(BaseModel):
     retry_count: int = 0
     error_message: Optional[str] = None
     review_notes: Optional[str] = None
+    file_hash: Optional[str] = None
     created_at: str
     updated_at: str
     output_dir: Optional[str] = None
@@ -115,10 +116,12 @@ class CheckpointDatabase:
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_status ON page_tasks(status)")
 
-            # 마이그레이션: review_notes 컬럼 추가 (기존 DB 호환)
+            # 마이그레이션: review_notes 및 file_hash 컬럼 추가 (기존 DB 호환)
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(page_tasks)").fetchall()}
             if "review_notes" not in cols:
                 conn.execute("ALTER TABLE page_tasks ADD COLUMN review_notes TEXT")
+            if "file_hash" not in cols:
+                conn.execute("ALTER TABLE page_tasks ADD COLUMN file_hash TEXT")
 
             # API 사용량(토큰) 기록 테이블
             conn.execute("""
@@ -138,25 +141,58 @@ class CheckpointDatabase:
     # ------------------------------------------------------------------
     # 작업 등록 / 조회
     # ------------------------------------------------------------------
-    def register_files(self, file_paths: List[Path]) -> int:
-        """새로운 이미지 파일 목록을 pending 상태로 등록합니다 (이미 등록된 task_id는 무시)."""
+    def register_files(self, file_paths: List[Path], auto_dedup: bool = True) -> int:
+        """새로운 이미지 파일 목록을 pending 상태로 등록합니다.
+        
+        - 이미 등록된 task_id, 동일 file_path, 동일 file_hash를 자동 감지하여 중복 등록 방지.
+        - auto_dedup=True 시 등록 후 중복 대기 큐 자동 정리를 수행합니다.
+        """
+        from gp_newspaper_ocr.orchestrator.scanner import compute_fast_file_hash
+
         now = _now()
         inserted_count = 0
         with self._get_connection() as conn:
+            existing_rows = conn.execute("SELECT file_path, file_hash, task_id FROM page_tasks").fetchall()
+            existing_paths = {str(Path(r["file_path"]).resolve()).lower() for r in existing_rows if r["file_path"]}
+            existing_hashes = {r["file_hash"] for r in existing_rows if r["file_hash"]}
+            existing_tids = {r["task_id"] for r in existing_rows if r["task_id"]}
+
             for p in file_paths:
                 p = Path(p)
+                if not p.exists() or not p.is_file():
+                    continue
+
+                norm_p = str(p.resolve()).lower()
+                tid = make_task_id(p)
+                if norm_p in existing_paths or tid in existing_tids:
+                    continue
+
+                f_hash = compute_fast_file_hash(p)
+                if f_hash and f_hash in existing_hashes:
+                    # 동일한 내용(해시)의 파일이 이미 존재하므로 중복 등록 방지
+                    continue
+
                 hints = parse_path_hints(p)
                 cursor = conn.execute(
                     """
                     INSERT OR IGNORE INTO page_tasks
-                    (task_id, file_path, issue_date, page_num, status, retry_count, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+                    (task_id, file_path, file_hash, issue_date, page_num, status, retry_count, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)
                     """,
-                    (make_task_id(p), str(p.resolve()), hints.issue_date, hints.page_num, now, now),
+                    (tid, str(p.resolve()), f_hash, hints.issue_date, hints.page_num, now, now),
                 )
                 if cursor.rowcount > 0:
                     inserted_count += 1
+                    existing_paths.add(norm_p)
+                    existing_tids.add(tid)
+                    if f_hash:
+                        existing_hashes.add(f_hash)
+
             conn.commit()
+
+        if auto_dedup and inserted_count > 0:
+            self.deduplicate_tasks()
+
         return inserted_count
 
     def ensure_task(self, file_path: Path) -> str:
@@ -303,6 +339,104 @@ class CheckpointDatabase:
             )
             conn.commit()
             return cursor.rowcount
+
+    def get_task_by_id(self, task_id: str) -> Optional[TaskRecord]:
+        """특정 task_id에 해당하는 작업 기록을 조회합니다."""
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT * FROM page_tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return TaskRecord(**dict(row)) if row else None
+
+    def remove_tasks(self, task_ids: List[str]) -> int:
+        """지정된 task_id 목록을 데이터베이스에서 삭제합니다."""
+        if not task_ids:
+            return 0
+        placeholders = ",".join("?" for _ in task_ids)
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                f"DELETE FROM page_tasks WHERE task_id IN ({placeholders})",
+                tuple(task_ids),
+            )
+            conn.commit()
+            return cursor.rowcount
+
+    def deduplicate_tasks(self) -> Dict[str, int]:
+        """
+        작업 큐(page_tasks) 내의 중복 작업을 자동으로 탐지하고 정리합니다.
+        1) 동일한 file_path를 가진 중복 pending 작업 제거
+        2) 동일한 file_hash를 가진 파일이 이미 completed/needs_review인 경우 pending 삭제
+        3) 동일한 file_hash를 가진 복수의 pending 작업 중 최초 1건만 보존
+        4) 동일한 (issue_date, page_num)에 대해 이미 완료/검수대기된 지면이 있을 경우 중복 pending 제거
+        5) 동일한 (issue_date, page_num)을 가진 복수의 pending 작업 중 최초 1건만 남기고 제거
+        """
+        deleted_count = 0
+        with self._get_connection() as conn:
+            # 1. 동일 file_path 중복 (가장 먼저 등록된 작업 1건만 남기고 나머지 pending 삭제)
+            cursor = conn.execute("""
+                DELETE FROM page_tasks
+                WHERE status = 'pending' AND rowid NOT IN (
+                    SELECT MIN(rowid) FROM page_tasks GROUP BY file_path
+                )
+            """)
+            deleted_count += cursor.rowcount
+
+            # 2. 동일 file_hash 중복: 이미 completed/needs_review가 있으면 pending 삭제
+            cursor = conn.execute("""
+                DELETE FROM page_tasks
+                WHERE status = 'pending'
+                  AND file_hash IS NOT NULL AND file_hash != ''
+                  AND EXISTS (
+                      SELECT 1 FROM page_tasks t2
+                      WHERE t2.status IN ('completed', 'needs_review')
+                        AND t2.file_hash = page_tasks.file_hash
+                  )
+            """)
+            deleted_count += cursor.rowcount
+
+            # 3. 동일 file_hash를 가진 복수의 pending 작업 중 최초 1건만 보존
+            cursor = conn.execute("""
+                DELETE FROM page_tasks
+                WHERE status = 'pending'
+                  AND file_hash IS NOT NULL AND file_hash != ''
+                  AND rowid NOT IN (
+                      SELECT MIN(rowid) FROM page_tasks
+                      WHERE file_hash IS NOT NULL AND file_hash != ''
+                      GROUP BY file_hash
+                  )
+            """)
+            deleted_count += cursor.rowcount
+
+            # 4. 동일 (issue_date, page_num) 중복: 이미 completed/needs_review가 있으면 pending 삭제
+            cursor = conn.execute("""
+                DELETE FROM page_tasks
+                WHERE status = 'pending'
+                  AND issue_date IS NOT NULL
+                  AND page_num IS NOT NULL
+                  AND EXISTS (
+                      SELECT 1 FROM page_tasks t2
+                      WHERE t2.status IN ('completed', 'needs_review')
+                        AND t2.issue_date = page_tasks.issue_date
+                        AND t2.page_num = page_tasks.page_num
+                  )
+            """)
+            deleted_count += cursor.rowcount
+
+            # 5. 동일 (issue_date, page_num)을 가진 복수의 pending 작업 중 최초 1건만 남기고 정리
+            cursor = conn.execute("""
+                DELETE FROM page_tasks
+                WHERE status = 'pending'
+                  AND issue_date IS NOT NULL
+                  AND page_num IS NOT NULL
+                  AND rowid NOT IN (
+                      SELECT MIN(rowid) FROM page_tasks
+                      WHERE issue_date IS NOT NULL AND page_num IS NOT NULL
+                      GROUP BY issue_date, page_num
+                  )
+            """)
+            deleted_count += cursor.rowcount
+            conn.commit()
+
+        return {"deleted_count": deleted_count}
+
 
     # ------------------------------------------------------------------
     # API 사용량

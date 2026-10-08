@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-from typing import Optional, Callable, List
+from typing import Optional, Callable, List, Dict, Any
 from PIL import Image
 
 from gp_newspaper_ocr.config import settings
@@ -205,10 +205,26 @@ class BatchOrchestrator:
 
             return False
 
-    async def run_batch(self, limit: Optional[int] = None) -> None:
-        """대기 중인 전체 작업을 지정된 동시성으로 배치 실행합니다."""
+    async def run_batch(
+        self,
+        limit: Optional[int] = None,
+        auto_dedup: bool = True,
+        auto_merge_continuity: bool = True,
+    ) -> Dict[str, Any]:
+        """대기 중인 전체 작업을 지정된 동시성으로 배치 실행합니다.
+        
+        - auto_dedup=True 시 실행 전 중복 대기 큐를 자동 정리합니다.
+        - auto_merge_continuity=True 시 배치 완료 후 지면 간 연속 기사를 자동 병합합니다.
+        """
         self._is_running = True
         self._stop_event.clear()
+
+        # 1. 자동 중복 제거 사전 수행
+        if auto_dedup:
+            dedup_res = self.db.deduplicate_tasks()
+            del_n = dedup_res.get("deleted_count", 0)
+            if del_n > 0:
+                self.log(f"⚡ [자동 중복 정리] 배치 시작 전 중복 대기 작업 {del_n}건을 자동 제거했습니다.")
 
         pending_tasks = self.db.get_pending_tasks(limit=limit)
         total_pending = len(pending_tasks)
@@ -220,8 +236,29 @@ class BatchOrchestrator:
             for task in pending_tasks
         ]
 
+        merged_count = 0
+        success_count = 0
         try:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            success_count = sum(1 for r in results if r is True)
+            self.log(f"배치 처리 완료: 성공 {success_count}/{total_pending}건")
+
+            # 2. 배치 완료 후 지면 간 연계 기사 자동 탐색 및 병합
+            if auto_merge_continuity:
+                try:
+                    from gp_newspaper_ocr.orchestrator.continuity import find_and_merge_continued_articles
+                    merged_stories = find_and_merge_continued_articles(settings.dataset_output_dir)
+                    merged_count = len(merged_stories)
+                    if merged_count > 0:
+                        self.log(f"🔗 [자동 연계 기사 병합] 총 {merged_count}건의 지면 간 연결 기사를 자동으로 통합 생성했습니다.")
+                except Exception as c_err:
+                    self.log(f"연계 기사 자동 병합 중 경고: {c_err}")
+
+            return {
+                "total": total_pending,
+                "success": success_count,
+                "merged_stories": merged_count,
+            }
         finally:
             self._is_running = False
             self.log("배치 루프 종료됨.")

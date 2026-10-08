@@ -31,7 +31,7 @@ def test_ai_text_verifier_page_summary():
     verifier = AITextVerifier(mock_mode=True)
 
     page = PageLayoutResult(
-        masthead="안동대신문",
+        masthead="국립경국대신문",
         issue_date="1994-10-18",
         issue_number="201호",
         page_num=1,

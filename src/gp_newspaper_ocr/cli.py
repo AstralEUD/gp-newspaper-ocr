@@ -71,6 +71,9 @@ def main():
     # audit 명령어
     subparsers.add_parser("audit", help="호수별 지면 완결성 및 누락/불일치 정밀 감사")
 
+    # dedup 명령어
+    subparsers.add_parser("dedup", help="작업 큐(DB) 내 중복 등록 지면 자동 탐지 및 정리")
+
     args = parser.parse_args()
 
     if not args.command:
@@ -125,6 +128,11 @@ def main():
     elif args.command == "reset-failed":
         count = db.reset_failed_tasks()
         print(f"[재설정 완료] 실패했던 {count}건의 작업이 다시 대기(pending) 상태로 전환되었습니다.")
+
+    elif args.command == "dedup":
+        res = db.deduplicate_tasks()
+        print(f"[중복 제거 완료] 총 {res['deleted_count']}건의 중복 대기 작업이 정리되었습니다.")
+
 
     elif args.command == "merge-stories":
         print("[연계 기사 병합] output_dataset 디렉토리 검색 중...")
