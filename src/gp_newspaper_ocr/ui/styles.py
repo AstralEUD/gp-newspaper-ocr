@@ -140,6 +140,25 @@ section[data-testid="stSidebar"] > div {
     outline: none !important;
 }
 
+/* 비활성화 버튼 스타일 (명확한 disabled 시각화) */
+.stButton > button:disabled,
+.stButton > button[disabled] {
+    background-color: #f4f4f5 !important;
+    border: 1px solid #e4e4e7 !important;
+    color: #a1a1aa !important;
+    cursor: not-allowed !important;
+    box-shadow: none !important;
+    transform: none !important;
+    opacity: 0.65 !important;
+}
+.stButton > button:disabled:hover,
+.stButton > button[disabled]:hover {
+    background-color: #f4f4f5 !important;
+    border-color: #e4e4e7 !important;
+    color: #a1a1aa !important;
+    box-shadow: none !important;
+}
+
 /* =============================================================================
    3. 탭 및 네비게이션 시스템 (Tabs - DESIGN.md Section 4.5)
    ============================================================================= */

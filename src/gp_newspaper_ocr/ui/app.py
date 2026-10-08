@@ -468,7 +468,7 @@ with tab_ingest:
                 paths_to_register = [Path(f.file_path) for f in scan_summary.new_files]
                 registered_n = db.register_files(paths_to_register, auto_dedup=True)
                 get_cached_scan(settings.dataset_input_dir, force_refresh=True)
-                st.success(f"신규 지면 {registered_n}건이 안전하게 등록되었어요!")
+                st.toast(f"신규 지면 {registered_n}건이 안전하게 등록되었습니다!", icon="📥")
                 st.rerun()
 
     with act_c2:
@@ -477,15 +477,15 @@ with tab_ingest:
             del_cnt = dedup_res.get("deleted_count", 0)
             get_cached_scan(settings.dataset_input_dir, force_refresh=True)
             if del_cnt > 0:
-                st.success(f"대기 큐에 있던 중복 작업 {del_cnt}건이 안전하게 정리되었어요.")
+                st.toast(f"대기 큐에 있던 중복 작업 {del_cnt}건이 정리되었습니다.", icon="🧹")
             else:
-                st.info("현재 정리할 중복 대기 작업이 없어요.")
+                st.toast("현재 정리할 중복 대기 작업이 없습니다.", icon="ℹ️")
             st.rerun()
 
     with act_c3:
         if st.button("🔄 폴더 다시 스캔하기", use_container_width=True, key="btn_refresh_scan"):
             get_cached_scan(settings.dataset_input_dir, force_refresh=True)
-            st.success("폴더 스캔 결과가 갱신되었어요.")
+            st.toast("폴더 스캔 결과가 최신 상태로 갱신되었습니다.", icon="🔄")
             st.rerun()
 
     # 감지된 파일 상세 내역 (아코디언)
@@ -792,13 +792,13 @@ with tab_batch:
     with b_act3:
         if st.button("🔄 실패 건 재시도하기", use_container_width=True, key="btn_reset_failed"):
             reset_c = db.reset_failed_tasks()
-            st.info(f"실패했던 작업 {reset_c}건이 대기 상태로 다시 등록되었어요.")
+            st.toast(f"실패했던 작업 {reset_c}건이 대기 상태로 다시 등록되었습니다.", icon="🔄")
             st.rerun()
 
     with b_act4:
         if st.button("🧹 중복 큐 정리하기", use_container_width=True, key="btn_dedup_batch_tab"):
             res = db.deduplicate_tasks()
-            st.success(f"중복 작업 {res.get('deleted_count', 0)}건이 안전하게 정리되었어요.")
+            st.toast(f"중복 작업 {res.get('deleted_count', 0)}건이 안전하게 정리되었습니다.", icon="🧹")
             st.rerun()
 
     st.markdown("---")
@@ -1421,6 +1421,9 @@ with tab_manage:
         unsafe_allow_html=True,
     )
 
+    if "manage_toast" in st.session_state:
+        st.success(st.session_state.pop("manage_toast"))
+
     manage_sub1, manage_sub2, manage_sub3 = st.tabs([
         "✏️ 개별 작업 임의 편집 · 상태 변경",
         "🔄 배치 상태 일괄 재설정",
@@ -1477,7 +1480,8 @@ with tab_manage:
                         review_notes=new_notes.strip() if (new_notes.strip() and new_status != "failed") else None,
                         clear_error=(new_status != "failed"),
                     )
-                    st.success(f"작업 '{target_t.task_id}'의 정보가 성공적으로 변경되었어요!")
+                    st.toast(f"작업 '{target_t.task_id}'의 정보가 변경되었습니다.", icon="💾")
+                    st.session_state["manage_toast"] = f"작업 '{target_t.task_id}'의 정보가 성공적으로 변경되었습니다."
                     st.rerun()
 
             # 단일 작업 삭제
@@ -1488,7 +1492,8 @@ with tab_manage:
             with del_c2:
                 if st.button("🗑️ 이 작업 DB에서 삭제", key=f"btn_del_single_{target_t.task_id}", use_container_width=True):
                     db.remove_tasks([target_t.task_id])
-                    st.success(f"작업 '{target_t.task_id}'가 삭제되었어요.")
+                    st.toast(f"작업 '{target_t.task_id}'가 삭제되었습니다.", icon="🗑️")
+                    st.session_state["manage_toast"] = f"작업 '{target_t.task_id}'가 안전하게 삭제되었습니다."
                     st.rerun()
 
     # 서브탭 2: 배치 상태 일괄 재설정
@@ -1499,24 +1504,24 @@ with tab_manage:
         r_col1, r_col2 = st.columns(2)
 
         with r_col1:
-            st.markdown('<div class="shadcn-card">', unsafe_allow_html=True)
-            st.markdown("**1. 멈춘 작업(processing) 복구**")
-            st.caption("프로그램 강제 종료 등으로 인해 '처리 중(processing)' 상태로 멈춘 작업을 '대기(pending)' 상태로 되돌립니다.")
-            if st.button("⚡ 처리 중(processing) 멈춤 작업 대기 복구", use_container_width=True, key="btn_reset_stuck_m"):
-                cnt = db.reset_stuck_processing()
-                st.success(f"총 {cnt}건의 멈춘 작업이 대기 상태로 복구되었어요.")
-                st.rerun()
-            st.markdown('</div>', unsafe_allow_html=True)
+            with st.container(border=True):
+                st.markdown("**1. 멈춘 작업(processing) 복구**")
+                st.caption("프로그램 강제 종료 등으로 인해 '처리 중(processing)' 상태로 멈춘 작업을 '대기(pending)' 상태로 되돌립니다.")
+                if st.button("⚡ 처리 중(processing) 멈춤 작업 대기 복구", use_container_width=True, key="btn_reset_stuck_m"):
+                    cnt = db.reset_stuck_processing()
+                    st.toast(f"총 {cnt}건의 멈춘 작업이 대기 상태로 복구되었습니다.", icon="⚡")
+                    st.session_state["manage_toast"] = f"총 {cnt}건의 멈춘 작업이 대기 상태로 복구되었습니다."
+                    st.rerun()
 
         with r_col2:
-            st.markdown('<div class="shadcn-card">', unsafe_allow_html=True)
-            st.markdown("**2. 실패 작업(failed) 일괄 재시도 설정**")
-            st.caption("API 일시 오류 등으로 실패(failed) 처리된 모든 작업을 대기(pending) 상태로 재등록합니다.")
-            if st.button("🔄 실패(failed) 작업 전체 대기 재등록", use_container_width=True, key="btn_reset_failed_m"):
-                cnt = db.reset_failed_tasks()
-                st.success(f"총 {cnt}건의 실패 작업이 대기 상태로 재등록되었어요.")
-                st.rerun()
-            st.markdown('</div>', unsafe_allow_html=True)
+            with st.container(border=True):
+                st.markdown("**2. 실패 작업(failed) 일괄 재시도 설정**")
+                st.caption("API 일시 오류 등으로 실패(failed) 처리된 모든 작업을 대기(pending) 상태로 재등록합니다.")
+                if st.button("🔄 실패(failed) 작업 전체 대기 재등록", use_container_width=True, key="btn_reset_failed_m"):
+                    cnt = db.reset_failed_tasks()
+                    st.toast(f"총 {cnt}건의 실패 작업이 대기 상태로 재등록되었습니다.", icon="🔄")
+                    st.session_state["manage_toast"] = f"총 {cnt}건의 실패 작업이 대기 상태로 재등록되었습니다."
+                    st.rerun()
 
         st.markdown("---")
         st.markdown("##### 🔀 조건별 일괄 상태 변경")
@@ -1535,7 +1540,8 @@ with tab_manage:
                 else:
                     t_ids = [t.task_id for t in target_records]
                     up_cnt = db.update_tasks_status(t_ids, to_status)
-                    st.success(f"총 {up_cnt}건의 작업이 '{from_status}' ➔ '{to_status}'로 일괄 변경되었어요!")
+                    st.toast(f"총 {up_cnt}건의 작업이 '{from_status}' ➔ '{to_status}'로 일괄 변경되었습니다.", icon="✅")
+                    st.session_state["manage_toast"] = f"총 {up_cnt}건의 작업이 '{from_status}' ➔ '{to_status}'로 일괄 변경되었습니다."
                     st.rerun()
 
     # 서브탭 3: 선택 삭제 및 전체 데이터베이스 초기화
@@ -1557,32 +1563,48 @@ with tab_manage:
         d_c1, d_c2 = st.columns(2)
 
         with d_c1:
-            st.markdown('<div class="shadcn-card">', unsafe_allow_html=True)
-            st.markdown("**1. 대기 큐(pending)만 비우기**")
-            st.caption("아직 처리되지 않은 대기(pending) 지면 등록 기록만 제거합니다.")
-            if st.button("🧹 대기(pending) 큐만 초기화", use_container_width=True, key="btn_purge_pending"):
-                del_cnt = db.purge_all_tasks(status="pending")
-                get_cached_scan(settings.dataset_input_dir, force_refresh=True)
-                st.success(f"대기 큐 {del_cnt}건이 안전하게 삭제되었어요.")
-                st.rerun()
-            st.markdown('</div>', unsafe_allow_html=True)
+            with st.container(border=True):
+                st.markdown("**1. 대기 큐(pending)만 비우기**")
+                st.caption("아직 처리되지 않은 대기(pending) 지면 등록 기록만 제거합니다.")
+                if st.button("🧹 대기(pending) 큐만 초기화", use_container_width=True, key="btn_purge_pending"):
+                    del_cnt = db.purge_all_tasks(status="pending")
+                    get_cached_scan(settings.dataset_input_dir, force_refresh=True)
+                    st.toast(f"대기 큐 {del_cnt}건이 안전하게 초기화되었습니다.", icon="🧹")
+                    st.session_state["manage_toast"] = f"대기 큐 {del_cnt}건이 안전하게 초기화되었습니다."
+                    st.rerun()
 
         with d_c2:
-            st.markdown('<div class="shadcn-card">', unsafe_allow_html=True)
-            st.markdown("**2. 실패(failed) 작업 기록만 비우기**")
-            st.caption("실패했던 작업 기록만 큐에서 깨끗하게 제거합니다.")
-            if st.button("🧹 실패(failed) 작업만 삭제", use_container_width=True, key="btn_purge_failed"):
-                del_cnt = db.purge_all_tasks(status="failed")
-                st.success(f"실패 작업 {del_cnt}건이 삭제되었어요.")
-                st.rerun()
-            st.markdown('</div>', unsafe_allow_html=True)
+            with st.container(border=True):
+                st.markdown("**2. 실패(failed) 작업 기록만 비우기**")
+                st.caption("실패했던 작업 기록만 큐에서 깨끗하게 제거합니다.")
+                if st.button("🧹 실패(failed) 작업만 삭제", use_container_width=True, key="btn_purge_failed"):
+                    del_cnt = db.purge_all_tasks(status="failed")
+                    get_cached_scan(settings.dataset_input_dir, force_refresh=True)
+                    st.toast(f"실패 작업 기록 {del_cnt}건이 삭제되었습니다.", icon="🧹")
+                    st.session_state["manage_toast"] = f"실패 작업 기록 {del_cnt}건이 삭제되었습니다."
+                    st.rerun()
 
         st.markdown("---")
         st.markdown("##### 🚨 전체 데이터베이스 완전 초기화 (Factory Reset)")
-        reset_confirm = st.checkbox("위험을 이해했으며, 데이터베이스의 모든 작업 레코드를 완전히 초기화합니다.", value=False, key="chk_confirm_full_reset")
-        if st.button("💥 전체 DB 완전 초기화 실행", type="primary", disabled=not reset_confirm, use_container_width=True, key="btn_full_db_reset"):
-            tot_purged = db.purge_all_tasks(status=None)
-            get_cached_scan(settings.dataset_input_dir, force_refresh=True)
-            st.success(f"데이터베이스가 완전 초기화되었습니다! (총 {tot_purged}건 삭제됨)")
-            st.rerun()
+        with st.container(border=True):
+            st.markdown(
+                "<div style='font-size:0.9rem; color:#b91c1c; font-weight:500; margin-bottom:8px;'>"
+                "DB 내의 모든 지면 등록 기록, OCR 진행 내역, 메타데이터를 100% 초기 상태로 삭제합니다."
+                "</div>",
+                unsafe_allow_html=True,
+            )
+            reset_confirm = st.checkbox(
+                "위험을 이해했으며, 데이터베이스의 모든 작업 레코드를 완전히 초기화합니다.",
+                value=False,
+                key="chk_confirm_full_reset",
+            )
+            if st.button("💥 전체 DB 완전 초기화 실행", type="primary", use_container_width=True, key="btn_full_db_reset"):
+                if not reset_confirm:
+                    st.warning("⚠️ 초기화를 실행하려면 위의 '위험을 이해했으며...' 확인 체크박스에 먼저 체크해주세요.")
+                else:
+                    tot_purged = db.purge_all_tasks(status=None)
+                    get_cached_scan(settings.dataset_input_dir, force_refresh=True)
+                    st.toast(f"데이터베이스가 완전 초기화되었습니다! (총 {tot_purged}건 삭제)", icon="💥")
+                    st.session_state["manage_toast"] = f"데이터베이스가 완전 초기화되었습니다! (총 {tot_purged}건의 지면 작업 레코드 삭제됨)"
+                    st.rerun()
 
