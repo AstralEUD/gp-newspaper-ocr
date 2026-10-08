@@ -14,6 +14,9 @@ from gp_newspaper_ocr.orchestrator.batch_runner import BatchOrchestrator
 from gp_newspaper_ocr.orchestrator.continuity import find_and_merge_continued_articles
 from gp_newspaper_ocr.engine.gemini_client import GeminiVisionEngine
 from gp_newspaper_ocr.extractor.image_utils import create_page_zip
+from gp_newspaper_ocr.exporter.cms_exporter import export_dataset_cms_bundle
+from gp_newspaper_ocr.exporter.catalog import generate_archive_catalog
+from gp_newspaper_ocr.search.search_engine import ArticleSearchEngine
 
 
 def main():
@@ -44,6 +47,15 @@ def main():
 
     # zip-all 명령어
     subparsers.add_parser("zip-all", help="모든 산출물 지면 폴더를 ZIP 파일로 일괄 압축")
+
+    # export-cms 명령어
+    subparsers.add_parser("export-cms", help="전체 지면의 기사를 웹 CMS 업로드용 단일 번들 JSON으로 일괄 취합")
+
+    # catalog 명령어
+    subparsers.add_parser("catalog", help="전체 기사 종합 색인 CSV 및 JSON 카탈로그 생성")
+
+    # index-search 명령어
+    subparsers.add_parser("index-search", help="SQLite FTS5 전문 검색 색인 재구축")
 
     args = parser.parse_args()
 
@@ -89,6 +101,22 @@ def main():
             zip_p = create_page_zip(sd)
             print(f" - 생성됨: {zip_p.name} ({zip_p.stat().st_size / 1024:.1f} KB)")
         print("[ZIP 일괄 압축 완료]")
+
+    elif args.command == "export-cms":
+        print(f"[CMS 번들 생성] {settings.dataset_output_dir} 기사 취합 중...")
+        bundle_p = export_dataset_cms_bundle(settings.dataset_output_dir)
+        print(f"[CMS 번들 완료] 저장 위치: {bundle_p}")
+
+    elif args.command == "catalog":
+        print(f"[카탈로그 생성] {settings.dataset_output_dir} 기사 종합 색인 중...")
+        csv_p, json_p = generate_archive_catalog(settings.dataset_output_dir)
+        print(f"[카탈로그 완료] CSV: {csv_p.name}, JSON: {json_p.name}")
+
+    elif args.command == "index-search":
+        print(f"[검색 색인 갱신] SQLite FTS5 인덱싱 시작...")
+        search_engine = ArticleSearchEngine(settings.checkpoint_db_path)
+        cnt = search_engine.index_all_output_pages(settings.dataset_output_dir)
+        print(f"[검색 색인 완료] 총 {cnt}건의 기사가 FTS5 데이터베이스에 색인되었습니다.")
 
     elif args.command == "run":
         mock_mode = args.mock or (not settings.gemini_api_key)
