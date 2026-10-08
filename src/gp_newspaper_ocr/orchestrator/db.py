@@ -81,8 +81,14 @@ class TaskRecord(BaseModel):
     output_dir: Optional[str] = None
 
 
+import zoneinfo
+
+KST = zoneinfo.ZoneInfo("Asia/Seoul")
+
+
 def _now() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+    """한국 표준시(KST, UTC+9) 기준 현재 시각 ISO8601 문자열을 반환합니다."""
+    return datetime.datetime.now(KST).isoformat()
 
 
 class CheckpointDatabase:

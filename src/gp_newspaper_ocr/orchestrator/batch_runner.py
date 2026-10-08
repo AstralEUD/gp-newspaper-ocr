@@ -28,6 +28,7 @@ class BatchOrchestrator:
         max_retries: Optional[int] = None,
         enable_ai_verification: bool = True,
         log_callback: Optional[Callable[[str], None]] = None,
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
     ):
         self.db = db
         self.engine = engine or GeminiVisionEngine()
@@ -36,6 +37,7 @@ class BatchOrchestrator:
         self.max_retries = max_retries or settings.max_retries
         self.enable_ai_verification = enable_ai_verification
         self.log_callback = log_callback
+        self.progress_callback = progress_callback
 
         self._is_running = False
         self._stop_event = asyncio.Event()
@@ -238,11 +240,25 @@ class BatchOrchestrator:
         total_pending = len(pending_tasks)
         self.log(f"배치 실행 시작: 처리 대상 {total_pending}건, 워커 수 {self.max_workers}")
 
+        if self.progress_callback and total_pending > 0:
+            self.progress_callback(0, total_pending, f"배치 시작 (대기 {total_pending}건)")
+
         semaphore = asyncio.Semaphore(self.max_workers)
-        tasks = [
-            self.process_single_task(task, semaphore)
-            for task in pending_tasks
-        ]
+        completed_counter = 0
+
+        async def _wrap_task(task_rec: TaskRecord):
+            nonlocal completed_counter
+            res = await self.process_single_task(task_rec, semaphore)
+            completed_counter += 1
+            if self.progress_callback and total_pending > 0:
+                self.progress_callback(
+                    completed_counter,
+                    total_pending,
+                    f"[{task_rec.task_id}] {'완료' if res else '실패'}"
+                )
+            return res
+
+        tasks = [_wrap_task(task) for task in pending_tasks]
 
         merged_count = 0
         success_count = 0

@@ -550,6 +550,45 @@ div[data-testid="stMetricValue"] {
     align-items: center;
 }
 
+/* 실시간 배치 콘솔 터미널 */
+.live-console-box {
+    background-color: #0f172a;
+    color: #e2e8f0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    font-size: 0.8rem;
+    line-height: 1.6;
+    padding: 14px 16px;
+    border-radius: 8px;
+    border: 1px solid #1e293b;
+    max-height: 260px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+    box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.4);
+}
+.live-console-line {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 2px;
+}
+.live-console-ts {
+    color: #64748b;
+    user-select: none;
+    font-size: 0.75rem;
+}
+.live-console-msg {
+    color: #38bdf8;
+}
+.live-console-msg.success {
+    color: #4ade80;
+}
+.live-console-msg.warn {
+    color: #fbbf24;
+}
+.live-console-msg.error {
+    color: #f87171;
+}
+
 /* 워크플로우 탭 안내 설명 */
 .workflow-nav-desc {
     font-size: 0.85rem;

@@ -73,6 +73,29 @@ def show_image(image: Any, caption: Optional[str] = None) -> None:
         st.image(image, caption=caption, use_container_width=True)
 
 
+import zoneinfo
+import datetime
+
+KST = zoneinfo.ZoneInfo("Asia/Seoul")
+
+
+def format_to_kst(iso_str: Optional[str]) -> str:
+    """ISO8601 시각 문자열(UTC 또는 KST)을 파싱하여 한국 표준시(KST, UTC+9) 형식으로 변환합니다."""
+    if not iso_str:
+        return "-"
+    try:
+        dt = datetime.datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            # 타임존 정보가 없을 경우 KST로 간주
+            dt = dt.replace(tzinfo=KST)
+        else:
+            dt = dt.astimezone(KST)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        # 파싱 불가 시 원본 앞부분 반환
+        return iso_str[:19].replace("T", " ")
+
+
 # -----------------------------------------------------------------------------
 # 2. 전역 DB, 검색 엔진 및 고속 스캔 캐시
 # -----------------------------------------------------------------------------
@@ -699,6 +722,11 @@ with tab_batch:
     with b_act1:
         batch_n = st.selectbox("배치 처리 수량", options=[5, 10, 25, 50, 100, 200], index=0)
 
+    # 실시간 진행 상황 및 로그 표시용 컨테이너
+    progress_placeholder = st.empty()
+    status_text_placeholder = st.empty()
+    console_placeholder = st.empty()
+
     with b_act2:
         if st.button(f"▶️ AI 배치 시작하기 ({batch_n}건)", type="primary", use_container_width=True, key="btn_run_batch_main"):
             is_mock = not bool(settings.gemini_api_key)
@@ -707,15 +735,46 @@ with tab_batch:
                 model_name="mock" if is_mock else settings.default_model,
                 mock_mode=is_mock,
             )
+
+            # 실시간 로그 버퍼 및 콜백 정의
+            log_messages: List[str] = []
+
+            def _on_log(msg: str):
+                kst_now = datetime.datetime.now(KST).strftime("%H:%M:%S")
+                log_messages.append(f"[{kst_now}] {msg}")
+                # 최근 12개 로그 표시
+                recent_logs = log_messages[-12:]
+                lines_html = "".join(
+                    f'<div class="live-console-line"><span class="live-console-ts">{l[:10]}</span><span class="live-console-msg">{l[10:]}</span></div>'
+                    for l in recent_logs
+                )
+                console_placeholder.markdown(
+                    f'<div class="live-console-box">{lines_html}</div>',
+                    unsafe_allow_html=True,
+                )
+
+            def _on_progress(done: int, total: int, step_desc: str):
+                pct = done / total if total > 0 else 0.0
+                progress_placeholder.progress(
+                    pct,
+                    text=f"⚡ 실시간 작업 진행률: {done}/{total} 지면 ({pct*100:.1f}%)"
+                )
+                status_text_placeholder.info(f"🔄 **실시간 작업 진행 중:** {step_desc}")
+
             orchestrator = BatchOrchestrator(
                 db=db,
                 engine=engine,
                 max_workers=settings.max_concurrent_workers,
                 enable_ai_verification=True,
+                log_callback=_on_log,
+                progress_callback=_on_progress,
             )
-            with st.spinner(f"워커 {settings.max_concurrent_workers}개로 {batch_n}개 지면을 처리 중이에요..."):
-                batch_res = asyncio.run(orchestrator.run_batch(limit=batch_n, auto_dedup=True, auto_merge_continuity=True))
 
+            _on_log(f"워커 {settings.max_concurrent_workers}개로 {batch_n}개 지면 처리 루프를 가동합니다.")
+            batch_res = asyncio.run(orchestrator.run_batch(limit=batch_n, auto_dedup=True, auto_merge_continuity=True))
+
+            progress_placeholder.progress(1.0, text=f"✅ 배치 완료: 총 {batch_res.get('total', 0)}건 중 {batch_res.get('success', 0)}건 성공")
+            status_text_placeholder.empty()
             st.success(
                 f"배치 처리가 모두 완료되었어요! (성공: {batch_res.get('success', 0)}/{batch_res.get('total', 0)}건, "
                 f"연계 기사 {batch_res.get('merged_stories', 0)}건 자동 병합됨)"
@@ -735,46 +794,68 @@ with tab_batch:
             st.rerun()
 
     st.markdown("---")
-    st.markdown("##### 📋 실시간 작업 큐 상태 (Live Task Queue)")
+    queue_hdr_col1, queue_hdr_col2 = st.columns([3, 1])
+    with queue_hdr_col1:
+        st.markdown("##### 📋 실시간 작업 큐 상태 (Live Task Queue - KST 기준)")
+    with queue_hdr_col2:
+        auto_refresh_queue = st.checkbox("⏱️ 3초 주기 자동 새로고침", value=False, help="체크 시 작업 큐 테이블을 3초마다 자동으로 갱신하여 백그라운드 진행 상태를 모니터링합니다.")
 
-    q_filter = st.radio(
-        "상태 필터링:",
-        ["전체", "⏳ 대기 (pending)", "🟢 완료 (completed)", "⚠️ 검수 대기 (needs_review)", "❌ 실패 (failed)"],
-        horizontal=True,
-    )
+    # 실시간 작업 큐 뷰어 (자동 리프레시 지원)
+    @st.fragment(run_every=3 if auto_refresh_queue else None)
+    def render_live_task_queue():
+        q_filter = st.radio(
+            "상태 필터링:",
+            ["전체", "⏳ 대기 (pending)", "🟢 완료 (completed)", "⚠️ 검수 대기 (needs_review)", "❌ 실패 (failed)"],
+            horizontal=True,
+            key="queue_status_filter_radio",
+        )
 
-    if q_filter.startswith("⏳"):
-        tasks = db.get_tasks_by_status(["pending"], limit=50)
-    elif q_filter.startswith("🟢"):
-        tasks = db.get_tasks_by_status(["completed"], limit=50)
-    elif q_filter.startswith("⚠️"):
-        tasks = db.get_tasks_by_status(["needs_review"], limit=50)
-    elif q_filter.startswith("❌"):
-        tasks = db.get_tasks_by_status(["failed"], limit=50)
-    else:
-        tasks = db.get_all_tasks(limit=50)
+        if q_filter.startswith("⏳"):
+            tasks = db.get_tasks_by_status(["pending"], limit=50)
+        elif q_filter.startswith("🟢"):
+            tasks = db.get_tasks_by_status(["completed"], limit=50)
+        elif q_filter.startswith("⚠️"):
+            tasks = db.get_tasks_by_status(["needs_review"], limit=50)
+        elif q_filter.startswith("❌"):
+            tasks = db.get_tasks_by_status(["failed"], limit=50)
+        else:
+            tasks = db.get_all_tasks(limit=50)
 
-    if tasks:
-        rows = []
-        for t in tasks:
-            st_text = t.status
-            if t.status == "completed": st_text = "🟢 완료"
-            elif t.status == "pending": st_text = "⏳ 대기"
-            elif t.status == "needs_review": st_text = "⚠️ 재검수 필요"
-            elif t.status == "failed": st_text = "❌ 실패"
+        # 현재 큐 현황 요약 배너
+        stats_now = db.get_stats()
+        st.caption(
+            f"⚡ 실시간 DB 상태: 전체 {stats_now['total']:,}건 | "
+            f"대기(pending) {stats_now['pending']:,}건 | "
+            f"완료 {stats_now['completed']:,}건 | "
+            f"검수대기 {stats_now.get('needs_review', 0):,}건 | "
+            f"실패 {stats_now['failed']:,}건 "
+            f"(한국 시간: {datetime.datetime.now(KST).strftime('%H:%M:%S')})"
+        )
 
-            rows.append({
-                "작업 ID": t.task_id,
-                "상태": st_text,
-                "발행일": t.issue_date or "-",
-                "면수": f"{t.page_num}면" if t.page_num else "-",
-                "재시도": t.retry_count,
-                "비고 / 오류": t.error_message or t.review_notes or "-",
-                "최종 갱신": t.updated_at[:19].replace("T", " "),
-            })
-        st.dataframe(rows, use_container_width=True)
-    else:
-        st.info("해당 상태의 작업이 없습니다.")
+        if tasks:
+            rows = []
+            for t in tasks:
+                st_text = t.status
+                if t.status == "completed": st_text = "🟢 완료"
+                elif t.status == "pending": st_text = "⏳ 대기"
+                elif t.status == "processing": st_text = "⚡ 처리 중"
+                elif t.status == "needs_review": st_text = "⚠️ 재검수 필요"
+                elif t.status == "failed": st_text = "❌ 실패"
+
+                rows.append({
+                    "작업 ID": t.task_id,
+                    "상태": st_text,
+                    "발행일": t.issue_date or "-",
+                    "면수": f"{t.page_num}면" if t.page_num else "-",
+                    "재시도": t.retry_count,
+                    "비고 / 오류": t.error_message or t.review_notes or "-",
+                    "최종 갱신 (KST)": format_to_kst(t.updated_at),
+                })
+            st.dataframe(rows, use_container_width=True)
+        else:
+            st.info("해당 상태의 작업이 없습니다.")
+
+    render_live_task_queue()
 
 
 # =============================================================================
