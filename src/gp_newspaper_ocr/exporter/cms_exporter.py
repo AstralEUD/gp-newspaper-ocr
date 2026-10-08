@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from gp_newspaper_ocr.models.schemas import Article, ImageAsset, PageLayoutResult
 from gp_newspaper_ocr.extractor.image_utils import sanitize_filename
+from gp_newspaper_ocr.config import settings
 
 
 def _compute_file_sha256(file_path: Path) -> str:
@@ -182,18 +183,19 @@ def generate_cms_article_payload(
     article: Article,
     page_result: PageLayoutResult,
     output_dir: Path,
-    media_url_prefix: str = "/media",
+    media_url_prefix: Optional[str] = None,
 ) -> CMSArticlePayload:
     """
     개별 기사를 웹 CMS(WordPress / Ghost / Strapi) 규격의 완결된 페이로드 객체로 변환합니다.
     본문 내에 적절한 위치로 대표 사진 및 캡션 figure 태그가 자동 삽입됩니다.
     """
+    prefix = (media_url_prefix or settings.media_cdn_base_url).rstrip("/")
     featured_img, gallery_imgs = match_article_images(article, page_result, output_dir)
 
     # 1. URL Slug 생성
     clean_date = (page_result.issue_date or "1988-01-01").replace(".", "-").replace("/", "-")
     p_num = f"p{page_result.page_num:02d}" if page_result.page_num else "p01"
-    safe_title_slug = sanitize_filename(article.headline, max_len=30).lower().replace("_", "-")
+    safe_title_slug = sanitize_filename(article.headline, max_len=25).lower().replace("_", "-")
     slug = f"{clean_date}-{p_num}-{article.id}-{safe_title_slug}".strip("-")
 
     # 2. 본문 문단 분할 및 HTML 변환
@@ -206,7 +208,7 @@ def generate_cms_article_payload(
 
     # 대표 사진이 있을 경우 상단 figure로 삽입
     if featured_img:
-        img_src = f"{media_url_prefix}/{featured_img.relative_path}".replace("//", "/")
+        img_src = f"{prefix}/{featured_img.relative_path}".replace("//", "/")
         fig_html = (
             f'<figure class="article-featured-image my-6">\n'
             f'  <img src="{img_src}" alt="{featured_img.alt_text}" class="w-full h-auto rounded-lg shadow-sm" />\n'
@@ -292,6 +294,7 @@ def generate_cms_article_payload(
 def export_page_cms_articles(
     page_result: PageLayoutResult,
     output_dir: Path,
+    media_url_prefix: Optional[str] = None,
 ) -> List[CMSArticlePayload]:
     """
     해당 지면의 모든 기사를 CMS JSON 규격으로 변환하여 articles/ 하위에 저장합니다.
@@ -313,9 +316,10 @@ def export_page_cms_articles(
         for g in gallery_imgs:
             assigned_asset_ids.add(g.asset_id)
 
+        prefix = (media_url_prefix or settings.media_cdn_base_url).rstrip("/")
         clean_date = (page_result.issue_date or "1988-01-01").replace(".", "-").replace("/", "-")
         p_num = f"p{page_result.page_num:02d}" if page_result.page_num else "p01"
-        safe_title_slug = sanitize_filename(art.headline, max_len=30).lower().replace("_", "-")
+        safe_title_slug = sanitize_filename(art.headline, max_len=25).lower().replace("_", "-")
         slug = f"{clean_date}-{p_num}-{art.id}-{safe_title_slug}".strip("-")
 
         # 본문 문단 분할 및 HTML 변환
@@ -324,7 +328,7 @@ def export_page_cms_articles(
         if art.subtitle:
             html_parts.append(f'<p class="article-subtitle font-semibold text-lg text-slate-600 mb-4">{art.subtitle}</p>')
         if featured_img:
-            img_src = f"/media/{featured_img.relative_path}".replace("//", "/")
+            img_src = f"{prefix}/{featured_img.relative_path}".replace("//", "/")
             fig_html = (
                 f'<figure class="article-featured-image my-6">\n'
                 f'  <img src="{img_src}" alt="{featured_img.alt_text}" class="w-full h-auto rounded-lg shadow-sm" />\n'
@@ -336,7 +340,7 @@ def export_page_cms_articles(
             html_parts.append(f'<p class="mb-4 leading-relaxed text-slate-800">{para}</p>')
             if gallery_imgs and idx == len(paragraphs) // 2:
                 for g_img in gallery_imgs:
-                    g_src = f"/media/{g_img.relative_path}".replace("//", "/")
+                    g_src = f"{prefix}/{g_img.relative_path}".replace("//", "/")
                     g_fig = (
                         f'<figure class="article-inline-image my-6">\n'
                         f'  <img src="{g_src}" alt="{g_img.alt_text}" class="w-full h-auto rounded-lg shadow-sm" />\n'

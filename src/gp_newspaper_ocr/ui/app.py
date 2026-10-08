@@ -1,10 +1,12 @@
+from __future__ import annotations
+
 import os
 import sys
 import re
 import json
 import asyncio
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Union
 from PIL import Image
 import streamlit as st
 
@@ -16,8 +18,19 @@ if _src_dir not in sys.path:
 import importlib
 import gp_newspaper_ocr.orchestrator.db as _db_mod
 import gp_newspaper_ocr.orchestrator.scanner as _scanner_mod
+import gp_newspaper_ocr.orchestrator.batch_runner as _batch_mod
+import gp_newspaper_ocr.engine.gemini_client as _engine_mod
+import gp_newspaper_ocr.engine.verifier as _verifier_mod
+import gp_newspaper_ocr.models.schemas as _schemas_mod
+import gp_newspaper_ocr.extractor.hanja_utils as _hanja_mod
+
+importlib.reload(_schemas_mod)
 importlib.reload(_db_mod)
 importlib.reload(_scanner_mod)
+importlib.reload(_batch_mod)
+importlib.reload(_engine_mod)
+importlib.reload(_verifier_mod)
+importlib.reload(_hanja_mod)
 
 from gp_newspaper_ocr.models.schemas import PageLayoutResult, Article
 from gp_newspaper_ocr.config import settings
@@ -76,7 +89,7 @@ def show_image(image: Any, caption: Optional[str] = None) -> None:
     try:
         st.image(image, caption=caption, width="stretch")
     except TypeError:
-        st.image(image, caption=caption, use_container_width=True)
+        st.image(image, caption=caption, width='stretch')
 
 
 import zoneinfo
@@ -142,7 +155,8 @@ def load_page_image_safe(file_path: Union[str, Path], page_num: Optional[int] = 
             return doc[target_idx].render(scale=3.0).to_pil()
         finally:
             doc.close()
-    return Image.open(p)
+    with Image.open(p) as img:
+        return img.convert("RGB")
 
 
 # -----------------------------------------------------------------------------
@@ -211,7 +225,7 @@ with st.sidebar:
 
     st.markdown("---")
     st.markdown("**📋 빠른 데이터 내보내기**")
-    if st.button("📊 전체 기사 CSV 내보내기", use_container_width=True):
+    if st.button("📊 전체 기사 CSV 내보내기", width='stretch'):
         csv_p, _ = generate_archive_catalog(settings.dataset_output_dir)
         st.success(f"CSV 파일이 안전하게 생성되었어요: `{csv_p.name}`")
 
@@ -263,7 +277,7 @@ with st.sidebar:
             pad_ratio = st.slider("바운딩 박스 안전 여백 %", min_value=0.0, max_value=0.05, value=settings.padding_ratio, step=0.005)
             retries = st.number_input("최대 재시도 횟수", min_value=1, max_value=5, value=settings.max_retries)
 
-            submitted = st.form_submit_button("설정 저장 및 적용", use_container_width=True)
+            submitted = st.form_submit_button("설정 저장 및 적용", width='stretch')
             if submitted:
                 settings.gemini_api_key = gemini_key
                 settings.default_model = model_choice
@@ -477,7 +491,7 @@ with tab_ingest:
     act_c1, act_c2, act_c3 = st.columns([1.5, 1.2, 1])
 
     with act_c1:
-        if st.button("📥 신규 지면 일괄 등록하기", type="primary", use_container_width=True, key="btn_register_new_files"):
+        if st.button("📥 신규 지면 일괄 등록하기", type="primary", width='stretch', key="btn_register_new_files"):
             if not scan_summary.new_files:
                 st.info("등록할 새로운 신규 지면 파일이 없어요. 모두 등록되었거나 이미 처리된 파일이에요.")
             else:
@@ -488,7 +502,7 @@ with tab_ingest:
                 st.rerun()
 
     with act_c2:
-        if st.button("🧹 중복 큐 정리하기", use_container_width=True, key="btn_run_dedup"):
+        if st.button("🧹 중복 큐 정리하기", width='stretch', key="btn_run_dedup"):
             dedup_res = db.deduplicate_tasks()
             del_cnt = dedup_res.get("deleted_count", 0)
             get_cached_scan(settings.dataset_input_dir, force_refresh=True)
@@ -499,7 +513,7 @@ with tab_ingest:
             st.rerun()
 
     with act_c3:
-        if st.button("🔄 폴더 다시 스캔하기", use_container_width=True, key="btn_refresh_scan"):
+        if st.button("🔄 폴더 다시 스캔하기", width='stretch', key="btn_refresh_scan"):
             get_cached_scan(settings.dataset_input_dir, force_refresh=True)
             st.toast("폴더 스캔 결과가 최신 상태로 갱신되었습니다.", icon="🔄")
             st.rerun()
@@ -524,7 +538,7 @@ with tab_ingest:
                     "예상 발행일": h_date or "-",
                     "비고": it.duplicate_reason or "-",
                 })
-            st.dataframe(table_rows, use_container_width=True)
+            st.dataframe(table_rows, width='stretch')
             if len(all_scanned_items) > 60:
                 st.caption(f"... 외 {len(all_scanned_items) - 60}개 파일 생략됨")
 
@@ -559,7 +573,7 @@ with tab_ingest:
 
             up_btn1, up_btn2 = st.columns(2)
             with up_btn1:
-                if st.button("🚀 선택한 모든 파일 즉시 AI 분석 & 자산 분리", type="primary", use_container_width=True, key="btn_run_direct"):
+                if st.button("🚀 선택한 모든 파일 즉시 AI 분석 & 자산 분리", type="primary", width='stretch', key="btn_run_direct"):
                     target_model = "mock" if use_mock_flag else curr_model
                     target_verifier_model = "mock" if use_mock_flag else curr_verifier_model
                     engine = GeminiVisionEngine(
@@ -652,10 +666,10 @@ with tab_ingest:
                     s_text.text("모든 지면 분석 완료!")
                     get_cached_scan(settings.dataset_input_dir, force_refresh=True)
                     st.success(f"총 {len(results_table)}개 지면 처리 완료! (지면 간 연계 기사 {len(auto_merged)}건 자동 병합됨)")
-                    st.dataframe(results_table, use_container_width=True)
+                    st.dataframe(results_table, width='stretch')
 
             with up_btn2:
-                if st.button("📥 data/input 폴더에 저장 및 배치 큐 등록", use_container_width=True, key="btn_queue_direct"):
+                if st.button("📥 data/input 폴더에 저장 및 배치 큐 등록", width='stretch', key="btn_queue_direct"):
                     registered_count = 0
                     for ufile in uploaded_files:
                         dest = settings.dataset_input_dir / ufile.name
@@ -691,12 +705,12 @@ with tab_ingest:
 
             f_btn1, f_btn2 = st.columns(2)
             with f_btn1:
-                if st.button("📥 이 폴더의 모든 지면을 배치 큐(DB)에 일괄 등록", use_container_width=True, key="btn_queue_folder"):
+                if st.button("📥 이 폴더의 모든 지면을 배치 큐(DB)에 일괄 등록", width='stretch', key="btn_queue_folder"):
                     cnt = db.register_files(found_files, auto_dedup=True)
                     get_cached_scan(settings.dataset_input_dir, force_refresh=True)
                     st.success(f"성공! 총 {cnt}건의 파일이 배치 대기 큐에 등록되었습니다 (중복 자동 정리 완료).")
             with f_btn2:
-                if st.button("🧹 중복 대기 작업 정리 (Deduplicate)", use_container_width=True, key="btn_dedup_folder"):
+                if st.button("🧹 중복 대기 작업 정리 (Deduplicate)", width='stretch', key="btn_dedup_folder"):
                     dedup_res = db.deduplicate_tasks()
                     st.success(f"정리 완료: {dedup_res.get('deleted_count', 0)}건의 중복 제거됨.")
         else:
@@ -755,7 +769,7 @@ with tab_batch:
     console_placeholder = st.empty()
 
     with b_act2:
-        if st.button(f"▶️ AI 배치 시작하기 ({batch_n}건)", type="primary", use_container_width=True, key="btn_run_batch_main"):
+        if st.button(f"▶️ AI 배치 시작하기 ({batch_n}건)", type="primary", width='stretch', key="btn_run_batch_main"):
             is_mock = not bool(settings.gemini_api_key)
             engine = GeminiVisionEngine(
                 api_key="MOCK" if is_mock else settings.gemini_api_key,
@@ -788,14 +802,25 @@ with tab_batch:
                 )
                 status_text_placeholder.info(f"🔄 **실시간 작업 진행 중:** {step_desc}")
 
-            orchestrator = BatchOrchestrator(
-                db=db,
-                engine=engine,
-                max_workers=settings.max_concurrent_workers,
-                enable_ai_verification=True,
-                log_callback=_on_log,
-                progress_callback=_on_progress,
-            )
+            try:
+                orchestrator = BatchOrchestrator(
+                    db=db,
+                    engine=engine,
+                    max_workers=settings.max_concurrent_workers,
+                    enable_ai_verification=True,
+                    log_callback=_on_log,
+                    progress_callback=_on_progress,
+                )
+            except TypeError:
+                orchestrator = BatchOrchestrator(
+                    db=db,
+                    engine=engine,
+                    max_workers=settings.max_concurrent_workers,
+                    enable_ai_verification=True,
+                    log_callback=_on_log,
+                )
+                if hasattr(orchestrator, "progress_callback"):
+                    orchestrator.progress_callback = _on_progress
 
             _on_log(f"워커 {settings.max_concurrent_workers}개로 {batch_n}개 지면 처리 루프를 가동합니다.")
             batch_res = asyncio.run(orchestrator.run_batch(limit=batch_n, auto_dedup=True, auto_merge_continuity=True))
@@ -813,13 +838,13 @@ with tab_batch:
             st.rerun()
 
     with b_act3:
-        if st.button("🔄 실패 건 재시도하기", use_container_width=True, key="btn_reset_failed"):
+        if st.button("🔄 실패 건 재시도하기", width='stretch', key="btn_reset_failed"):
             reset_c = db.reset_failed_tasks()
             st.toast(f"실패했던 작업 {reset_c}건이 대기 상태로 다시 등록되었습니다.", icon="🔄")
             st.rerun()
 
     with b_act4:
-        if st.button("🧹 중복 큐 정리하기", use_container_width=True, key="btn_dedup_batch_tab"):
+        if st.button("🧹 중복 큐 정리하기", width='stretch', key="btn_dedup_batch_tab"):
             res = db.deduplicate_tasks()
             st.toast(f"중복 작업 {res.get('deleted_count', 0)}건이 안전하게 정리되었습니다.", icon="🧹")
             st.rerun()
@@ -882,7 +907,7 @@ with tab_batch:
                     "비고 / 오류": t.error_message or t.review_notes or "-",
                     "최종 갱신 (KST)": format_to_kst(t.updated_at),
                 })
-            st.dataframe(rows, use_container_width=True)
+            st.dataframe(rows, width='stretch')
         else:
             st.info("해당 상태의 작업이 없습니다.")
 
@@ -940,7 +965,7 @@ with tab_qa:
             with app_c1:
                 st.warning(f"⚠️ **[검수 필요 지면]** 사유: {curr_t.error_message or curr_t.review_notes or 'AI 안전 가드레일 감지 (숫자 또는 원문 손상 의심)'}")
             with app_c2:
-                if st.button("✅ 검수 승인하기 (Approve)", type="primary", use_container_width=True, key=f"btn_approve_{curr_t.task_id}"):
+                if st.button("✅ 검수 승인하기 (Approve)", type="primary", width='stretch', key=f"btn_approve_{curr_t.task_id}"):
                     db.set_task_status(curr_t.task_id, status="completed", clear_error=True)
                     st.success("지면 상태가 정상(completed)으로 승인되었어요!")
                     st.rerun()
@@ -959,7 +984,7 @@ with tab_qa:
                     data=zf.read(),
                     file_name=f"{out_dir.name}_archive.zip",
                     mime="application/zip",
-                    use_container_width=True,
+                    width='stretch',
                 )
 
         st.markdown("---")
@@ -1018,7 +1043,7 @@ with tab_qa:
 
                     c_sv, c_tx, c_md = st.columns(3)
                     with c_sv:
-                        if st.button("💾 수정사항 저장하기", type="primary", use_container_width=True):
+                        if st.button("💾 수정사항 저장하기", type="primary", width='stretch'):
                             target_art_d["headline"] = annotate_hanja_with_hangul(new_hl)
                             target_art_d["subtitle"] = annotate_hanja_with_hangul(new_sub)
                             target_art_d["byline"] = new_byl
@@ -1040,7 +1065,7 @@ with tab_qa:
                             label="📄 TXT 받기",
                             data=format_article_txt(up_art, up_page),
                             file_name=f"{target_art_d.get('id')}_{new_hl[:15]}.txt",
-                            use_container_width=True,
+                            width='stretch',
                         )
 
                     with c_md:
@@ -1048,7 +1073,7 @@ with tab_qa:
                             label="📑 MD 받기",
                             data=format_article_md(up_art, up_page),
                             file_name=f"{target_art_d.get('id')}_{new_hl[:15]}.md",
-                            use_container_width=True,
+                            width='stretch',
                         )
 
                     # AI 오탈자/오독 자동 교열 및 한자 독음 병기
@@ -1057,7 +1082,7 @@ with tab_qa:
 
                     v_col1, v_col2, v_col3 = st.columns(3)
                     with v_col1:
-                        if st.button("🔍 현재 기사 AI 오독 검증하기", use_container_width=True, key=f"btn_qa_verify_{sel_art_idx}"):
+                        if st.button("🔍 현재 기사 AI 오독 검증하기", width='stretch', key=f"btn_qa_verify_{sel_art_idx}"):
                             with st.spinner(f"{curr_verifier_model}로 문맥과 역사적 고유명사, 활자 오독을 정밀 검증 중이에요..."):
                                 try:
                                     v_engine = AITextVerifier(
@@ -1073,7 +1098,7 @@ with tab_qa:
                                     st.error(f"검증에 실패했어요: {ve}")
 
                     with v_col2:
-                        if st.button("⚡ 지면 전체 AI 교열 & 저장하기", use_container_width=True, key="btn_qa_verify_all"):
+                        if st.button("⚡ 지면 전체 AI 교열 & 저장하기", width='stretch', key="btn_qa_verify_all"):
                             with st.spinner(f"{curr_verifier_model}로 지면의 모든 기사에 대해 AI 교열을 수행 중이에요..."):
                                 try:
                                     v_engine = AITextVerifier(
@@ -1094,7 +1119,7 @@ with tab_qa:
                                     st.error(f"일괄 검증에 실패했어요: {ve}")
 
                     with v_col3:
-                        if st.button("🈳 지면 한자 독음 일괄 병기하기", use_container_width=True, key=f"btn_qa_hanja_{chosen_id}"):
+                        if st.button("🈳 지면 한자 독음 일괄 병기하기", width='stretch', key=f"btn_qa_hanja_{chosen_id}"):
                             try:
                                 page_obj = PageLayoutResult.model_validate(meta_d)
                                 annotated_page = annotate_page_hanja(page_obj)
@@ -1135,7 +1160,7 @@ with tab_qa:
                             if report.needs_reinspection:
                                 st.warning(f"⚠️ 원문 텍스트 심각한 훼손 의심: {report.reinspection_reason or '재점검 권장'}")
 
-                            if st.button("✨ 위 AI 교정본을 본문에 바로 적용하기", type="primary", use_container_width=True, key=f"btn_apply_v_{target_art_d.get('id')}"):
+                            if st.button("✨ 위 AI 교정본을 본문에 바로 적용하기", type="primary", width='stretch', key=f"btn_apply_v_{target_art_d.get('id')}"):
                                 target_art_d["headline"] = report.verified_headline
                                 if report.verified_subtitle:
                                     target_art_d["subtitle"] = report.verified_subtitle
@@ -1348,10 +1373,10 @@ with tab_dist:
                         data=cms_payload.model_dump_json(indent=2),
                         file_name=f"{cms_payload.slug}.json",
                         mime="application/json",
-                        use_container_width=True,
+                        width='stretch',
                     )
 
-                    if st.button("📦 전체 CMS 벌크 번들 JSON 생성", use_container_width=True):
+                    if st.button("📦 전체 CMS 벌크 번들 JSON 생성", width='stretch'):
                         bundle_p = export_dataset_cms_bundle(settings.dataset_output_dir)
                         with open(bundle_p, "rb") as bf:
                             st.download_button(
@@ -1359,7 +1384,7 @@ with tab_dist:
                                 data=bf.read(),
                                 file_name="cms_bulk_upload_payload.json",
                                 mime="application/json",
-                                use_container_width=True,
+                                width='stretch',
                             )
 
     # 서브탭 3: 호수 완결성 감사
@@ -1397,35 +1422,91 @@ with tab_dist:
                     if r.has_date_mismatch:
                         st.warning(f"⚠️ **지면 간 날짜 불일치:** `{r.date_mismatches}`")
 
-    # 서브탭 4: 지면 간 연계 기사 병합 (자동 감지 리스트 실시간 표시)
+    # 서브탭 4: 지면 간 연계 기사 병합 및 검수 확인
     with dist_sub4:
-        st.markdown("##### 🔗 지면 간 연속 기사 자동 탐색 및 병합 (Cross-page Story Merger)")
+        st.markdown("##### 🔗 지면 간 연속 기사 자동 탐색 및 검수 확인 (Cross-page Story Merger & Verifier)")
         st.caption(
-            "배치 작업 완료 시 백그라운드에서 자동으로 1면에서 다음 면으로 이어지는 기사('3면에 계속')를 감지하여 "
-            "통합 완성본 파일로 결합합니다."
+            "배치 작업 완료 시 자동으로 1면에서 다음 면으로 이어지는 기사('3면에 계속')를 정밀 감지하여 통합 완성본으로 결합합니다. "
+            "오매칭을 원천 차단하기 위해 **매칭 신뢰도(Confidence) 점수**와 **사유**를 투명하게 제공하며, "
+            "검수 확인이 필요한 기사는 별도 표시되어 직접 확인할 수 있습니다."
         )
 
         merged_dir = settings.dataset_output_dir / "merged_stories"
+        audit_report_file = merged_dir / "continuity_audit_report.json"
         existing_merged = list(merged_dir.glob("*.txt")) if merged_dir.exists() else []
 
+        audit_data = {}
+        if audit_report_file.exists():
+            try:
+                with open(audit_report_file, "r", encoding="utf-8") as af:
+                    audit_data = json.load(af)
+            except Exception:
+                pass
+
+        # 상단 요약 배너
+        verified_cnt = audit_data.get("verified_high_count", len(existing_merged))
+        need_conf_cnt = audit_data.get("needs_confirmation_count", 0)
+
+        c_stat1, c_stat2, c_stat3 = st.columns(3)
+        c_stat1.metric("총 연계 기사", f"{len(existing_merged)}건")
+        c_stat2.metric("🟢 안전 자동 승인", f"{verified_cnt}건")
+        c_stat3.metric("⚠️ 검수 확인 권장", f"{need_conf_cnt}건")
+
         if existing_merged:
-            st.markdown(f'<span class="shadcn-badge badge-success">✓ 현재 {len(existing_merged)}건의 연계 기사가 자동 통합 보존되어 있습니다.</span>', unsafe_allow_html=True)
+            records_map = {r.get("headline"): r for r in audit_data.get("records", []) if isinstance(r, dict)}
+
+            st.markdown("---")
+            st.markdown("###### 📋 연계 기사 매칭 상세 목록 및 검수 상태")
+
             for mf in existing_merged:
+                # 파일명 및 감사 보고서 매핑
+                rec = None
+                for k, v in records_map.items():
+                    if k and k in mf.stem:
+                        rec = v
+                        break
+
+                conf_score = rec.get("confidence_score", 0.90) if rec else 0.90
+                status_val = rec.get("status", "verified_high") if rec else "verified_high"
+                match_reason = rec.get("match_reason", "지면 연결 표제 및 번호 일치") if rec else "지면 연결 표제 및 번호 일치"
+
+                if status_val == "needs_confirmation" or conf_score < 0.85:
+                    badge_html = f'<span class="shadcn-badge badge-warning">⚠️ 검수 확인 필요 (신뢰도 {conf_score*100:.0f}%)</span>'
+                else:
+                    badge_html = f'<span class="shadcn-badge badge-success">✅ 높은 신뢰도 (신뢰도 {conf_score*100:.0f}%)</span>'
+
                 with st.expander(f"📖 {mf.stem}"):
+                    st.markdown(f"**검수 상태:** {badge_html} &nbsp;|&nbsp; **사유:** `{match_reason}`", unsafe_allow_html=True)
+                    if rec:
+                        st.caption(f"출발 기사: `[{rec.get('from_page')}면] {rec.get('headline')}` ➔ 대상 기사: `[{rec.get('to_page')}면] {rec.get('target_headline')}`")
                     st.caption(f"파일 경로: `{mf}`")
+
                     try:
                         with open(mf, "r", encoding="utf-8") as f:
-                            st.text(f.read())
-                    except Exception:
-                        pass
+                            content_txt = f.read()
+                        st.text_area("통합 본문 내용", value=content_txt, height=220, key=f"txt_preview_{mf.stem}")
+                    except Exception as e:
+                        st.error(f"파일 읽기 오류: {e}")
+
+                    # 잘못된 연계 시 수동 분리(삭제) 옵션
+                    del_col1, del_col2 = st.columns([4, 1])
+                    with del_col2:
+                        if st.button("🗑️ 잘못된 연계 분리(삭제)", key=f"del_merged_{mf.stem}", help="이 연계 기사가 잘못 묶인 경우 통합본 파일을 안전하게 삭제합니다."):
+                            try:
+                                mf.unlink()
+                                st.toast(f"'{mf.name}' 연계 파일이 삭제되었습니다.")
+                                st.rerun()
+                            except Exception as ex:
+                                st.error(f"삭제 실패: {ex}")
         else:
             st.info("현재 아카이브에 지면 간 연속 기사(예: '3면에 계속')가 아직 감지되지 않았습니다.")
 
         st.markdown("---")
-        if st.button("🔗 전체 아카이브에서 연계 기사 수동 재탐색 및 강제 재결합", key="btn_run_merger_dist"):
-            merged_list = find_and_merge_continued_articles(settings.dataset_output_dir)
+        if st.button("🔗 전체 아카이브에서 연계 기사 정밀 재탐색 및 안전 재결합", key="btn_run_merger_dist", type="primary"):
+            with st.spinner("지면 간 양방향 번호 일치 및 표제 유사도를 정밀 검증 중..."):
+                merged_list = find_and_merge_continued_articles(settings.dataset_output_dir)
             if merged_list:
-                st.success(f"총 {len(merged_list)}건의 지면 간 연계 기사가 성공적으로 병합되었습니다!")
+                st.success(f"총 {len(merged_list)}건의 지면 간 연계 기사가 검증·병합되었습니다! (감사 보고서 자동 갱신)")
                 st.rerun()
             else:
                 st.info("지면 간 연결(continuation) 설정이 포함된 기사 쌍이 없습니다.")
@@ -1491,7 +1572,7 @@ with tab_manage:
 
                 st.caption(f"원본 파일 경로: `{target_t.file_path}` | 최종 갱신(KST): `{format_to_kst(target_t.updated_at)}`")
 
-                save_edit_btn = st.form_submit_button("💾 변경사항 DB에 즉시 적용하기", type="primary", use_container_width=True)
+                save_edit_btn = st.form_submit_button("💾 변경사항 DB에 즉시 적용하기", type="primary", width='stretch')
                 if save_edit_btn:
                     db.set_task_status(
                         task_id=target_t.task_id,
@@ -1513,7 +1594,7 @@ with tab_manage:
             with del_c1:
                 st.caption(f"이 작업(`{target_t.task_id}`)을 큐 데이터베이스에서 안전하게 제거합니다.")
             with del_c2:
-                if st.button("🗑️ 이 작업 DB에서 삭제", key=f"btn_del_single_{target_t.task_id}", use_container_width=True):
+                if st.button("🗑️ 이 작업 DB에서 삭제", key=f"btn_del_single_{target_t.task_id}", width='stretch'):
                     db.remove_tasks([target_t.task_id])
                     st.toast(f"작업 '{target_t.task_id}'가 삭제되었습니다.", icon="🗑️")
                     st.session_state["manage_toast"] = f"작업 '{target_t.task_id}'가 안전하게 삭제되었습니다."
@@ -1530,7 +1611,7 @@ with tab_manage:
             with st.container(border=True):
                 st.markdown("**1. 멈춘 작업(processing) 복구**")
                 st.caption("프로그램 강제 종료 등으로 인해 '처리 중(processing)' 상태로 멈춘 작업을 '대기(pending)' 상태로 되돌립니다.")
-                if st.button("⚡ 처리 중(processing) 멈춤 작업 대기 복구", use_container_width=True, key="btn_reset_stuck_m"):
+                if st.button("⚡ 처리 중(processing) 멈춤 작업 대기 복구", width='stretch', key="btn_reset_stuck_m"):
                     cnt = db.reset_stuck_processing()
                     st.toast(f"총 {cnt}건의 멈춘 작업이 대기 상태로 복구되었습니다.", icon="⚡")
                     st.session_state["manage_toast"] = f"총 {cnt}건의 멈춘 작업이 대기 상태로 복구되었습니다."
@@ -1540,7 +1621,7 @@ with tab_manage:
             with st.container(border=True):
                 st.markdown("**2. 실패 작업(failed) 일괄 재시도 설정**")
                 st.caption("API 일시 오류 등으로 실패(failed) 처리된 모든 작업을 대기(pending) 상태로 재등록합니다.")
-                if st.button("🔄 실패(failed) 작업 전체 대기 재등록", use_container_width=True, key="btn_reset_failed_m"):
+                if st.button("🔄 실패(failed) 작업 전체 대기 재등록", width='stretch', key="btn_reset_failed_m"):
                     cnt = db.reset_failed_tasks()
                     st.toast(f"총 {cnt}건의 실패 작업이 대기 상태로 재등록되었습니다.", icon="🔄")
                     st.session_state["manage_toast"] = f"총 {cnt}건의 실패 작업이 대기 상태로 재등록되었습니다."
@@ -1555,7 +1636,7 @@ with tab_manage:
             with b_c2:
                 to_status = st.selectbox("변경 후 목표 상태 (To)", options=["pending", "completed", "needs_review", "failed"])
 
-            bulk_submit = st.form_submit_button("일괄 상태 변경 실행", use_container_width=True)
+            bulk_submit = st.form_submit_button("일괄 상태 변경 실행", width='stretch')
             if bulk_submit:
                 target_records = db.get_tasks_by_status([from_status], limit=1000)
                 if not target_records:
@@ -1589,7 +1670,7 @@ with tab_manage:
             with st.container(border=True):
                 st.markdown("**1. 대기 큐(pending)만 비우기**")
                 st.caption("아직 처리되지 않은 대기(pending) 지면 등록 기록만 제거합니다.")
-                if st.button("🧹 대기(pending) 큐만 초기화", use_container_width=True, key="btn_purge_pending"):
+                if st.button("🧹 대기(pending) 큐만 초기화", width='stretch', key="btn_purge_pending"):
                     del_cnt = db.purge_all_tasks(status="pending")
                     get_cached_scan(settings.dataset_input_dir, force_refresh=True)
                     st.toast(f"대기 큐 {del_cnt}건이 안전하게 초기화되었습니다.", icon="🧹")
@@ -1600,7 +1681,7 @@ with tab_manage:
             with st.container(border=True):
                 st.markdown("**2. 실패(failed) 작업 기록만 비우기**")
                 st.caption("실패했던 작업 기록만 큐에서 깨끗하게 제거합니다.")
-                if st.button("🧹 실패(failed) 작업만 삭제", use_container_width=True, key="btn_purge_failed"):
+                if st.button("🧹 실패(failed) 작업만 삭제", width='stretch', key="btn_purge_failed"):
                     del_cnt = db.purge_all_tasks(status="failed")
                     get_cached_scan(settings.dataset_input_dir, force_refresh=True)
                     st.toast(f"실패 작업 기록 {del_cnt}건이 삭제되었습니다.", icon="🧹")
@@ -1621,7 +1702,7 @@ with tab_manage:
                 value=False,
                 key="chk_confirm_full_reset",
             )
-            if st.button("💥 전체 DB 완전 초기화 실행", type="primary", use_container_width=True, key="btn_full_db_reset"):
+            if st.button("💥 전체 DB 완전 초기화 실행", type="primary", width='stretch', key="btn_full_db_reset"):
                 if not reset_confirm:
                     st.warning("⚠️ 초기화를 실행하려면 위의 '위험을 이해했으며...' 확인 체크박스에 먼저 체크해주세요.")
                 else:

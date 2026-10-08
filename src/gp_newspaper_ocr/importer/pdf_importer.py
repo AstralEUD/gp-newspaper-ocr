@@ -27,17 +27,19 @@ def extract_pdf_to_images(
         stem = file_stem
 
     extracted_images: List[Path] = []
-    total_pages = len(doc)
-
-    for i in range(total_pages):
-        page = doc[i]
-        # scale=3.0 -> 300 DPI에 준하는 고화질 렌더링
-        pil_image = page.render(scale=scale).to_pil()
-        page_num = i + 1
-        out_name = f"{stem}_p{page_num:02d}.jpg"
-        out_path = output_dir / out_name
-        pil_image.save(out_path, format="JPEG", quality=95)
-        extracted_images.append(out_path)
+    try:
+        total_pages = len(doc)
+        for i in range(total_pages):
+            page = doc[i]
+            # scale=3.0 -> 300 DPI에 준하는 고화질 렌더링
+            pil_image = page.render(scale=scale).to_pil()
+            page_num = i + 1
+            out_name = f"{stem}_p{page_num:02d}.jpg"
+            out_path = output_dir / out_name
+            pil_image.save(out_path, format="JPEG", quality=95)
+            extracted_images.append(out_path)
+    finally:
+        doc.close()
 
     return extracted_images
 
@@ -57,18 +59,18 @@ def import_newspaper_document(
     elif suffix in {".tif", ".tiff"}:
         # 멀티프레임 TIFF 처리
         output_dir.mkdir(parents=True, exist_ok=True)
-        img = Image.open(file_path)
         extracted: List[Path] = []
-        frame_idx = 0
-        while True:
-            try:
-                img.seek(frame_idx)
-                out_path = output_dir / f"{file_path.stem}_p{frame_idx + 1:02d}.jpg"
-                img.convert("RGB").save(out_path, format="JPEG", quality=95)
-                extracted.append(out_path)
-                frame_idx += 1
-            except EOFError:
-                break
+        with Image.open(file_path) as img:
+            frame_idx = 0
+            while True:
+                try:
+                    img.seek(frame_idx)
+                    out_path = output_dir / f"{file_path.stem}_p{frame_idx + 1:02d}.jpg"
+                    img.convert("RGB").save(out_path, format="JPEG", quality=95)
+                    extracted.append(out_path)
+                    frame_idx += 1
+                except EOFError:
+                    break
         return extracted
     elif suffix in {".jpg", ".jpeg", ".png"}:
         # 단일 이미지인 경우 대상 폴더에 복사 또는 반환

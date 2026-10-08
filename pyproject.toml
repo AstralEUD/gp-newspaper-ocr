@@ -17,6 +17,7 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "tqdm>=4.66.0",
     "pypdfium2>=4.0.0",
+    "hanja>=0.15.0",
 ]
 
 [project.scripts]

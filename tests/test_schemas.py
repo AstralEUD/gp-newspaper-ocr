@@ -117,3 +117,28 @@ def test_full_page_layout_result_serialization():
     assert len(result.articles) == 1
     assert len(result.visual_assets) == 1
     assert len(result.standalone_contents) == 1
+
+
+def test_schema_robust_guardrails():
+    # 1. 0~1000 범위 초과/미만 좌표의 자동 클램핑
+    clamped_box = Box(ymin=-5.0, xmin=-10.0, ymax=1005.0, xmax=1010.0)
+    assert clamped_box.ymin == 0.0
+    assert clamped_box.xmin == 0.0
+    assert clamped_box.ymax == 1000.0
+    assert clamped_box.xmax == 1000.0
+
+    clamped_pt = Point(x=-3.0, y=1050.0)
+    assert clamped_pt.x == 0.0
+    assert clamped_pt.y == 1000.0
+
+    # 2. '1면', '3면' 문자열 형식 면수 자동 파싱
+    page = PageLayoutResult(page_num="1면", issue_date="1994-10-18")
+    assert page.page_num == 1
+
+    cont = ContinuationInfo(direction="3면에 계속", target_page="제3면")
+    assert cont.direction == "to_page"
+    assert cont.target_page == 3
+
+    # 3. 빈 헤드라인 대체
+    art = Article(id="art_01", headline="")
+    assert art.headline == "(제목 없음)"

@@ -263,28 +263,33 @@ class GeminiVisionEngine:
                     logger.error(f"[GeminiVisionEngine] Gemini 분석 호출 실패: {e}")
                     raise
 
+        usage_info = {}
         if hasattr(response, "usage_metadata") and response.usage_metadata:
-            self.last_usage = {
+            usage_info = {
                 "prompt_tokens": getattr(response.usage_metadata, "prompt_token_count", 0) or 0,
                 "output_tokens": getattr(response.usage_metadata, "candidates_token_count", 0) or 0,
                 "total_tokens": getattr(response.usage_metadata, "total_token_count", 0) or 0,
             }
+            self.last_usage = usage_info
 
         raw_text = response.text or ""
         cleaned_json = self._clean_json_text(raw_text)
 
         try:
-            return PageLayoutResult.model_validate_json(cleaned_json)
+            res = PageLayoutResult.model_validate_json(cleaned_json)
         except Exception as e:
             try:
                 parsed_dict = json.loads(cleaned_json)
-                return PageLayoutResult.model_validate(parsed_dict)
+                res = PageLayoutResult.model_validate(parsed_dict)
             except Exception:
                 raise ValueError(
                     f"Gemini 응답을 PageLayoutResult 스키마로 변환하는데 실패했습니다.\n"
                     f"원인: {e}\n"
                     f"원본 응답 앞 500자: {raw_text[:500]}"
                 )
+
+        res._usage = usage_info
+        return res
 
     async def analyze_page_async(
         self,
@@ -299,8 +304,11 @@ class GeminiVisionEngine:
         """
         if self.mock_mode:
             await asyncio.sleep(0.3)  # 비동기 지연 시뮬레이션
-            self.last_usage = {"prompt_tokens": 1200, "output_tokens": 850, "total_tokens": 2050}
-            return self._create_mock_result(image_input)
+            mock_usage = {"prompt_tokens": 1200, "output_tokens": 850, "total_tokens": 2050}
+            self.last_usage = mock_usage
+            res = self._create_mock_result(image_input)
+            res._usage = mock_usage
+            return res
 
         client = self._ensure_client()
         image = self._load_image(image_input)
@@ -337,26 +345,31 @@ class GeminiVisionEngine:
                     logger.error(f"[GeminiVisionEngine] Gemini 비동기 분석 호출 실패: {e}")
                     raise
 
+        usage_info = {}
         if hasattr(response, "usage_metadata") and response.usage_metadata:
-            self.last_usage = {
+            usage_info = {
                 "prompt_tokens": getattr(response.usage_metadata, "prompt_token_count", 0) or 0,
                 "output_tokens": getattr(response.usage_metadata, "candidates_token_count", 0) or 0,
                 "total_tokens": getattr(response.usage_metadata, "total_token_count", 0) or 0,
             }
+            self.last_usage = usage_info
 
         raw_text = response.text or ""
         cleaned_json = self._clean_json_text(raw_text)
 
         try:
-            return PageLayoutResult.model_validate_json(cleaned_json)
+            res = PageLayoutResult.model_validate_json(cleaned_json)
         except Exception as e:
             try:
                 parsed_dict = json.loads(cleaned_json)
-                return PageLayoutResult.model_validate(parsed_dict)
+                res = PageLayoutResult.model_validate(parsed_dict)
             except Exception:
                 raise ValueError(
                     f"Gemini 비동기 응답을 PageLayoutResult 스키마로 변환하는데 실패했습니다.\n"
                     f"원인: {e}\n"
                     f"원본 응답 앞 500자: {raw_text[:500]}"
                 )
+
+        res._usage = usage_info
+        return res
 

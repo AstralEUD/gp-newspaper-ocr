@@ -69,3 +69,14 @@ def test_fts5_article_search(tmp_path: Path):
     # 5. 다중 어절 검색
     results_multi = engine.search("민주항쟁 특별")
     assert len(results_multi) >= 1
+
+    # 6. 한글 복합어 부분 일치 ("총학생회" 중 "학생회" 검색)
+    results_sub = engine.search("학생회")
+    assert len(results_sub) >= 1
+    assert "총학생회" in results_sub[0]["headline"]
+
+    # 7. 2음절 단어 검색 ("선거", "등록")
+    results_2char = engine.search("선거")
+    assert len(results_2char) >= 1
+    assert "선거" in results_2char[0]["headline"]
+    assert "<mark" in results_2char[0]["highlight_snippet"]

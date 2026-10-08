@@ -58,6 +58,10 @@ class Settings(BaseModel):
     price_output_per_1m: float = Field(
         default_factory=lambda: float(os.getenv("PRICE_OUTPUT_PER_1M", "0"))
     )
+    # CMS 웹 뉴스 발행용 미디어 베이스 URL (예: "/media", "https://cdn.myuniv.ac.kr")
+    media_cdn_base_url: str = Field(
+        default_factory=lambda: os.getenv("MEDIA_CDN_BASE_URL", "/media")
+    )
 
     def ensure_directories(self) -> None:
         """필요한 데이터 디렉토리를 생성합니다."""

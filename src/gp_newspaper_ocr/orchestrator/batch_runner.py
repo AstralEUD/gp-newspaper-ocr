@@ -29,6 +29,7 @@ class BatchOrchestrator:
         enable_ai_verification: bool = True,
         log_callback: Optional[Callable[[str], None]] = None,
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
+        **kwargs: Any,
     ):
         self.db = db
         self.engine = engine or GeminiVisionEngine()
@@ -95,7 +96,8 @@ class BatchOrchestrator:
                         finally:
                             doc.close()
                     else:
-                        image = Image.open(file_path)
+                        with Image.open(file_path) as img:
+                            image = img.convert("RGB")
 
                     from gp_newspaper_ocr.extractor.preprocessor import preprocess_newspaper_page
                     image = preprocess_newspaper_page(image)
@@ -104,8 +106,8 @@ class BatchOrchestrator:
                     page_result = await self.engine.analyze_page_async(image)
                     raw_page_result = page_result.model_copy(deep=True)
 
-                    if getattr(self.engine, "last_usage", None):
-                        u = self.engine.last_usage
+                    u = getattr(page_result, "_usage", None) or getattr(self.engine, "last_usage", None)
+                    if u:
                         self.db.record_usage(
                             task_id=task.task_id,
                             call_type="vlm_layout",
@@ -128,11 +130,11 @@ class BatchOrchestrator:
                                 api_key=self.engine.api_key,
                                 model_name=verifier_model,
                             )
-                            self.log(f"[{task.task_id}] AI 텍스트 검증 및 오독 교정 중...")
-                            page_result, verification_summary = await verifier.verify_page_articles_async(page_result)
+                            self.log(f"[{task.task_id}] AI 텍스트 검증 및 오독 일괄 교정 중 (Batch Verification)...")
+                            page_result, verification_summary = await verifier.verify_page_articles_batch_async(page_result)
 
-                            if getattr(verifier, "last_usage", None):
-                                vu = verifier.last_usage
+                            vu = getattr(verification_summary, "total_usage", None) or getattr(verifier, "last_usage", None)
+                            if vu:
                                 self.db.record_usage(
                                     task_id=task.task_id,
                                     call_type="ai_verification",

@@ -2,6 +2,13 @@ from __future__ import annotations
 
 import re
 from typing import Dict, Optional
+
+try:
+    import hanja
+    HANJA_LIB_AVAILABLE = True
+except ImportError:
+    HANJA_LIB_AVAILABLE = False
+
 from gp_newspaper_ocr.models.schemas import PageLayoutResult, Article
 
 # 대학 및 신문 기사에서 빈번하게 등장하는 대표적 한자 어휘 사전
@@ -238,7 +245,6 @@ COMMON_HANJA_WORDS: Dict[str, str] = {
     "本部": "본부",
     "支部": "지부",
     "分校": "분교",
-    "캠퍼스": "캠퍼스",
     "慶北": "경북",
     "慶國": "경국",
     "慶國大": "경국대",
@@ -247,7 +253,6 @@ COMMON_HANJA_WORDS: Dict[str, str] = {
     "慶北大學校": "경북대학교",
     "安東": "안동",
     "大邱": "대구",
-    "서울": "서울",
     "韓國": "한국",
     "大韓民國": "대한민국",
     "政府": "정부",
@@ -296,7 +301,6 @@ COMMON_HANJA_WORDS: Dict[str, str] = {
     "單科大學": "단과대학",
     "人文大": "인문대",
     "社會大": "사회대",
-    "自然대": "자연대",
     "自然大": "자연대",
     "工科大": "공과대",
     "師範大": "사범대",
@@ -329,7 +333,7 @@ COMMON_HANJA_CHARS: Dict[str, str] = {
     "館": "관", "硏": "연", "究": "구", "所": "소", "術": "술", "科": "과",
     "部": "부", "院": "원", "專": "전", "攻": "공", "碩": "석", "士": "사",
     "博": "박", "位": "위", "論": "논", "文": "문", "發": "발", "表": "표",
-    "討": "토", "審": "심", "議": "의", "委": "위", "員": "원", "理": "이",
+    "討": "토", "審": "심", "議": "의", "委": "위", "員": "원", "理": "리",
     "事": "사", "同": "동", "門": "문", "開": "개", "創": "창", "刊": "간",
     "記": "기", "念": "념", "祝": "축", "祭": "제", "體": "체", "育": "육",
     "登": "등", "錄": "록", "金": "금", "奬": "장", "豫": "예", "算": "산",
@@ -381,40 +385,80 @@ COMMON_HANJA_CHARS: Dict[str, str] = {
 
 def convert_hanja_word_to_hangul(hanja_word: str) -> str:
     """단일 한자 단어 또는 어절을 한글 독음으로 변환합니다."""
+    if not hanja_word:
+        return ""
+
     # 1. 복합 어휘 사전에 등록되어 있는지 우선 확인
     if hanja_word in COMMON_HANJA_WORDS:
         return COMMON_HANJA_WORDS[hanja_word]
 
-    # 2. 어휘 사전 매칭이 없으면 글자 단위 매핑
+    # 2. 대용량 한국어 한자 라이브러리(KS X 1001 및 Unihan 전역 한자) 활용 완전 변환
+    if HANJA_LIB_AVAILABLE:
+        converted = hanja.translate(hanja_word, "substitution")
+        if not any('\u4e00' <= ch <= '\u9fff' for ch in converted):
+            return converted
+
+    # 3. 폴백: 복합 어휘 사전 및 내장 글자 사전 기반 탐욕적(Greedy) 전방 일치 변환
     result = []
-    for ch in hanja_word:
-        result.append(COMMON_HANJA_CHARS.get(ch, ch))
+    i = 0
+    n = len(hanja_word)
+    while i < n:
+        matched = False
+        # 긴 단어 우선 매칭 (최대 길이 8부터 2까지)
+        for length in range(min(8, n - i), 1, -1):
+            sub = hanja_word[i : i + length]
+            if sub in COMMON_HANJA_WORDS:
+                result.append(COMMON_HANJA_WORDS[sub])
+                i += length
+                matched = True
+                break
+        if not matched:
+            ch = hanja_word[i]
+            if HANJA_LIB_AVAILABLE:
+                result.append(hanja.translate(ch, "substitution"))
+            else:
+                result.append(COMMON_HANJA_CHARS.get(ch, ch))
+            i += 1
+
     return "".join(result)
 
 
 def annotate_hanja_with_hangul(text: str) -> str:
     """
-    텍스트 내의 모든 한자(漢字) 블록을 찾아 원문 한자 뒤에 괄호로 한글 독음을 병기합니다.
-    예: '이번 總學生會 選擧는' -> '이번 總學生會(총학생회) 選擧(선거)는'
-    이미 괄호로 한글이 병기되어 있는 경우(예: '總學生會(총학생회)')는 중복 병기하지 않습니다.
+    텍스트 내의 모든 한자(漢字) 블록을 찾아 원문 한자 뒤에 괄호로 한글 독음을 완전 병기합니다.
+    예: '대한 測定方法등의 하나이며 心理檢査의 原理인 知能檢査의 發達'
+        -> '대한 測定方法(측정방법)등의 하나이며 心理檢査(심리검사)의 原理(원리)인 知能檢査(지능검사)의 發達(발달)'
+
+    - 이미 괄호로 한글이 정확히 병기되어 있는 경우(예: '發達(발달)')는 중복 병기하지 않습니다.
+    - 기존에 잘못되거나 불완전한 독음이 병기된 경우(예: '原理(원이)')는 정확한 표준 독음('原理(원리)')으로 자동 교정합니다.
+    - 한자 뒤의 괄호가 독음이 아닌 별도 문장/주석인 경우(예: '學生 (전원 참석)')는 괄호 구문을 보존합니다.
+    - 미등록 희귀 한자 등으로 일부 글자가 한글로 변환되지 못하고 한자가 잔존하는 경우 원문을 보존합니다.
     """
     if not text:
         return ""
 
-    # 한자 블록과 뒤따르는 기존 괄호 독음 그룹 감지
-    pattern = re.compile(r"([\u4e00-\u9fff]+)(\s*[\(\（][^\)\）]+[\)\）])?")
+    # 한자 블록과 뒤따르는 한글 괄호 감지
+    pattern = re.compile(r"([\u4e00-\u9fff]+)(?:\s*[\(\（]\s*([가-힣\s]+)\s*[\)\）])?")
 
     def _replace_match(match: re.Match) -> str:
         hanja_block = match.group(1)
-        existing_parens = match.group(2)
-        if existing_parens:
-            # 이미 괄호 독음이 표기되어 있으므로 원문 유지
-            return match.group(0)
+        existing_hangul = match.group(2)
 
         hangul_reading = convert_hanja_word_to_hangul(hanja_block)
-        # 만약 한글로 전혀 변환되지 않았다면 원문 유지
-        if hangul_reading == hanja_block:
-            return hanja_block
+        # 만약 한글로 전혀 변환되지 않았거나, 변환 결과에 여전히 한자가 남아있는 불완전 변환인 경우 원문 유지
+        if hangul_reading == hanja_block or any('\u4e00' <= ch <= '\u9fff' for ch in hangul_reading):
+            return match.group(0)
+
+        if existing_hangul:
+            clean_exist = existing_hangul.replace(" ", "")
+            # 독음 괄호인지 판별: 음절 길이가 한자 길이와 부합할 때만 독음 괄호로 간주
+            if len(clean_exist) <= len(hanja_block) + 1:
+                # 이미 정확히 병기되어 있거나 잘못된 독음(예: 原理(원이))인 경우 표준 독음으로 완전 병기/교정
+                return f"{hanja_block}({hangul_reading})"
+            else:
+                # 독음이 아닌 별도의 괄호 설명 문장인 경우 구문 보존
+                return f"{hanja_block}({hangul_reading}) ({existing_hangul})"
+
         return f"{hanja_block}({hangul_reading})"
 
     return pattern.sub(_replace_match, text)

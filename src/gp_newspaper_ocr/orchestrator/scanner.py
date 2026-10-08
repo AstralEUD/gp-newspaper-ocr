@@ -136,7 +136,10 @@ def scan_and_analyze_directory(
             try:
                 import pypdfium2 as pdfium
                 doc = pdfium.PdfDocument(str(p))
-                pdf_pages = len(doc)
+                try:
+                    pdf_pages = len(doc)
+                finally:
+                    doc.close()
             except Exception:
                 pass
 

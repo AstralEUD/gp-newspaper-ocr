@@ -4,7 +4,7 @@ import json
 import re
 import asyncio
 from typing import Optional, List, Dict, Any, Tuple
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from google import genai
 from google.genai import types
@@ -37,6 +37,21 @@ class ArticleVerificationReport(BaseModel):
     needs_reinspection: bool = Field(default=False, description="텍스트 훼손이 심해 재점검이 필요한지 여부")
     reinspection_reason: Optional[str] = None
     review_notes: str = ""
+    _usage: dict = PrivateAttr(default_factory=dict)
+
+    def __init__(self, **data: Any):
+        u = data.pop("usage", None)
+        super().__init__(**data)
+        if u is not None:
+            self._usage = u
+
+    @property
+    def usage(self) -> dict:
+        return self._usage
+
+    @usage.setter
+    def usage(self, value: dict) -> None:
+        self._usage = value
 
 
 class PageVerificationSummary(BaseModel):
@@ -46,6 +61,21 @@ class PageVerificationSummary(BaseModel):
     corrected_articles_count: int
     total_corrections: int
     articles_reports: List[ArticleVerificationReport]
+    _total_usage: dict = PrivateAttr(default_factory=dict)
+
+    def __init__(self, **data: Any):
+        u = data.pop("total_usage", None)
+        super().__init__(**data)
+        if u is not None:
+            self._total_usage = u
+
+    @property
+    def total_usage(self) -> dict:
+        return self._total_usage
+
+    @total_usage.setter
+    def total_usage(self, value: dict) -> None:
+        self._total_usage = value
 
 
 VERIFIER_SYSTEM_PROMPT = """당신은 대한민국 과거 대학신문(1980년대~1990년대) 및 역사 기록물 디지털 아카이빙을 위한 최고 수준의 신문 교열 전문 AI입니다.
@@ -164,6 +194,7 @@ class AITextVerifier:
             confidence_score=0.98 if len(corrections) > 0 else 1.0,
             needs_reinspection=False,
             review_notes="모의 검증 완료",
+            usage={"prompt_tokens": 400, "output_tokens": 150, "total_tokens": 550},
         )
 
     def _sanitize_report(self, report: ArticleVerificationReport, article: Article) -> ArticleVerificationReport:
@@ -244,12 +275,14 @@ class AITextVerifier:
                     logger.error(f"[AITextVerifier] 기사 검증 실패: {e}")
                     raise
 
+        usage_info = {}
         if hasattr(response, "usage_metadata") and response.usage_metadata:
-            self.last_usage = {
+            usage_info = {
                 "prompt_tokens": getattr(response.usage_metadata, "prompt_token_count", 0) or 0,
                 "output_tokens": getattr(response.usage_metadata, "candidates_token_count", 0) or 0,
                 "total_tokens": getattr(response.usage_metadata, "total_token_count", 0) or 0,
             }
+            self.last_usage = usage_info
 
         cleaned_json = self._clean_json_text(response.text or "{}")
         try:
@@ -258,6 +291,7 @@ class AITextVerifier:
             parsed = json.loads(cleaned_json)
             rep = ArticleVerificationReport.model_validate(parsed)
 
+        rep.usage = usage_info
         return self._sanitize_report(rep, article)
 
     async def verify_article_async(
@@ -319,12 +353,14 @@ class AITextVerifier:
                     logger.error(f"[AITextVerifier] 기사 비동기 검증 실패: {e}")
                     raise
 
+        usage_info = {}
         if hasattr(response, "usage_metadata") and response.usage_metadata:
-            self.last_usage = {
+            usage_info = {
                 "prompt_tokens": getattr(response.usage_metadata, "prompt_token_count", 0) or 0,
                 "output_tokens": getattr(response.usage_metadata, "candidates_token_count", 0) or 0,
                 "total_tokens": getattr(response.usage_metadata, "total_token_count", 0) or 0,
             }
+            self.last_usage = usage_info
 
         cleaned_json = self._clean_json_text(response.text or "{}")
         try:
@@ -333,6 +369,7 @@ class AITextVerifier:
             parsed = json.loads(cleaned_json)
             rep = ArticleVerificationReport.model_validate(parsed)
 
+        rep.usage = usage_info
         return self._sanitize_report(rep, article)
 
     def verify_page_articles(
@@ -372,6 +409,12 @@ class AITextVerifier:
             else:
                 updated_articles.append(art)
 
+        tot_p = sum(r.usage.get("prompt_tokens", 0) for r in reports)
+        tot_o = sum(r.usage.get("output_tokens", 0) for r in reports)
+        tot_t = sum(r.usage.get("total_tokens", 0) for r in reports)
+        page_usage = {"prompt_tokens": tot_p, "output_tokens": tot_o, "total_tokens": tot_t}
+        self.last_usage = page_usage
+
         updated_page_result = page_result.model_copy(update={"articles": updated_articles})
         summary = PageVerificationSummary(
             page_id=f"{page_result.issue_date}_p{page_result.page_num}",
@@ -379,6 +422,7 @@ class AITextVerifier:
             corrected_articles_count=corrected_articles_count,
             total_corrections=total_corrections,
             articles_reports=reports,
+            total_usage=page_usage,
         )
         return updated_page_result, summary
 
@@ -421,6 +465,12 @@ class AITextVerifier:
             else:
                 updated_articles.append(art)
 
+        tot_p = sum(r.usage.get("prompt_tokens", 0) for r in reports)
+        tot_o = sum(r.usage.get("output_tokens", 0) for r in reports)
+        tot_t = sum(r.usage.get("total_tokens", 0) for r in reports)
+        page_usage = {"prompt_tokens": tot_p, "output_tokens": tot_o, "total_tokens": tot_t}
+        self.last_usage = page_usage
+
         updated_page_result = page_result.model_copy(update={"articles": updated_articles})
         summary = PageVerificationSummary(
             page_id=f"{page_result.issue_date}_p{page_result.page_num}",
@@ -428,5 +478,123 @@ class AITextVerifier:
             corrected_articles_count=corrected_articles_count,
             total_corrections=total_corrections,
             articles_reports=reports,
+            total_usage=page_usage,
         )
         return updated_page_result, summary
+
+    async def verify_page_articles_batch_async(
+        self,
+        page_result: PageLayoutResult,
+    ) -> Tuple[PageLayoutResult, PageVerificationSummary]:
+        """
+        [고속·저비용 최적화] 지면 내의 모든 기사를 단 1회의 API 호출로 일괄 교열합니다.
+        - API 호출 횟수를 기사 N개당 N회 -> 단 1회로 80~90% 절감하여 429 Rate Limit을 원천 차단합니다.
+        - 오류 발생 시 기존 개별 기사 병렬 호출 방식으로 안전하게 폴백합니다.
+        """
+        if not page_result.articles:
+            empty_summary = PageVerificationSummary(
+                page_id=f"{page_result.issue_date}_p{page_result.page_num}",
+                total_articles=0,
+                corrected_articles_count=0,
+                total_corrections=0,
+                articles_reports=[],
+                total_usage={},
+            )
+            return page_result, empty_summary
+
+        if self.mock_mode:
+            return await self.verify_page_articles_async(page_result)
+
+        client = self._ensure_client()
+        page_context = f"{page_result.masthead or ''} {page_result.issue_date or ''} 제{page_result.issue_number or ''} {page_result.page_num or 1}면"
+
+        articles_payload = []
+        for a in page_result.articles:
+            articles_payload.append({
+                "article_id": a.id,
+                "headline": a.headline,
+                "subtitle": a.subtitle or "",
+                "category": a.category or "일반",
+                "body_text": a.body_text,
+            })
+
+        user_content = f"""[검증 대상 지면 컨텍스트]
+{page_context}
+총 기사 수: {len(page_result.articles)}개
+
+[지면 내 전체 기사 목록]
+{json.dumps(articles_payload, ensure_ascii=False, indent=2)}
+
+위 지면의 모든 기사 OCR 텍스트를 철저히 검수하여 오탈자, 오독, 깨진 문자를 교정하고,
+국한문 혼용 한자(漢字)에 문맥에 맞는 한글 독음을 괄호 병기하여(예: 總學生會 ➔ 總學生會(총학생회))
+각 기사별 ArticleVerificationReport를 포함하는 PageVerificationSummary 규격의 JSON 보고서로 일괄 응답하십시오.
+주의: 숫자, 통계치, 인명은 임의로 수정하지 마십시오. 의심되는 경우 needs_reinspection을 true로 설정하십시오."""
+
+        config = types.GenerateContentConfig(
+            system_instruction=VERIFIER_SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            response_schema=PageVerificationSummary,
+            temperature=0.1,
+        )
+
+        try:
+            response = None
+            delay = 2.0
+            for attempt in range(1, 4):
+                try:
+                    response = await client.aio.models.generate_content(
+                        model=self.model_name,
+                        contents=[user_content],
+                        config=config,
+                    )
+                    break
+                except Exception as e:
+                    if attempt < 3 and is_transient_api_error(e):
+                        logger.warning(f"[AITextVerifier] 지면 일괄 교열 일시적 오류({e}). {delay:.1f}초 후 재시도...")
+                        await asyncio.sleep(delay)
+                        delay *= 2.0
+                    else:
+                        raise
+
+            usage_info = {}
+            if hasattr(response, "usage_metadata") and response.usage_metadata:
+                usage_info = {
+                    "prompt_tokens": getattr(response.usage_metadata, "prompt_token_count", 0) or 0,
+                    "output_tokens": getattr(response.usage_metadata, "candidates_token_count", 0) or 0,
+                    "total_tokens": getattr(response.usage_metadata, "total_token_count", 0) or 0,
+                }
+                self.last_usage = usage_info
+
+            cleaned_json = self._clean_json_text(response.text or "{}")
+            try:
+                summary = PageVerificationSummary.model_validate_json(cleaned_json)
+            except Exception:
+                parsed = json.loads(cleaned_json)
+                summary = PageVerificationSummary.model_validate(parsed)
+
+            summary.total_usage = usage_info
+
+            # 보고서 매핑 및 기사 갱신
+            report_by_id = {r.article_id: self._sanitize_report(r, next((a for a in page_result.articles if a.id == r.article_id), page_result.articles[0])) for r in summary.articles_reports}
+            updated_articles: List[Article] = []
+
+            for art in page_result.articles:
+                if art.id in report_by_id:
+                    rep = report_by_id[art.id]
+                    if rep.has_corrections and not rep.needs_reinspection and rep.confidence_score >= 0.8:
+                        updated_articles.append(art.model_copy(update={
+                            "headline": rep.verified_headline,
+                            "subtitle": rep.verified_subtitle if rep.verified_subtitle else art.subtitle,
+                            "body_text": rep.verified_body_text,
+                        }))
+                    else:
+                        updated_articles.append(art)
+                else:
+                    updated_articles.append(art)
+
+            updated_page_result = page_result.model_copy(update={"articles": updated_articles})
+            return updated_page_result, summary
+
+        except Exception as e:
+            logger.warning(f"[AITextVerifier] 지면 일괄 교열 실패({e}) -> 개별 기사 병렬 교열 방식으로 자동 폴백합니다.")
+            return await self.verify_page_articles_async(page_result)

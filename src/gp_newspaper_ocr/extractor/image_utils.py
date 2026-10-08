@@ -65,10 +65,11 @@ def format_article_txt(article: Article, page_result: PageLayoutResult) -> str:
                 attached_desc.append(img_id)
         lines.append(f" ■ 연계 시각자산 : {', '.join(attached_desc)}")
 
-    # 레이아웃 형태
+    # 레이아웃 형태 및 조판 방향
     num_segs = len(article.layout_segments)
     shape_desc = f"다중 블록 (L자형/계단형, {num_segs}개 영역)" if num_segs > 1 else f"단일 블록 ({num_segs}개 영역)"
-    lines.append(f" ■ 레이아웃 형태 : {shape_desc}")
+    dir_desc = "세로쓰기 (종서)" if article.text_direction == "vertical" else "가로쓰기 (횡서)"
+    lines.append(f" ■ 레이아웃 형태 : {shape_desc} / {dir_desc}")
     lines.append("=" * 80)
     lines.append("")
     lines.append("[기사 본문]")
@@ -80,6 +81,7 @@ def format_article_txt(article: Article, page_result: PageLayoutResult) -> str:
 
 def format_article_md(article: Article, page_result: PageLayoutResult) -> str:
     """마크다운(Markdown) 문서 형식으로 기사 레코드를 생성합니다."""
+    dir_desc = "세로쓰기 (종서)" if article.text_direction == "vertical" else "가로쓰기 (횡서)"
     lines = [
         f"# {article.headline}",
         "",
@@ -97,6 +99,7 @@ def format_article_md(article: Article, page_result: PageLayoutResult) -> str:
         f"| **기사 ID** | `{article.id}` |",
         f"| **기사 분류** | {article.category or '일반'} |",
         f"| **담당 기자** | {article.byline or '미상'} |",
+        f"| **조판 방향** | {dir_desc} |",
     ])
 
     if article.continuation and article.continuation.direction != "none":

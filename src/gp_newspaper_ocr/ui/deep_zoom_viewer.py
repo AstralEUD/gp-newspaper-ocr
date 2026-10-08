@@ -23,7 +23,8 @@ def _image_to_base64_data_uri(
         p = Path(image_input)
         if not p.exists():
             return ""
-        pil_img = Image.open(p)
+        with Image.open(p) as img:
+            pil_img = img.copy()
     elif isinstance(image_input, Image.Image):
         pil_img = image_input
     else:

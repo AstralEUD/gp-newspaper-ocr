@@ -1,21 +1,40 @@
 from __future__ import annotations
 
-from typing import List, Optional, Literal, Union
-from pydantic import BaseModel, Field, field_validator, model_validator
+import re
+from typing import List, Optional, Literal, Union, Any
+from pydantic import BaseModel, Field, field_validator, model_validator, PrivateAttr
 
 
 class Point(BaseModel):
     """정규화된 2D 좌표 (0 ~ 1000 스케일)"""
-    x: float = Field(..., ge=0, le=1000, description="X 좌표 (0 ~ 1000)")
-    y: float = Field(..., ge=0, le=1000, description="Y 좌표 (0 ~ 1000)")
+    x: float = Field(..., description="X 좌표 (0 ~ 1000)")
+    y: float = Field(..., description="Y 좌표 (0 ~ 1000)")
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def clamp_coord(cls, v: Any) -> float:
+        try:
+            val = float(v)
+            return max(0.0, min(1000.0, val))
+        except (ValueError, TypeError):
+            return 0.0
 
 
 class Box(BaseModel):
     """정규화된 직사각형 경계 상자 [ymin, xmin, ymax, xmax] (0 ~ 1000 스케일)"""
-    ymin: float = Field(..., ge=0, le=1000, description="상단 Y 좌표")
-    xmin: float = Field(..., ge=0, le=1000, description="좌측 X 좌표")
-    ymax: float = Field(..., ge=0, le=1000, description="하단 Y 좌표")
-    xmax: float = Field(..., ge=0, le=1000, description="우측 X 좌표")
+    ymin: float = Field(..., description="상단 Y 좌표")
+    xmin: float = Field(..., description="좌측 X 좌표")
+    ymax: float = Field(..., description="하단 Y 좌표")
+    xmax: float = Field(..., description="우측 X 좌표")
+
+    @field_validator("ymin", "xmin", "ymax", "xmax", mode="before")
+    @classmethod
+    def clamp_coord(cls, v: Any) -> float:
+        try:
+            val = float(v)
+            return max(0.0, min(1000.0, val))
+        except (ValueError, TypeError):
+            return 0.0
 
     @classmethod
     def from_list(cls, coords: List[Union[int, float]]) -> Box:
@@ -51,6 +70,28 @@ class ContinuationInfo(BaseModel):
     target_page: Optional[int] = Field(None, description="연결되는 대상 면 번호")
     note: Optional[str] = Field(None, description="본문에 표기된 연결 안내 문구 (예: '1면에서 계속')")
 
+    @field_validator("target_page", mode="before")
+    @classmethod
+    def parse_target_page(cls, v: Any) -> Optional[int]:
+        if v is None:
+            return None
+        if isinstance(v, int):
+            return v
+        m = re.search(r"\d+", str(v))
+        return int(m.group(0)) if m else None
+
+    @field_validator("direction", mode="before")
+    @classmethod
+    def normalize_direction(cls, v: Any) -> str:
+        s = str(v).lower().strip()
+        if "to" in s or "다음" in s or "계속" in s or "이어짐" in s:
+            return "to_page"
+        if "from" in s or "이전" in s or "앞" in s:
+            return "from_page"
+        if s in {"none", "없음", ""}:
+            return "none"
+        return "none"
+
 
 class Article(BaseModel):
     """개별 기사 모델"""
@@ -63,12 +104,30 @@ class Article(BaseModel):
         default_factory=list,
         description="기사를 구성하는 영역 블록 목록 (L자형/계단형 기사인 경우 여러 개)"
     )
+    text_direction: Literal["horizontal", "vertical"] = Field(
+        "horizontal", description="기사 본문 조판 방향 (가로쓰기: horizontal, 세로쓰기: vertical)"
+    )
     body_text: str = Field("", description="읽는 순서에 따라 정제 결합된 기사 본문 (한자 보존)")
     continuation: Optional[ContinuationInfo] = Field(None, description="지면 간 기사 연결 정보")
     attached_image_ids: List[str] = Field(
         default_factory=list,
         description="해당 기사에 종속된 시각 자산(사진/삽화) ID 목록"
     )
+
+    @field_validator("text_direction", mode="before")
+    @classmethod
+    def normalize_direction(cls, v: Any) -> str:
+        s = str(v).lower().strip()
+        if "vertical" in s or "세로" in s or "종" in s:
+            return "vertical"
+        return "horizontal"
+
+    @field_validator("headline", mode="before")
+    @classmethod
+    def ensure_headline(cls, v: Any) -> str:
+        if v is None or not str(v).strip():
+            return "(제목 없음)"
+        return str(v).strip()
 
 
 class ImageAsset(BaseModel):
@@ -116,3 +175,14 @@ class PageLayoutResult(BaseModel):
     scan_quality_notes: Optional[str] = Field(
         None, description="스캔 품질 특이사항 (기울어짐, 접힘 음영, 비침 텍스트 등)"
     )
+    _usage: dict = PrivateAttr(default_factory=dict)
+
+    @field_validator("page_num", mode="before")
+    @classmethod
+    def parse_page_num(cls, v: Any) -> Optional[int]:
+        if v is None:
+            return None
+        if isinstance(v, int):
+            return v
+        m = re.search(r"\d+", str(v))
+        return int(m.group(0)) if m else None

@@ -82,3 +82,37 @@ def test_annotate_page_hanja():
     assert "本館(본관)" in annotated_page.visual_assets[0].caption
     assert "奬學金(장학금)" in annotated_page.standalone_contents[0].title
     assert "學生處(학생처)" in annotated_page.standalone_contents[0].body_text
+
+
+def test_hanja_greedy_and_incomplete_guard():
+    # 복합 어휘 탐욕적 전방 매칭
+    assert convert_hanja_word_to_hangul("圖書館長") == "도서관장"
+    assert convert_hanja_word_to_hangul("國立大學") == "국립대학"
+
+    # 미등록 희귀 한자가 포함되어 변환되지 못할 경우 원문 보존
+    text_with_rare = "圖書館의 \u9fff 資源"
+    annotated = annotate_hanja_with_hangul(text_with_rare)
+    assert "圖書館(도서관)" in annotated
+    assert "資源(자원)" in annotated
+    assert "\u9fff(" not in annotated
+
+    # 4. 숫자나 연도 괄호가 붙은 경우 한글 독음이 아니므로 정상적으로 독음 병기되어야 함
+    text_year = "大學 (1988년) 總學生會 (1호)"
+    annotated_year = annotate_hanja_with_hangul(text_year)
+    assert "大學(대학)" in annotated_year
+    assert "(1988년)" in annotated_year
+    assert "總學生會(총학생회)" in annotated_year
+    assert "(1호)" in annotated_year
+
+
+def test_annotate_hanja_full_and_correction():
+    sample = "대한 測定方法등의 하나이며 心理檢査의 原理(원이)인 知能檢査의 發達(발달)에 대…"
+    annotated = annotate_hanja_with_hangul(sample)
+    assert "測定方法(측정방법)" in annotated
+    assert "心理檢査(심리검사)" in annotated
+    assert "原理(원리)" in annotated
+    assert "(원이)" not in annotated
+    assert "知能檢査(지능검사)" in annotated
+    assert "發達(발달)" in annotated
+    assert "發達(발달)(발달)" not in annotated
+
