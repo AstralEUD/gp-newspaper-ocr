@@ -99,11 +99,6 @@ def format_to_kst(iso_str: Optional[str]) -> str:
 # -----------------------------------------------------------------------------
 # 2. 전역 DB, 검색 엔진 및 고속 스캔 캐시
 # -----------------------------------------------------------------------------
-import importlib
-import gp_newspaper_ocr.orchestrator.db as orchestrator_db
-importlib.reload(orchestrator_db)
-from gp_newspaper_ocr.orchestrator.db import CheckpointDatabase, make_task_id
-
 def get_db() -> CheckpointDatabase:
     settings.ensure_directories()
     return CheckpointDatabase(settings.checkpoint_db_path)

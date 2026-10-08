@@ -62,7 +62,7 @@ class ScannedFileInfo(BaseModel):
     file_hash: str
     is_pdf: bool = False
     pdf_page_count: Optional[int] = None
-    hints: PathHints = Field(default_factory=PathHints)
+    hints: Any = Field(default_factory=PathHints)
     status: str = "new"  # 'new' (미등록), 'registered' (DB 등록됨), 'duplicate' (중복 감지)
     duplicate_reason: Optional[str] = None
 
