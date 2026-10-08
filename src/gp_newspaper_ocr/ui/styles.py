@@ -1,218 +1,434 @@
-"""shadcn/ui 스타일 가이드 기반 현대적 미니멀 디자인 CSS 토큰 및 컴포넌트 스타일.
+"""DESIGN.md 공식 프론트엔드 가이드라인을 준수한 미니멀 SaaS UI 디자인 시스템.
+- The 60-30-10 Color Rule (60% 뉴트럴 캔버스, 30% 서피스/경계선, 10% 로열 블루/스카이 액센트)
+- 한글 타이포그래피 최적화 (Pretendard, break-keep, tracking-tight, leading-relaxed)
+- Streamlit 네이티브 컴포넌트(버튼, 탭, 입력창, 메트릭, 사이드바)의 정밀 오버라이드
 """
 
 SHADCN_CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Pretendard:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap');
+@import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard/dist/web/static/pretendard.css');
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap');
 
 :root {
-    --background: #ffffff;
-    --foreground: #09090b;
-    --card: #ffffff;
-    --card-foreground: #09090b;
-    --popover: #ffffff;
-    --popover-foreground: #09090b;
-    --primary: #18181b;
-    --primary-foreground: #fafafa;
-    --secondary: #f4f4f5;
-    --secondary-foreground: #18181b;
-    --muted: #f4f4f5;
-    --muted-foreground: #71717a;
-    --accent: #f4f4f5;
-    --accent-foreground: #18181b;
-    --destructive: #ef4444;
-    --destructive-foreground: #fafafa;
-    --border: #e4e4e7;
-    --input: #e4e4e7;
-    --ring: #18181b;
-    --radius: 0.5rem;
+    /* 60% 베이스 뉴트럴 */
+    --canvas-bg: #fafafa;
+    --card-bg: #ffffff;
+    --border-default: #e4e4e7;
+    --border-hover: #d4d4d8;
+    
+    /* 30% 타이포그래피 & 구조 */
+    --text-primary: #18181b;
+    --text-secondary: #71717a;
+    --text-muted: #a1a1aa;
+    
+    /* 10% 로열 블루 & 스카이 액센트 */
+    --primary-blue: #2563eb;
+    --primary-blue-hover: #1d4ed8;
+    --sky-accent: #0ea5e9;
+    --sky-subdued: #f0f9ff;
+    --sky-border: #bae6fd;
+    --sky-text: #0369a1;
+    --focus-ring: rgba(37, 99, 235, 0.15);
+    
+    /* 시맨틱 상태 컬러 */
+    --success-bg: #ecfdf5;
+    --success-border: #a7f3d0;
+    --success-text: #047857;
+    
+    --warning-bg: #fffbeb;
+    --warning-border: #fde68a;
+    --warning-text: #b45309;
+    
+    --danger-bg: #fef2f2;
+    --danger-border: #fecaca;
+    --danger-text: #b91c1c;
 }
 
-html, body, [class*="css"] {
-    font-family: 'Pretendard', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
-    color: #09090b;
+/* =============================================================================
+   1. 글로벌 타이포그래피 & 캔버스 렌더링
+   ============================================================================= */
+html, body, [class*="css"], [class*="st-"] {
+    font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, system-ui, Roboto, "Helvetica Neue", "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif !important;
+    -webkit-font-smoothing: antialiased !important;
+    -moz-osx-font-smoothing: grayscale !important;
+    color: var(--text-primary);
+    letter-spacing: -0.015em;
+    word-break: keep-all !important;
+    overflow-wrap: break-word !important;
 }
 
-/* shadcn Navigation & Hero Header */
+.stApp {
+    background-color: var(--canvas-bg) !important;
+}
+
+/* 사이드바 깔끔한 1px 경계선 */
+section[data-testid="stSidebar"] {
+    background-color: #ffffff !important;
+    border-right: 1px solid var(--border-default) !important;
+}
+section[data-testid="stSidebar"] > div {
+    padding-top: 1.5rem !important;
+}
+
+/* =============================================================================
+   2. 버튼 시스템 (Button Specs - DESIGN.md Section 4.1)
+   ============================================================================= */
+/* Primary CTA Button (Deep Blue #2563EB) */
+button[kind="primary"], .stButton > button[kind="primary"] {
+    background-color: var(--primary-blue) !important;
+    border: 1px solid var(--primary-blue) !important;
+    color: #ffffff !important;
+    border-radius: 8px !important;
+    padding: 8px 18px !important;
+    font-weight: 500 !important;
+    font-size: 14px !important;
+    box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.05) !important;
+    transition: all 0.15s ease !important;
+    outline: none !important;
+}
+button[kind="primary"]:hover, .stButton > button[kind="primary"]:hover {
+    background-color: var(--primary-blue-hover) !important;
+    border-color: var(--primary-blue-hover) !important;
+    box-shadow: 0 4px 6px -1px rgba(37, 99, 235, 0.2) !important;
+}
+button[kind="primary"]:active, .stButton > button[kind="primary"]:active {
+    transform: scale(0.98) !important;
+}
+
+/* Secondary / Outline Button (Subtle Sky Hover) */
+button[kind="secondary"], .stButton > button[kind="secondary"], button:not([kind]) {
+    background-color: #ffffff !important;
+    border: 1px solid var(--border-default) !important;
+    color: var(--text-primary) !important;
+    border-radius: 8px !important;
+    padding: 8px 18px !important;
+    font-weight: 500 !important;
+    font-size: 14px !important;
+    box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.04) !important;
+    transition: all 0.15s ease !important;
+    outline: none !important;
+}
+button[kind="secondary"]:hover, .stButton > button[kind="secondary"]:hover, button:not([kind]):hover {
+    border-color: var(--sky-border) !important;
+    background-color: var(--sky-subdued) !important;
+    color: var(--primary-blue-hover) !important;
+}
+button[kind="secondary"]:active, .stButton > button[kind="secondary"]:active, button:not([kind]):active {
+    transform: scale(0.98) !important;
+}
+
+/* 포커스 링 */
+button:focus-visible, input:focus-visible, textarea:focus-visible {
+    box-shadow: 0 0 0 3px var(--focus-ring) !important;
+    outline: none !important;
+}
+
+/* =============================================================================
+   3. 탭 및 네비게이션 시스템 (Tabs - DESIGN.md Section 4.5)
+   ============================================================================= */
+div[data-baseweb="tab-list"] {
+    background-color: #f4f4f5 !important;
+    border: 1px solid var(--border-default) !important;
+    border-radius: 12px !important;
+    padding: 4px !important;
+    gap: 4px !important;
+    margin-bottom: 20px !important;
+}
+
+div[data-baseweb="tab-list"] button[role="tab"] {
+    background-color: transparent !important;
+    border: none !important;
+    border-radius: 8px !important;
+    padding: 8px 18px !important;
+    font-size: 13.5px !important;
+    font-weight: 500 !important;
+    color: var(--text-secondary) !important;
+    transition: all 0.15s ease !important;
+    outline: none !important;
+}
+
+div[data-baseweb="tab-list"] button[role="tab"]:hover {
+    color: var(--text-primary) !important;
+    background-color: rgba(255, 255, 255, 0.6) !important;
+}
+
+div[data-baseweb="tab-list"] button[role="tab"][aria-selected="true"] {
+    background-color: #ffffff !important;
+    color: var(--primary-blue) !important;
+    font-weight: 600 !important;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08) !important;
+}
+
+div[data-baseweb="tab-highlight"] {
+    display: none !important;
+}
+
+/* =============================================================================
+   4. 입력 필드 (Form Inputs - DESIGN.md Section 4.2)
+   ============================================================================= */
+input[type="text"], input[type="password"], input[type="number"], textarea, div[data-baseweb="select"] > div {
+    background-color: #ffffff !important;
+    border: 1px solid var(--border-default) !important;
+    border-radius: 8px !important;
+    color: var(--text-primary) !important;
+    font-size: 14px !important;
+    transition: all 0.15s ease !important;
+}
+
+input:focus, textarea:focus, div[data-baseweb="select"] > div:focus-within {
+    border-color: var(--primary-blue) !important;
+    box-shadow: 0 0 0 3px var(--focus-ring) !important;
+    outline: none !important;
+}
+
+/* =============================================================================
+   5. 메트릭 & 카드 (Cards & KPI - DESIGN.md Section 4.4 & 4.6)
+   ============================================================================= */
+div[data-testid="stMetric"] {
+    background: #ffffff !important;
+    border: 1px solid var(--border-default) !important;
+    border-radius: 10px !important;
+    padding: 14px 18px !important;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03) !important;
+}
+
+div[data-testid="stMetricLabel"] {
+    font-size: 12px !important;
+    font-weight: 500 !important;
+    color: var(--text-secondary) !important;
+    text-transform: uppercase !important;
+    letter-spacing: 0.02em !important;
+}
+
+div[data-testid="stMetricValue"] {
+    font-size: 22px !important;
+    font-weight: 700 !important;
+    color: var(--text-primary) !important;
+    letter-spacing: -0.02em !important;
+}
+
+/* =============================================================================
+   6. 전용 SaaS 컴포넌트 클래스
+   ============================================================================= */
+
+/* 상단 히어로 헤더 */
 .shadcn-hero {
     background: #ffffff;
-    border: 1px solid #e4e4e7;
-    border-radius: 12px;
-    padding: 24px 28px;
-    margin-bottom: 24px;
-    box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.04);
+    border: 1px solid var(--border-default);
+    border-radius: 14px;
+    padding: 22px 28px;
+    margin-bottom: 20px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.03);
 }
-.shadcn-hero-title {
-    font-size: 1.65rem;
-    font-weight: 700;
-    letter-spacing: -0.025em;
-    color: #09090b;
+.logo-brand-header {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 18px;
+}
+.logo-emblem-img {
+    height: 48px;
+    width: auto;
+    border-radius: 6px;
+    border: 1px solid var(--border-default);
+}
+.shadcn-hero-title {
+    font-size: 1.55rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text-primary);
     margin: 0;
+    line-height: 1.25;
 }
 .shadcn-hero-desc {
-    font-size: 0.925rem;
-    color: #71717a;
-    margin-top: 6px;
-    font-weight: 400;
+    font-size: 0.88rem;
+    color: var(--text-secondary);
+    margin-top: 5px;
     line-height: 1.5;
+    word-break: keep-all;
 }
 
-/* shadcn Card Component */
-.shadcn-card {
+/* AI 실시간 허브 컨테이너 */
+.ai-hub-container {
     background: #ffffff;
-    border: 1px solid #e4e4e7;
-    border-radius: 10px;
+    border: 1px solid var(--border-default);
+    border-radius: 12px;
     padding: 18px 22px;
-    box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
-    margin-bottom: 14px;
-    transition: all 0.2s ease;
+    margin-bottom: 20px;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
 }
-.shadcn-card:hover {
-    border-color: #d4d4d8;
-    box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.06);
+.ai-status-pulse {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background-color: #10b981;
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.6);
+    animation: pulse-ring 2s infinite;
+    margin-right: 6px;
 }
-.shadcn-card-title {
-    font-size: 0.825rem;
+@keyframes pulse-ring {
+    0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.6); }
+    70% { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+}
+.ai-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+    margin-top: 14px;
+}
+.ai-kpi-card {
+    background: #fafafa;
+    border: 1px solid var(--border-default);
+    border-radius: 8px;
+    padding: 12px 16px;
+    transition: all 0.15s ease;
+}
+.ai-kpi-card:hover {
+    background: #ffffff;
+    border-color: var(--sky-border);
+    box-shadow: 0 2px 4px rgba(0,0,0,0.03);
+}
+.ai-kpi-label {
+    font-size: 0.72rem;
     font-weight: 600;
-    color: #71717a;
-    letter-spacing: 0.02em;
+    color: var(--text-secondary);
     text-transform: uppercase;
+    letter-spacing: 0.03em;
 }
-.shadcn-card-value {
-    font-size: 1.75rem;
+.ai-kpi-value {
+    font-size: 1.35rem;
     font-weight: 700;
-    color: #09090b;
-    letter-spacing: -0.03em;
-    margin-top: 4px;
+    color: var(--text-primary);
+    margin-top: 3px;
+    letter-spacing: -0.02em;
+}
+.ai-kpi-sub {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    margin-top: 2px;
 }
 
-/* shadcn Badge Component */
+/* 정보 알림 배너 (Info Callout Box - DESIGN.md Section 4.4) */
+.info-callout {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    background: var(--sky-subdued);
+    border: 1px solid var(--sky-border);
+    border-radius: 12px;
+    padding: 12px 16px;
+    margin-bottom: 16px;
+    color: var(--sky-text);
+}
+.info-callout-text {
+    font-size: 0.85rem;
+    line-height: 1.55;
+    word-break: keep-all;
+}
+
+/* 뱃지 및 태그 (Badges & Pills - DESIGN.md Section 4.3) */
 .shadcn-badge {
     display: inline-flex;
     align-items: center;
+    gap: 5px;
     border-radius: 9999px;
     border: 1px solid transparent;
-    padding: 3px 9px;
-    font-size: 0.75rem;
-    font-weight: 600;
-    line-height: 1;
-    transition: colors 0.2s;
+    padding: 2px 9px;
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1.3;
+    white-space: nowrap;
 }
-.badge-default { background: #18181b; color: #fafafa; }
-.badge-secondary { background: #f4f4f5; color: #18181b; border-color: #e4e4e7; }
-.badge-outline { background: transparent; border: 1px solid #e4e4e7; color: #09090b; }
-.badge-success { background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; }
-.badge-warning { background: #fffbeb; border: 1px solid #fde68a; color: #92400e; }
-.badge-danger  { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; }
+.badge-default { background: var(--text-primary); color: #fafafa; }
+.badge-secondary { background: #f4f4f5; color: var(--text-primary); border-color: var(--border-default); }
+.badge-outline { background: #ffffff; border: 1px solid var(--border-default); color: var(--text-secondary); }
+.badge-sky { background: var(--sky-subdued); border: 1px solid var(--sky-border); color: var(--sky-text); }
+.badge-blue { background: var(--primary-blue); color: #ffffff; border-color: var(--primary-blue); }
+.badge-success { background: var(--success-bg); border: 1px solid var(--success-border); color: var(--success-text); }
+.badge-warning { background: var(--warning-bg); border: 1px solid var(--warning-border); color: var(--warning-text); }
+.badge-danger  { background: var(--danger-bg); border: 1px solid var(--danger-border); color: var(--danger-text); }
 
-/* Article Chip Meta */
+/* 자동 감지 카드 (그라데이션 제거, 깔끔한 60-30-10 준수) */
+.autodetect-card {
+    background: #ffffff;
+    border: 1px solid var(--border-default);
+    border-radius: 12px;
+    padding: 18px 22px;
+    margin-bottom: 18px;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.03);
+}
+.autodetect-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+}
+.autodetect-title {
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.autodetect-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border-radius: 20px;
+    font-size: 0.775rem;
+    font-weight: 600;
+}
+.autodetect-pill.new { background: var(--sky-subdued); color: var(--sky-text); border: 1px solid var(--sky-border); }
+.autodetect-pill.dup { background: var(--danger-bg); color: var(--danger-text); border: 1px solid var(--danger-border); }
+.autodetect-pill.ok { background: var(--success-bg); color: var(--success-text); border: 1px solid var(--success-border); }
+
+/* 기사 메타데이터 칩 */
 .article-meta-chip {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    background: #f4f4f5;
-    border: 1px solid #e4e4e7;
+    background: #ffffff;
+    border: 1px solid var(--border-default);
     border-radius: 6px;
-    padding: 4px 10px;
-    font-size: 0.8rem;
+    padding: 3px 9px;
+    font-size: 0.78rem;
     font-weight: 500;
-    color: #3f3f46;
+    color: var(--text-secondary);
     margin-right: 6px;
-    margin-bottom: 8px;
-}
-
-/* Web Article Live CMS Preview Container */
-.cms-article-preview {
-    background: #ffffff;
-    border: 1px solid #e4e4e7;
-    border-radius: 12px;
-    padding: 36px 42px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
-    max-width: 820px;
-    margin: 0 auto;
-}
-.cms-article-headline {
-    font-size: 2.1rem;
-    font-weight: 800;
-    letter-spacing: -0.03em;
-    line-height: 1.25;
-    color: #09090b;
-    margin-bottom: 12px;
-}
-.cms-article-subtitle {
-    font-size: 1.15rem;
-    font-weight: 500;
-    color: #52525b;
-    line-height: 1.5;
-    margin-bottom: 20px;
-    border-left: 3px solid #18181b;
-    padding-left: 14px;
-}
-.cms-article-byline {
-    font-size: 0.875rem;
-    color: #71717a;
-    padding-bottom: 20px;
-    border-bottom: 1px solid #e4e4e7;
-    margin-bottom: 24px;
-    display: flex;
-    justify-content: space-between;
-}
-.cms-article-body {
-    font-size: 1.05rem;
-    line-height: 1.85;
-    color: #27272a;
-    font-weight: 400;
-}
-.cms-article-body p {
-    margin-bottom: 1.5rem;
-}
-
-/* Nu-kki Transparent PNG Checkerboard */
-.checkerboard-box {
-    background-color: #ffffff;
-    background-image: 
-        linear-gradient(45deg, #e4e4e7 25%, transparent 25%),
-        linear-gradient(-45deg, #e4e4e7 25%, transparent 25%),
-        linear-gradient(45deg, transparent 75%, #e4e4e7 75%),
-        linear-gradient(-45deg, transparent 75%, #e4e4e7 75%);
-    background-size: 16px 16px;
-    background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
-    border-radius: 8px;
-    border: 1px solid #e4e4e7;
-    padding: 10px;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-}
-
-/* Search Results Card */
-.search-result-card {
-    background: #ffffff;
-    border: 1px solid #e4e4e7;
-    border-radius: 10px;
-    padding: 20px 24px;
-    margin-bottom: 16px;
-    transition: border-color 0.15s ease;
-}
-.search-result-card:hover {
-    border-color: #09090b;
-}
-.search-result-title {
-    font-size: 1.15rem;
-    font-weight: 700;
-    color: #09090b;
     margin-bottom: 6px;
 }
+
+/* 검색 결과 카드 */
+.search-result-card {
+    background: #ffffff;
+    border: 1px solid var(--border-default);
+    border-radius: 10px;
+    padding: 18px 22px;
+    margin-bottom: 14px;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.03);
+    transition: all 0.15s ease;
+}
+.search-result-card:hover {
+    border-color: var(--sky-border);
+    box-shadow: 0 4px 12px rgba(14, 165, 233, 0.07);
+}
+.search-result-title {
+    font-size: 1.1rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin-bottom: 4px;
+    letter-spacing: -0.015em;
+}
 .search-result-meta {
-    font-size: 0.8rem;
-    color: #71717a;
-    margin-bottom: 10px;
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+    margin-bottom: 8px;
 }
 .search-result-snippet {
-    font-size: 0.925rem;
+    font-size: 0.9rem;
     color: #3f3f46;
     line-height: 1.6;
 }
@@ -224,29 +440,29 @@ html, body, [class*="css"] {
     font-weight: 600;
 }
 
-/* AI 교열 및 오독 검증 카드 스타일 */
+/* AI 교열 및 오독 검증 카드 */
 .verification-card {
-    background: #f8fafc;
-    border: 1px solid #cbd5e1;
-    border-left: 4px solid #3b82f6;
+    background: #ffffff;
+    border: 1px solid var(--border-default);
+    border-left: 3px solid var(--primary-blue);
     border-radius: 8px;
-    padding: 14px 18px;
-    margin-bottom: 12px;
+    padding: 12px 16px;
+    margin-bottom: 10px;
 }
 .verification-card.has-error {
-    background: #fffbeb;
-    border-color: #fde68a;
-    border-left-color: #f59e0b;
+    background: var(--warning-bg);
+    border-color: var(--warning-border);
+    border-left-color: var(--warning-text);
 }
 .verification-diff-row {
     display: flex;
     align-items: center;
-    gap: 12px;
-    margin: 6px 0;
-    font-size: 0.9rem;
+    gap: 10px;
+    margin: 5px 0;
+    font-size: 0.88rem;
 }
 .diff-orig {
-    color: #dc2626;
+    color: var(--danger-text);
     text-decoration: line-through;
     background: #fee2e2;
     padding: 2px 6px;
@@ -254,11 +470,11 @@ html, body, [class*="css"] {
     font-family: 'JetBrains Mono', monospace;
 }
 .diff-arrow {
-    color: #94a3b8;
+    color: var(--text-muted);
     font-weight: 700;
 }
 .diff-corr {
-    color: #16a34a;
+    color: var(--success-text);
     font-weight: 600;
     background: #dcfce7;
     padding: 2px 6px;
@@ -266,132 +482,81 @@ html, body, [class*="css"] {
     font-family: 'JetBrains Mono', monospace;
 }
 .diff-reason {
-    color: #64748b;
-    font-size: 0.8rem;
-    font-style: italic;
+    color: var(--text-secondary);
+    font-size: 0.78rem;
 }
 
-/* 상단 로고 브랜드 장식 컨테이너 */
-.logo-brand-header {
-    display: flex;
-    align-items: center;
-    gap: 18px;
-}
-.logo-emblem-img {
-    height: 52px;
-    width: auto;
-    border-radius: 6px;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
-}
-
-/* data/input 자동 감지 카드 & 배너 */
-.autodetect-card {
-    background: linear-gradient(135deg, #f8fafc 0%, #f1f5f9 100%);
-    border: 1px solid #cbd5e1;
-    border-radius: 12px;
-    padding: 20px 24px;
-    margin-bottom: 20px;
-    box-shadow: 0 1px 4px rgba(0,0,0,0.03);
-}
-.autodetect-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 12px;
-}
-.autodetect-title {
-    font-size: 1.1rem;
-    font-weight: 700;
-    color: #0f172a;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-}
-.autodetect-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 12px;
-    border-radius: 20px;
-    font-size: 0.8rem;
-    font-weight: 600;
-}
-.autodetect-pill.new {
-    background: #dbeafe;
-    color: #1e40af;
-    border: 1px solid #bfdbfe;
-}
-.autodetect-pill.dup {
-    background: #fee2e2;
-    color: #991b1b;
-    border: 1px solid #fecaca;
-}
-.autodetect-pill.ok {
-    background: #dcfce7;
-    color: #166534;
-    border: 1px solid #bbf7d0;
-}
-
-/* AI 엔진 상태 허브 (AI Operations Dashboard) */
-.ai-hub-container {
+/* 라이브 CMS 웹 기사 뷰어 */
+.cms-article-preview {
     background: #ffffff;
-    border: 1px solid #e2e8f0;
+    border: 1px solid var(--border-default);
     border-radius: 12px;
-    padding: 20px 24px;
-    margin-bottom: 24px;
-    box-shadow: 0 2px 6px -1px rgba(0, 0, 0, 0.04);
+    padding: 32px 38px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+    max-width: 800px;
+    margin: 0 auto;
 }
-.ai-status-pulse {
-    display: inline-block;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background-color: #22c55e;
-    box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.7);
-    animation: pulse 1.8s infinite;
-    margin-right: 6px;
-}
-@keyframes pulse {
-    0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.7); }
-    70% { transform: scale(1); box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); }
-    100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
-}
-.ai-kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 16px;
-    margin-top: 14px;
-}
-.ai-kpi-card {
-    background: #f8fafc;
-    border: 1px solid #e2e8f0;
-    border-radius: 8px;
-    padding: 14px 18px;
-}
-.ai-kpi-label {
-    font-size: 0.75rem;
-    font-weight: 600;
-    color: #64748b;
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
-}
-.ai-kpi-value {
-    font-size: 1.4rem;
+.cms-article-headline {
+    font-size: 1.85rem;
     font-weight: 800;
-    color: #0f172a;
-    margin-top: 4px;
+    letter-spacing: -0.025em;
+    line-height: 1.3;
+    color: var(--text-primary);
+    margin-bottom: 10px;
 }
-.ai-kpi-sub {
-    font-size: 0.775rem;
-    color: #64748b;
-    margin-top: 2px;
+.cms-article-subtitle {
+    font-size: 1.05rem;
+    font-weight: 500;
+    color: #52525b;
+    line-height: 1.5;
+    margin-bottom: 18px;
+    border-left: 3px solid var(--primary-blue);
+    padding-left: 12px;
+}
+.cms-article-byline {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border-default);
+    margin-bottom: 22px;
+    display: flex;
+    justify-content: space-between;
+}
+.cms-article-body {
+    font-size: 1.02rem;
+    line-height: 1.8;
+    color: #27272a;
+    font-weight: 400;
+}
+.cms-article-body p {
+    margin-bottom: 1.3rem;
 }
 
-/* 워크플로우 탭 직관성 가이드 */
+/* 누끼 투명 PNG 체크보드 */
+.checkerboard-box {
+    background-color: #ffffff;
+    background-image: 
+        linear-gradient(45deg, #f4f4f5 25%, transparent 25%),
+        linear-gradient(-45deg, #f4f4f5 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #f4f4f5 75%),
+        linear-gradient(-45deg, transparent 75%, #f4f4f5 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
+    border-radius: 8px;
+    border: 1px solid var(--border-default);
+    padding: 10px;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+}
+
+/* 워크플로우 탭 안내 설명 */
 .workflow-nav-desc {
     font-size: 0.85rem;
-    color: #64748b;
+    color: var(--text-secondary);
     margin-bottom: 16px;
+    line-height: 1.5;
+    word-break: keep-all;
 }
 </style>
 """

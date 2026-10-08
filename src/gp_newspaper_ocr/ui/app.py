@@ -115,9 +115,9 @@ with st.sidebar:
         st.image(str(logo_emblem), width=180)
 
     st.markdown(
-        '<div style="text-align:center; font-size:0.86rem; color:#475569; font-weight:700; margin-top:4px; margin-bottom:14px;">'
-        '국립경국대학교 신문사<br/>'
-        '<span style="font-size:0.75rem; color:#94a3b8; font-weight:500;">디지털 아카이브 & CMS 스튜디오</span>'
+        '<div style="text-align:center; margin-top:6px; margin-bottom:16px;">'
+        '<div style="font-size:0.95rem; color:#18181b; font-weight:700; letter-spacing:-0.02em;">국립경국대학교 신문사</div>'
+        '<div style="font-size:0.75rem; color:#71717a; font-weight:500; margin-top:2px;">AI 디지털 아카이브 스튜디오</div>'
         '</div>',
         unsafe_allow_html=True,
     )
@@ -167,9 +167,9 @@ with st.sidebar:
 
     st.markdown("---")
     st.markdown("**📋 빠른 데이터 내보내기**")
-    if st.button("📊 전체 기사 CSV 생성", use_container_width=True):
+    if st.button("📊 전체 기사 CSV 내보내기", use_container_width=True):
         csv_p, _ = generate_archive_catalog(settings.dataset_output_dir)
-        st.success(f"생성 완료: `{csv_p.name}`")
+        st.success(f"CSV 파일이 안전하게 생성되었어요: `{csv_p.name}`")
 
     # 공식 로고 모음
     with st.expander("🏛️ 국립경국대학교 신문사 로고 자산 (7종)"):
@@ -274,7 +274,7 @@ st.markdown(
                     <span>🏛️ 국립경국대학교 신문사 AI 디지털 아카이브 스튜디오</span>
                 </h1>
                 <div class="shadcn-hero-desc">
-                    Gemini 3.8 Flash 초고속 비전 기반 지면 구조화 · AI 오탈자/오독 자동 교열 · 기사-사진 1:1 정밀 매칭 및 뉴스 CMS 자동 연동
+                    Gemini 3.8 Flash 비전 기반 지면 구조화 · AI 오독 자동 교열 · 한자-한글 독음 병기 · 10배 인터랙티브 정밀 검수
                 </div>
             </div>
         </div>
@@ -296,9 +296,9 @@ avg_tokens_cnt = usage_data.get("avg_total_tokens_per_page", 0)
 
 is_mock_active = curr_model.startswith("mock") or curr_verifier_model.startswith("mock") or not bool(settings.gemini_api_key)
 mode_badge = (
-    '<span class="shadcn-badge badge-secondary">🧪 Mock 시뮬레이션 모드</span>'
+    '<span class="shadcn-badge badge-secondary">🧪 Mock 시뮬레이션</span>'
     if is_mock_active
-    else f'<span class="shadcn-badge badge-success">🟢 OCR: {curr_model}</span> <span class="shadcn-badge badge-secondary">🛡️ 가드레일: {curr_verifier_model}</span>'
+    else f'<span class="shadcn-badge badge-blue">OCR: {curr_model}</span> <span class="shadcn-badge badge-sky">가드레일: {curr_verifier_model}</span>'
 )
 
 st.markdown(
@@ -307,33 +307,33 @@ st.markdown(
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
             <div style="display:flex; align-items:center; gap:8px;">
                 <span class="ai-status-pulse"></span>
-                <span style="font-weight:700; font-size:1.05rem; color:#0f172a;">AI 이원화(Tiered) 엔진 가동 현황</span>
+                <span style="font-weight:700; font-size:1.02rem; color:#18181b;">AI 이원화(Tiered) 엔진 가동 현황</span>
                 {mode_badge}
-                <span class="shadcn-badge badge-outline">🛡️ 숫자·통계 왜곡 방지 가드레일 활성</span>
+                <span class="shadcn-badge badge-outline">🛡️ 숫자·통계 가드레일 활성</span>
             </div>
-            <div style="font-size:0.82rem; color:#64748b;">
-                비동기 병렬 워커: <b>{settings.max_concurrent_workers}개</b> | 지면 전처리: <b>대비/노이즈 보정 On</b>
+            <div style="font-size:0.8rem; color:#71717a;">
+                비동기 병렬 워커: <b>{settings.max_concurrent_workers}개</b> &nbsp;|&nbsp; 지면 수평/비침 보정: <b>On</b>
             </div>
         </div>
         <div class="ai-kpi-grid">
             <div class="ai-kpi-card">
                 <div class="ai-kpi-label">총 아카이브 지면</div>
-                <div class="ai-kpi-value">{tot_pages:,} <span style="font-size:0.9rem; font-weight:500; color:#64748b;">장</span></div>
-                <div class="ai-kpi-sub">수집 및 큐 등록된 전체 지면</div>
+                <div class="ai-kpi-value">{tot_pages:,} <span style="font-size:0.85rem; font-weight:500; color:#71717a;">장</span></div>
+                <div class="ai-kpi-sub">수집 및 등록된 전체 지면</div>
             </div>
             <div class="ai-kpi-card">
                 <div class="ai-kpi-label">AI 처리 완료율</div>
-                <div class="ai-kpi-value" style="color:#16a34a;">{comp_pct:.1f}%</div>
+                <div class="ai-kpi-value" style="color:#059669;">{comp_pct:.1f}%</div>
                 <div class="ai-kpi-sub">{comp_pages:,} / {tot_pages:,} 장 구조화 완료</div>
             </div>
             <div class="ai-kpi-card">
                 <div class="ai-kpi-label">AI 검수 대기 (Review)</div>
-                <div class="ai-kpi-value" style="color:{'#ea580c' if needs_rev_pages > 0 else '#64748b'};">{needs_rev_pages:,} <span style="font-size:0.9rem; font-weight:500;">장</span></div>
-                <div class="ai-kpi-sub">활자 오독·숫자 가드레일 주의 건</div>
+                <div class="ai-kpi-value" style="color:{'#d97706' if needs_rev_pages > 0 else '#71717a'};">{needs_rev_pages:,} <span style="font-size:0.85rem; font-weight:500;">장</span></div>
+                <div class="ai-kpi-sub">활자 오독·가드레일 확인 건</div>
             </div>
             <div class="ai-kpi-card">
                 <div class="ai-kpi-label">누적 API 토큰 소비</div>
-                <div class="ai-kpi-value">{tot_tokens_cnt:,}</div>
+                <div class="ai-kpi-value" style="color:#0284c7;">{tot_tokens_cnt:,}</div>
                 <div class="ai-kpi-sub">지면당 평균 {avg_tokens_cnt:.0f} 토큰</div>
             </div>
         </div>
@@ -342,34 +342,34 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# 무인 자동화 상태 배너 (사용자가 신경 쓰지 않아도 완전 자동으로 동작함을 시각화)
+# 무인 자동화 상태 배너 (Info Callout Box - DESIGN.md Section 4.4)
 st.markdown(
     """
-    <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:10px 16px; margin-bottom:16px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-        <div style="display:flex; align-items:center; gap:8px; font-size:0.85rem; font-weight:600; color:#334155;">
-            <span>⚡ <b>무인 자동화 파이프라인 상시 가동 중:</b></span>
-            <span class="shadcn-badge badge-success">✓ 중복 지면 자동 필터링 (Auto-Dedup)</span>
-            <span class="shadcn-badge badge-success">✓ 지면 간 연계 기사 자동 병합 (Auto-Merger)</span>
-            <span class="shadcn-badge badge-success">✓ AI 오독·오탈자 자동 교열 (Auto-Verifier)</span>
-            <span class="shadcn-badge badge-outline">🛡️ 사실 왜곡 방지 가드레일</span>
-        </div>
-        <div style="font-size:0.8rem; color:#64748b;">
-            지면 등록 및 배치 완료 시 백그라운드에서 자동 연계 처리됩니다.
+    <div class="info-callout">
+        <div style="font-size:18px; line-height:1; color:#0284c7;">⚡</div>
+        <div class="info-callout-text">
+            <strong style="color:#0369a1;">무인 자동화 파이프라인 상시 가동 중:</strong>
+            <span class="shadcn-badge badge-success">✓ 중복 지면 자동 필터링</span>
+            <span class="shadcn-badge badge-success">✓ 지면 간 연계 기사 자동 병합</span>
+            <span class="shadcn-badge badge-success">✓ AI 오독·오탈자 자동 교열</span>
+            <span class="shadcn-badge badge-sky">🈳 한자 독음 자동 병기</span>
+            <div style="font-size:0.78rem; color:#0284c7; margin-top:3px;">
+                새로운 신문 문서가 등록되면 중복 정리부터 수평 보정, AI 레이아웃 파싱 및 교열까지 전 과정이 자동으로 수행돼요.
+            </div>
         </div>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-
 # -----------------------------------------------------------------------------
 # 5. 직관적인 4대 워크플로우 탭 구성 (수집 ➔ 실행 ➔ 검수 ➔ 배포)
 # -----------------------------------------------------------------------------
 tab_ingest, tab_batch, tab_qa, tab_dist = st.tabs([
-    "📥 1. 지면 수집 & 자동 감지 (Ingestion & Auto-detect)",
-    "⚡ 2. AI 분석 & 배치 모니터 (Batch & AI Monitor)",
-    "🔍 3. 지면 인스펙터 & QA 검수 (Inspector & QA)",
-    "🏛️ 4. 아카이브 탐색 & CMS 배포 (Search & Distribution)",
+    "📥 지면 수집 · 자동 감지",
+    "⚡ AI 배치 분석 · 모니터",
+    "🔎 AI 교열 · 10배 정밀 검수",
+    "🌐 전문 검색 · CMS 배포",
 ])
 
 
@@ -432,31 +432,31 @@ with tab_ingest:
     act_c1, act_c2, act_c3 = st.columns([1.5, 1.2, 1])
 
     with act_c1:
-        if st.button("📥 신규 지면 일괄 등록 (대기 큐 추가)", type="primary", use_container_width=True, key="btn_register_new_files"):
+        if st.button("📥 신규 지면 일괄 등록하기", type="primary", use_container_width=True, key="btn_register_new_files"):
             if not scan_summary.new_files:
-                st.info("등록할 새로운 신규 지면 파일이 없습니다. (모두 등록되었거나 중복됨)")
+                st.info("등록할 새로운 신규 지면 파일이 없어요. 모두 등록되었거나 이미 처리된 파일이에요.")
             else:
                 paths_to_register = [Path(f.file_path) for f in scan_summary.new_files]
                 registered_n = db.register_files(paths_to_register, auto_dedup=True)
                 get_cached_scan(settings.dataset_input_dir, force_refresh=True)
-                st.success(f"성공! 총 {registered_n}건의 신규 지면이 등록되었습니다 (중복 대기 작업 자동 정리 완료).")
+                st.success(f"신규 지면 {registered_n}건이 안전하게 등록되었어요!")
                 st.rerun()
 
     with act_c2:
-        if st.button("🧹 중복 지면 자동 정리 (Deduplication)", use_container_width=True, key="btn_run_dedup"):
+        if st.button("🧹 중복 큐 정리하기", use_container_width=True, key="btn_run_dedup"):
             dedup_res = db.deduplicate_tasks()
             del_cnt = dedup_res.get("deleted_count", 0)
             get_cached_scan(settings.dataset_input_dir, force_refresh=True)
             if del_cnt > 0:
-                st.success(f"중복 정리 완료! 큐에 대기 중이던 중복 작업 {del_cnt}건이 안전하게 삭제되었습니다.")
+                st.success(f"대기 큐에 있던 중복 작업 {del_cnt}건이 안전하게 정리되었어요.")
             else:
-                st.info("현재 정리할 중복 대기 작업이 없습니다.")
+                st.info("현재 정리할 중복 대기 작업이 없어요.")
             st.rerun()
 
     with act_c3:
-        if st.button("🔄 data/input 다시 스캔 (새로고침)", use_container_width=True, key="btn_refresh_scan"):
+        if st.button("🔄 폴더 다시 스캔하기", use_container_width=True, key="btn_refresh_scan"):
             get_cached_scan(settings.dataset_input_dir, force_refresh=True)
-            st.success("스캔이 갱신되었습니다.")
+            st.success("폴더 스캔 결과가 갱신되었어요.")
             st.rerun()
 
     # 감지된 파일 상세 내역 (아코디언)
@@ -700,7 +700,7 @@ with tab_batch:
         batch_n = st.selectbox("배치 처리 수량", options=[5, 10, 25, 50, 100, 200], index=0)
 
     with b_act2:
-        if st.button(f"▶️ AI 배치 시작 ({batch_n}건 실행)", type="primary", use_container_width=True, key="btn_run_batch_main"):
+        if st.button(f"▶️ AI 배치 시작하기 ({batch_n}건)", type="primary", use_container_width=True, key="btn_run_batch_main"):
             is_mock = not bool(settings.gemini_api_key)
             engine = GeminiVisionEngine(
                 api_key="MOCK" if is_mock else settings.gemini_api_key,
@@ -713,25 +713,25 @@ with tab_batch:
                 max_workers=settings.max_concurrent_workers,
                 enable_ai_verification=True,
             )
-            with st.spinner(f"워커 {settings.max_concurrent_workers}개로 {batch_n}건 처리 중... (사전 자동 중복제거 & 사후 연계기사 자동병합 포함)"):
+            with st.spinner(f"워커 {settings.max_concurrent_workers}개로 {batch_n}개 지면을 처리 중이에요..."):
                 batch_res = asyncio.run(orchestrator.run_batch(limit=batch_n, auto_dedup=True, auto_merge_continuity=True))
 
             st.success(
-                f"배치 처리가 완료되었습니다! (성공: {batch_res.get('success', 0)}/{batch_res.get('total', 0)}건, "
+                f"배치 처리가 모두 완료되었어요! (성공: {batch_res.get('success', 0)}/{batch_res.get('total', 0)}건, "
                 f"연계 기사 {batch_res.get('merged_stories', 0)}건 자동 병합됨)"
             )
             st.rerun()
 
     with b_act3:
-        if st.button("🔄 실패 건 재시도 복구", use_container_width=True, key="btn_reset_failed"):
+        if st.button("🔄 실패 건 재시도하기", use_container_width=True, key="btn_reset_failed"):
             reset_c = db.reset_failed_tasks()
-            st.info(f"실패 건 {reset_c}건이 대기 상태로 복원되었습니다.")
+            st.info(f"실패했던 작업 {reset_c}건이 대기 상태로 다시 등록되었어요.")
             st.rerun()
 
     with b_act4:
-        if st.button("🧹 DB 중복 큐 수동 정리", use_container_width=True, key="btn_dedup_batch_tab"):
+        if st.button("🧹 중복 큐 정리하기", use_container_width=True, key="btn_dedup_batch_tab"):
             res = db.deduplicate_tasks()
-            st.success(f"중복 작업 {res.get('deleted_count', 0)}건 정리됨.")
+            st.success(f"중복 작업 {res.get('deleted_count', 0)}건이 안전하게 정리되었어요.")
             st.rerun()
 
     st.markdown("---")
@@ -820,9 +820,9 @@ with tab_qa:
             with app_c1:
                 st.warning(f"⚠️ **[검수 필요 지면]** 사유: {curr_t.error_message or curr_t.review_notes or 'AI 안전 가드레일 감지 (숫자 또는 원문 손상 의심)'}")
             with app_c2:
-                if st.button("✅ 검수 완료 승인 (Approve)", type="primary", use_container_width=True, key=f"btn_approve_{curr_t.task_id}"):
+                if st.button("✅ 검수 승인하기 (Approve)", type="primary", use_container_width=True, key=f"btn_approve_{curr_t.task_id}"):
                     db.set_task_status(curr_t.task_id, status="completed", clear_error=True)
-                    st.success("지면 상태가 정상(completed)으로 승인되었습니다!")
+                    st.success("지면 상태가 정상(completed)으로 승인되었어요!")
                     st.rerun()
 
         meta_p = out_dir / "page_meta.json"
@@ -898,7 +898,7 @@ with tab_qa:
 
                     c_sv, c_tx, c_md = st.columns(3)
                     with c_sv:
-                        if st.button("💾 수정사항 저장", type="primary", use_container_width=True):
+                        if st.button("💾 수정사항 저장하기", type="primary", use_container_width=True):
                             target_art_d["headline"] = annotate_hanja_with_hangul(new_hl)
                             target_art_d["subtitle"] = annotate_hanja_with_hangul(new_sub)
                             target_art_d["byline"] = new_byl
@@ -911,7 +911,7 @@ with tab_qa:
                             up_page = PageLayoutResult.model_validate(meta_d)
                             save_page_assets(Image.open(curr_t.file_path), up_page, out_dir)
                             search_engine.index_page_articles(up_page, out_dir)
-                            st.success("수정 사항(한자 독음 자동 병기 포함)이 저장 및 검색 색인에 반영되었습니다!")
+                            st.success("수정 사항(한자 독음 자동 병기 포함)이 검색 색인에 안전하게 저장되었어요!")
 
                     with c_tx:
                         up_page = PageLayoutResult.model_validate(meta_d)
@@ -937,8 +937,8 @@ with tab_qa:
 
                     v_col1, v_col2, v_col3 = st.columns(3)
                     with v_col1:
-                        if st.button("🔍 현재 기사 AI 오독 검증", use_container_width=True, key=f"btn_qa_verify_{sel_art_idx}"):
-                            with st.spinner(f"{curr_verifier_model}가 문맥과 역사적 고유명사, 활자 오독을 정밀 검증 중..."):
+                        if st.button("🔍 현재 기사 AI 오독 검증하기", use_container_width=True, key=f"btn_qa_verify_{sel_art_idx}"):
+                            with st.spinner(f"{curr_verifier_model}로 문맥과 역사적 고유명사, 활자 오독을 정밀 검증 중이에요..."):
                                 try:
                                     v_engine = AITextVerifier(
                                         api_key=settings.gemini_api_key,
@@ -950,11 +950,11 @@ with tab_qa:
                                     st.session_state[f"qa_verify_rep_{chosen_id}_{target_art_d.get('id')}"] = v_rep
                                     st.rerun()
                                 except Exception as ve:
-                                    st.error(f"검증 실패: {ve}")
+                                    st.error(f"검증에 실패했어요: {ve}")
 
                     with v_col2:
-                        if st.button("⚡ 지면 전체 AI 교열 & 자동 저장", use_container_width=True, key="btn_qa_verify_all"):
-                            with st.spinner(f"{curr_verifier_model}로 지면의 모든 기사에 대해 AI 교열을 수행 중..."):
+                        if st.button("⚡ 지면 전체 AI 교열 & 저장하기", use_container_width=True, key="btn_qa_verify_all"):
+                            with st.spinner(f"{curr_verifier_model}로 지면의 모든 기사에 대해 AI 교열을 수행 중이에요..."):
                                 try:
                                     v_engine = AITextVerifier(
                                         api_key=settings.gemini_api_key,
@@ -968,13 +968,13 @@ with tab_qa:
                                         f.write(up_page_obj.model_dump_json(indent=2))
                                     save_page_assets(Image.open(curr_t.file_path), up_page_obj, out_dir)
                                     search_engine.index_page_articles(up_page_obj, out_dir)
-                                    st.success(f"일괄 교열 완료! 총 {v_summary.total_articles}개 기사 중 {v_summary.corrected_articles_count}개 기사에서 {v_summary.total_corrections}건 수정됨.")
+                                    st.success(f"일괄 교열이 완료되었어요! 총 {v_summary.total_articles}개 기사 중 {v_summary.corrected_articles_count}개 기사에서 {v_summary.total_corrections}건이 수정되었어요.")
                                     st.rerun()
                                 except Exception as ve:
-                                    st.error(f"일괄 검증 실패: {ve}")
+                                    st.error(f"일괄 검증에 실패했어요: {ve}")
 
                     with v_col3:
-                        if st.button("🈳 지면 한자 독음 일괄 병기", use_container_width=True, key=f"btn_qa_hanja_{chosen_id}"):
+                        if st.button("🈳 지면 한자 독음 일괄 병기하기", use_container_width=True, key=f"btn_qa_hanja_{chosen_id}"):
                             try:
                                 page_obj = PageLayoutResult.model_validate(meta_d)
                                 annotated_page = annotate_page_hanja(page_obj)
@@ -982,42 +982,40 @@ with tab_qa:
                                     f.write(annotated_page.model_dump_json(indent=2))
                                 save_page_assets(Image.open(curr_t.file_path), annotated_page, out_dir)
                                 search_engine.index_page_articles(annotated_page, out_dir)
-                                st.success("지면 내 모든 기사의 한자에 한글 독음이 텍스트 자체에 병기 저장되었습니다!")
+                                st.success("지면 내 모든 기사의 한자에 한글 독음이 텍스트 자체에 안전하게 병기되었어요!")
                                 st.rerun()
                             except Exception as he:
-                                st.error(f"한자 병기 처리 실패: {he}")
+                                st.error(f"한자 병기 처리에 실패했어요: {he}")
 
                     rep_key = f"qa_verify_rep_{chosen_id}_{target_art_d.get('id')}"
                     if rep_key in st.session_state:
                         report: ArticleVerificationReport = st.session_state[rep_key]
                         if report.has_corrections:
+                            diff_rows_html = "".join([
+                                f'<div class="verification-diff-row">'
+                                f'<span class="diff-orig">{c.original_snippet}</span> '
+                                f'<span class="diff-arrow">➔</span> '
+                                f'<span class="diff-corr">{c.corrected_snippet}</span> '
+                                f'<span class="diff-reason">({c.reason})</span>'
+                                f'</div>'
+                                for c in report.corrections
+                            ])
                             st.markdown(
                                 f"""
                                 <div class="verification-card has-error">
-                                    <div style="font-weight:700; color:#b45309; margin-bottom:6px;">
-                                        ⚠️ AI가 {report.corrections_count}건의 OCR 활자 오독 및 오탈자를 탐지했습니다 (신뢰도: {report.confidence_score*100:.0f}%)
+                                    <div style="font-weight:700; color:#b45309; margin-bottom:8px;">
+                                        ⚠️ AI가 {report.corrections_count}건의 OCR 활자 오독 및 오탈자를 감지했어요 (신뢰도: {report.confidence_score*100:.0f}%)
                                     </div>
+                                    {diff_rows_html}
+                                </div>
                                 """,
                                 unsafe_allow_html=True,
                             )
-                            for c in report.corrections:
-                                st.markdown(
-                                    f"""
-                                    <div class="verification-diff-row">
-                                        <span class="diff-orig">{c.original_snippet}</span>
-                                        <span class="diff-arrow">➔</span>
-                                        <span class="diff-corr">{c.corrected_snippet}</span>
-                                        <span class="diff-reason">({c.reason})</span>
-                                    </div>
-                                    """,
-                                    unsafe_allow_html=True,
-                                )
-                            st.markdown("</div>", unsafe_allow_html=True)
 
                             if report.needs_reinspection:
                                 st.warning(f"⚠️ 원문 텍스트 심각한 훼손 의심: {report.reinspection_reason or '재점검 권장'}")
 
-                            if st.button("✨ 위 AI 교정본을 본문에 즉시 적용 & 파일 저장", type="primary", use_container_width=True, key=f"btn_apply_v_{target_art_d.get('id')}"):
+                            if st.button("✨ 위 AI 교정본을 본문에 바로 적용하기", type="primary", use_container_width=True, key=f"btn_apply_v_{target_art_d.get('id')}"):
                                 target_art_d["headline"] = report.verified_headline
                                 if report.verified_subtitle:
                                     target_art_d["subtitle"] = report.verified_subtitle
@@ -1031,14 +1029,14 @@ with tab_qa:
                                 save_page_assets(Image.open(curr_t.file_path), up_page, out_dir)
                                 search_engine.index_page_articles(up_page, out_dir)
                                 del st.session_state[rep_key]
-                                st.success("교정본이 성공적으로 적용되어 저장 및 검색 색인에 반영되었습니다!")
+                                st.success("교정본이 본문에 안전하게 적용되어 저장 및 검색 색인에 반영되었어요!")
                                 st.rerun()
                         else:
                             st.markdown(
                                 f"""
                                 <div class="verification-card">
                                     <span class="shadcn-badge badge-success">✓ 오독/오탈자 없음</span>
-                                    <span>해당 기사의 본문 및 제목이 문맥상 자연스럽고 결함이 없습니다. (신뢰도: {report.confidence_score*100:.0f}%)</span>
+                                    <span style="font-size:0.88rem; color:#18181b;">해당 기사의 본문 및 제목이 문맥상 자연스럽고 결함이 없어요. (신뢰도: {report.confidence_score*100:.0f}%)</span>
                                 </div>
                                 """,
                                 unsafe_allow_html=True,
@@ -1084,10 +1082,10 @@ with tab_dist:
     )
 
     dist_sub1, dist_sub2, dist_sub3, dist_sub4 = st.tabs([
-        "🔎 기사 전문 검색 (FTS5 Search)",
-        "🌐 CMS 웹 기사 배포 & 사진 매칭",
-        "📋 호수 완결성 감사 (Audit)",
-        "🔗 지면 간 연계 기사 (Merger)",
+        "🔎 기사 전문 검색",
+        "🌐 CMS 웹 기사 배포",
+        "📋 호수 완결성 감사",
+        "🔗 지면 간 연계 기사",
     ])
 
     # 서브탭 1: 전문 검색
@@ -1107,38 +1105,51 @@ with tab_dist:
             results = search_engine.search(search_q, category=search_cat, year=search_yr)
             st.markdown(f"**검색 결과: {len(results)}건**")
 
-            for r in results:
+            if not results:
                 st.markdown(
-                    f"""
-                    <div class="search-result-card">
-                        <div class="search-result-title">{r['headline']}</div>
-                        <div class="search-result-meta">
-                            <span class="shadcn-badge badge-outline">{r['masthead']} {r['issue_number']}</span>
-                            <span class="shadcn-badge badge-secondary">{r['issue_date']} ({r['page_num']}면)</span>
-                            <span class="shadcn-badge badge-default">{r['category']}</span>
-                            <span>✍️ {r['byline'] or '기자 미상'}</span>
-                        </div>
-                        <div class="search-result-snippet">
-                            {r['highlight_snippet']}
-                        </div>
+                    """
+                    <div style="text-align:center; padding: 40px 24px; color:#71717a;">
+                        <div style="font-weight:600; color:#18181b; font-size:14px; margin-bottom:4px;">조건에 일치하는 기사가 없어요</div>
+                        <div style="font-size:13px; color:#71717a;">검색어나 분류, 발행 연도 조건을 변경해 보세요.</div>
                     </div>
                     """,
                     unsafe_allow_html=True,
                 )
+            else:
+                for r in results:
+                    st.markdown(
+                        f"""
+                        <div class="search-result-card">
+                            <div class="search-result-title">{r['headline']}</div>
+                            <div class="search-result-meta">
+                                <span class="shadcn-badge badge-outline">{r['masthead']} {r['issue_number']}</span>
+                                <span class="shadcn-badge badge-secondary">{r['issue_date']} ({r['page_num']}면)</span>
+                                <span class="shadcn-badge badge-sky">{r['category']}</span>
+                                <span>✍️ {r['byline'] or '기자 미상'}</span>
+                            </div>
+                            <div class="search-result-snippet">
+                                {r['highlight_snippet']}
+                            </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
         else:
             st.markdown(
                 """
-                <div style="text-align:center; padding: 36px; color:#71717a;">
-                    검색어를 입력하시면 하이라이트된 본문과 함께 즉시 검색 결과가 출력됩니다.
+                <div style="text-align:center; padding: 48px 24px; color:#71717a;">
+                    <div style="display:inline-flex; align-items:center; justify-content:center; width:48px; height:48px; border-radius:50%; background:#f0f9ff; color:#0284c7; font-size:22px; margin-bottom:12px;">🔍</div>
+                    <div style="font-weight:600; color:#18181b; font-size:15px; margin-bottom:4px;">찾으시는 기사 키워드를 입력해 보세요</div>
+                    <div style="font-size:13px; color:#71717a;">SQLite FTS5 전문 검색 색인을 통해 표제와 본문, 기자명을 0.05초 만에 검색해요.</div>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
 
         st.markdown("---")
-        if st.button("🔄 전체 아카이브 검색 색인(FTS5) 전체 재구축"):
+        if st.button("🔄 전문 검색 색인(FTS5) 전체 재구축하기"):
             indexed_total = search_engine.index_all_output_pages(settings.dataset_output_dir)
-            st.success(f"총 {indexed_total}건의 기사가 전문 검색 색인에 성공적으로 등록되었습니다!")
+            st.success(f"총 {indexed_total}건의 기사가 전문 검색 색인에 성공적으로 등록되었어요!")
 
     # 서브탭 2: CMS 배포 & 사진 매칭
     with dist_sub2:
