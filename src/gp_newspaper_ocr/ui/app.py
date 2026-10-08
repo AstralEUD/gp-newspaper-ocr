@@ -887,11 +887,19 @@ with tab_qa:
     if not done_t:
         st.info("선택한 필터 조건에 해당하는 지면이 없습니다.")
     else:
-        select_map = {
-            t.task_id: f"{'⚠️ [재점검 필요] ' if t.status == 'needs_review' else ''}[{t.issue_date or '날짜미상'} | {t.page_num or '?'}면] {t.task_id}"
-            for t in done_t
-        }
-        chosen_id = st.selectbox("검수 대상 지면 선택:", options=list(select_map.keys()), format_func=lambda k: select_map[k])
+        select_map = {}
+        for t in done_t:
+            prefix = "⚠️ [재점검] " if t.status == "needs_review" else "🟢 "
+            date_p = t.issue_date or "날짜 미상"
+            page_p = f"{t.page_num}면" if t.page_num else "지면"
+            select_map[t.task_id] = f"{prefix} {date_p} ({page_p}) · {t.task_id}"
+
+        chosen_id = st.selectbox(
+            "검수 대상 지면 선택:",
+            options=list(select_map.keys()),
+            format_func=lambda k: select_map.get(k, k),
+            key="qa_chosen_page_select",
+        )
 
         curr_t = next(t for t in done_t if t.task_id == chosen_id)
         out_dir = Path(curr_t.output_dir)

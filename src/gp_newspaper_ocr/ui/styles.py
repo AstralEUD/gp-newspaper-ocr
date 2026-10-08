@@ -48,13 +48,31 @@ SHADCN_CSS = """
    1. 글로벌 타이포그래피 & 캔버스 렌더링
    ============================================================================= */
 html, body, [class*="css"], [class*="st-"] {
-    font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, system-ui, Roboto, "Helvetica Neue", "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif !important;
+    font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, system-ui, Roboto, "Helvetica Neue", "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
     -webkit-font-smoothing: antialiased !important;
     -moz-osx-font-smoothing: grayscale !important;
     color: var(--text-primary);
     letter-spacing: -0.015em;
-    word-break: keep-all !important;
-    overflow-wrap: break-word !important;
+    word-break: keep-all;
+    overflow-wrap: break-word;
+}
+
+/* Material Symbols 아이콘 폰트 강제 보존 (글자 깨짐 및 ligature 겹침 방지) */
+[data-testid="stIconMaterial"], 
+span[data-testid="stIconMaterial"],
+i[class*="material"], 
+span[class*="material"],
+[class*="material-symbols"],
+[class*="material-icons"] {
+    font-family: "Material Symbols Rounded", "Material Icons", sans-serif !important;
+    letter-spacing: normal !important;
+    word-break: normal !important;
+    white-space: nowrap !important;
+    font-feature-settings: "liga" 1 !important;
+    -webkit-font-feature-settings: "liga" 1 !important;
+    text-transform: none !important;
+    display: inline-block !important;
+    direction: ltr !important;
 }
 
 .stApp {
@@ -164,9 +182,9 @@ div[data-baseweb="tab-highlight"] {
 }
 
 /* =============================================================================
-   4. 입력 필드 (Form Inputs - DESIGN.md Section 4.2)
+   4. 입력 필드 및 드롭다운 (Form Inputs & Selectbox - DESIGN.md Section 4.2)
    ============================================================================= */
-input[type="text"], input[type="password"], input[type="number"], textarea, div[data-baseweb="select"] > div {
+input[type="text"], input[type="password"], input[type="number"], textarea {
     background-color: #ffffff !important;
     border: 1px solid var(--border-default) !important;
     border-radius: 8px !important;
@@ -175,10 +193,66 @@ input[type="text"], input[type="password"], input[type="number"], textarea, div[
     transition: all 0.15s ease !important;
 }
 
-input:focus, textarea:focus, div[data-baseweb="select"] > div:focus-within {
+input:focus, textarea:focus {
     border-color: var(--primary-blue) !important;
     box-shadow: 0 0 0 3px var(--focus-ring) !important;
     outline: none !important;
+}
+
+/* Selectbox 드롭다운 래퍼 정밀 제어 (텍스트 잘림 및 글씨 겹침 방지) */
+div[data-baseweb="select"] {
+    background-color: transparent !important;
+    border-radius: 8px !important;
+}
+
+div[data-baseweb="select"] > div:first-child {
+    background-color: #ffffff !important;
+    border: 1px solid var(--border-default) !important;
+    border-radius: 8px !important;
+    color: var(--text-primary) !important;
+    font-size: 14px !important;
+    min-height: 42px !important;
+    line-height: 1.4 !important;
+    padding-top: 2px !important;
+    padding-bottom: 2px !important;
+    transition: all 0.15s ease !important;
+}
+
+div[data-baseweb="select"] > div:first-child:focus-within {
+    border-color: var(--primary-blue) !important;
+    box-shadow: 0 0 0 3px var(--focus-ring) !important;
+}
+
+/* 드롭다운 내부 텍스트 및 레이블 겹침 방지 */
+div[data-baseweb="select"] div[role="combobox"] {
+    display: flex !important;
+    align-items: center !important;
+    white-space: normal !important;
+    word-break: break-all !important;
+}
+
+/* 드롭다운 옵션 팝오버 메뉴 */
+ul[data-baseweb="menu"], div[data-baseweb="popover"] ul {
+    background-color: #ffffff !important;
+    border: 1px solid var(--border-default) !important;
+    border-radius: 8px !important;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08) !important;
+    padding: 4px !important;
+}
+
+ul[data-baseweb="menu"] li, div[data-baseweb="popover"] li {
+    border-radius: 6px !important;
+    font-size: 13.5px !important;
+    padding: 8px 12px !important;
+    color: var(--text-primary) !important;
+    word-break: break-all !important;
+    line-height: 1.4 !important;
+    display: block !important;
+}
+
+ul[data-baseweb="menu"] li:hover, div[data-baseweb="popover"] li:hover {
+    background-color: var(--sky-subdued) !important;
+    color: var(--primary-blue) !important;
 }
 
 /* =============================================================================
