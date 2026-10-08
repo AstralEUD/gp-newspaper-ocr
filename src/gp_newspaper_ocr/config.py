@@ -36,6 +36,25 @@ class Settings(BaseModel):
     max_retries: int = Field(
         default_factory=lambda: int(os.getenv("MAX_RETRIES", "3"))
     )
+    # PDF 렌더링 해상도 (DPI). 216 DPI = pypdfium2 scale 3.0
+    pdf_render_dpi: int = Field(
+        default_factory=lambda: int(os.getenv("PDF_RENDER_DPI", "216"))
+    )
+    # OCR 직후 AI 교열 자동 적용 여부
+    enable_ai_verification: bool = Field(
+        default_factory=lambda: os.getenv("ENABLE_AI_VERIFICATION", "true").lower() in {"1", "true", "yes"}
+    )
+    # 웹 UI '즉시 분석' 최대 지면 수 (초과 시 배치 큐 사용 안내)
+    ui_immediate_max_pages: int = Field(
+        default_factory=lambda: int(os.getenv("UI_IMMEDIATE_MAX_PAGES", "20"))
+    )
+    # 비용 추정용 단가 (USD / 1M tokens). 0이면 토큰 수만 표시
+    price_input_per_1m: float = Field(
+        default_factory=lambda: float(os.getenv("PRICE_INPUT_PER_1M", "0"))
+    )
+    price_output_per_1m: float = Field(
+        default_factory=lambda: float(os.getenv("PRICE_OUTPUT_PER_1M", "0"))
+    )
 
     def ensure_directories(self) -> None:
         """필요한 데이터 디렉토리를 생성합니다."""

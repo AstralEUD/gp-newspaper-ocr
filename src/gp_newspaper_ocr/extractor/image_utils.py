@@ -303,6 +303,8 @@ def save_page_assets(
     page_result: PageLayoutResult,
     output_dir: Path,
     padding_ratio: float = 0.01,
+    raw_page_result: Optional[PageLayoutResult] = None,
+    verification_summary: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     신문 지면 분석 결과를 정밀한 하위 폴더 구조(articles, visual_assets, standalone)와
@@ -319,11 +321,28 @@ def save_page_assets(
 
     saved_files: List[str] = []
 
-    # 1. page_meta.json 저장
+    # 1. page_meta.json 저장 (교정/검증 적용본)
     meta_path = output_dir / "page_meta.json"
     with open(meta_path, "w", encoding="utf-8") as f:
         f.write(page_result.model_dump_json(indent=2))
     saved_files.append(meta_path.name)
+
+    # 1-1. page_meta_raw.json 저장 (AI 교정 전 1차 OCR 원본 영구 보존)
+    if raw_page_result is not None:
+        raw_meta_path = output_dir / "page_meta_raw.json"
+        with open(raw_meta_path, "w", encoding="utf-8") as f:
+            f.write(raw_page_result.model_dump_json(indent=2))
+        saved_files.append(raw_meta_path.name)
+
+    # 1-2. verification_summary.json 저장 (교열 내역 및 변경 diff 보고서)
+    if verification_summary is not None:
+        verif_path = output_dir / "verification_summary.json"
+        with open(verif_path, "w", encoding="utf-8") as f:
+            if hasattr(verification_summary, "model_dump_json"):
+                f.write(verification_summary.model_dump_json(indent=2))
+            else:
+                json.dump(verification_summary, f, ensure_ascii=False, indent=2)
+        saved_files.append(verif_path.name)
 
     # 2. 통합 전사록 page_full_transcript.txt 저장
     full_transcript_path = output_dir / "page_full_transcript.txt"
@@ -353,30 +372,40 @@ def save_page_assets(
 
         saved_files.extend([article_txt_sub.name, legacy_txt.name])
 
-    # 4. 시각 자산 크롭 저장
+    # 4. 시각 자산 크롭 저장 (CMS 미디어 충돌 방지용 전역 고유 파일명 포함)
+    clean_date = (page_result.issue_date or "unknown_date").replace(".", "-").replace("/", "-")
+    p_num = f"p{page_result.page_num:02d}" if page_result.page_num else "p01"
+    global_prefix = f"{clean_date}_{p_num}"
+
     for idx, asset in enumerate(page_result.visual_assets, start=1):
         try:
             safe_type = sanitize_filename(asset.asset_type)
+            unique_name = f"{global_prefix}_{asset.id}_{safe_type}"
+
             if asset.shape_type == "irregular" and asset.polygon:
                 cropped = crop_polygon_rgba(image, asset.polygon, padding_ratio=padding_ratio)
 
-                # visual_assets/ 폴더 및 루트 폴더 동시 저장
+                # 전역 고유 파일명, 표준 파일명, 루트 호환 파일명 저장
+                global_img_path = visual_dir / f"{unique_name}.png"
                 sub_img_path = visual_dir / f"{asset.id}_{safe_type}.png"
                 root_img_path = output_dir / f"{asset.id}.png"
 
+                cropped.save(global_img_path, format="PNG")
                 cropped.save(sub_img_path, format="PNG")
                 cropped.save(root_img_path, format="PNG")
-                saved_files.extend([sub_img_path.name, root_img_path.name])
+                saved_files.extend([global_img_path.name, sub_img_path.name, root_img_path.name])
 
             elif asset.box:
                 cropped = crop_rectangle(image, asset.box, padding_ratio=padding_ratio)
 
+                global_img_path = visual_dir / f"{unique_name}.jpg"
                 sub_img_path = visual_dir / f"{asset.id}_{safe_type}.jpg"
                 root_img_path = output_dir / f"{asset.id}.jpg"
 
+                cropped.convert("RGB").save(global_img_path, format="JPEG", quality=95)
                 cropped.convert("RGB").save(sub_img_path, format="JPEG", quality=95)
                 cropped.convert("RGB").save(root_img_path, format="JPEG", quality=95)
-                saved_files.extend([sub_img_path.name, root_img_path.name])
+                saved_files.extend([global_img_path.name, sub_img_path.name, root_img_path.name])
         except Exception:
             pass
 

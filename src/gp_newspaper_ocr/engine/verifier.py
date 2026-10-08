@@ -82,6 +82,8 @@ class AITextVerifier:
         self.model_name = model_name or settings.default_model
         self.mock_mode = mock_mode or (self.api_key.upper() == "MOCK") or ("mock" in self.model_name.lower())
 
+        self.last_usage: Optional[Dict[str, int]] = None
+
         if self.mock_mode or not self.api_key:
             self.client = None
         else:
@@ -130,6 +132,27 @@ class AITextVerifier:
             review_notes="모의 검증 완료",
         )
 
+    def _sanitize_report(self, report: ArticleVerificationReport, article: Article) -> ArticleVerificationReport:
+        """
+        숫자, 연도, 통계 수치 변조 감지 시 안전 가드레일:
+        아라비아 숫자가 변경된 경우 자동으로 needs_reinspection을 활성화하고
+        해당 교정 항목을 'sensitive_number_change'로 표시합니다.
+        """
+        sensitive_changes = []
+        for c in report.corrections:
+            orig_nums = re.findall(r"\d+", c.original_snippet)
+            corr_nums = re.findall(r"\d+", c.corrected_snippet)
+            if orig_nums != corr_nums:
+                c.severity = "sensitive_number_change"
+                sensitive_changes.append(f"숫자/연도 변경 감지: '{c.original_snippet}' ➔ '{c.corrected_snippet}'")
+
+        if sensitive_changes:
+            report.needs_reinspection = True
+            prefix = (report.reinspection_reason + "; ") if report.reinspection_reason else ""
+            report.reinspection_reason = prefix + ", ".join(sensitive_changes)
+
+        return report
+
     def verify_article(
         self,
         article: Article,
@@ -137,7 +160,8 @@ class AITextVerifier:
     ) -> ArticleVerificationReport:
         """단일 기사의 헤드라인, 부제, 본문을 검증하고 교정 보고서를 반환합니다."""
         if self.mock_mode:
-            return self._mock_verify(article)
+            rep = self._mock_verify(article)
+            return self._sanitize_report(rep, article)
 
         client = self._ensure_client()
 
@@ -155,7 +179,8 @@ class AITextVerifier:
 [본문 원문]
 {article.body_text}
 
-위 기사의 OCR 텍스트를 철저히 검수하여 오탈자, 오독, 깨진 문자를 교정하고 정형화된 JSON 보고서로 응답하십시오."""
+위 기사의 OCR 텍스트를 철저히 검수하여 오탈자, 오독, 깨진 문자를 교정하고 정형화된 JSON 보고서로 응답하십시오.
+주의: 숫자, 통계치, 인명은 임의로 수정하지 마십시오. 의심되는 경우 needs_reinspection을 true로 설정하십시오."""
 
         config = types.GenerateContentConfig(
             system_instruction=VERIFIER_SYSTEM_PROMPT,
@@ -170,12 +195,21 @@ class AITextVerifier:
             config=config,
         )
 
+        if hasattr(response, "usage_metadata") and response.usage_metadata:
+            self.last_usage = {
+                "prompt_tokens": getattr(response.usage_metadata, "prompt_token_count", 0) or 0,
+                "output_tokens": getattr(response.usage_metadata, "candidates_token_count", 0) or 0,
+                "total_tokens": getattr(response.usage_metadata, "total_token_count", 0) or 0,
+            }
+
         cleaned_json = self._clean_json_text(response.text or "{}")
         try:
-            return ArticleVerificationReport.model_validate_json(cleaned_json)
+            rep = ArticleVerificationReport.model_validate_json(cleaned_json)
         except Exception:
             parsed = json.loads(cleaned_json)
-            return ArticleVerificationReport.model_validate(parsed)
+            rep = ArticleVerificationReport.model_validate(parsed)
+
+        return self._sanitize_report(rep, article)
 
     async def verify_article_async(
         self,
@@ -185,7 +219,9 @@ class AITextVerifier:
         """비동기 방식으로 단일 기사를 검증합니다."""
         if self.mock_mode:
             await asyncio.sleep(0.1)
-            return self._mock_verify(article)
+            self.last_usage = {"prompt_tokens": 400, "output_tokens": 150, "total_tokens": 550}
+            rep = self._mock_verify(article)
+            return self._sanitize_report(rep, article)
 
         client = self._ensure_client()
 
@@ -203,7 +239,8 @@ class AITextVerifier:
 [본문 원문]
 {article.body_text}
 
-위 기사의 OCR 텍스트를 철저히 검수하여 오탈자, 오독, 깨진 문자를 교정하고 정형화된 JSON 보고서로 응답하십시오."""
+위 기사의 OCR 텍스트를 철저히 검수하여 오탈자, 오독, 깨진 문자를 교정하고 정형화된 JSON 보고서로 응답하십시오.
+주의: 숫자, 통계치, 인명은 임의로 수정하지 마십시오. 의심되는 경우 needs_reinspection을 true로 설정하십시오."""
 
         config = types.GenerateContentConfig(
             system_instruction=VERIFIER_SYSTEM_PROMPT,
@@ -218,12 +255,21 @@ class AITextVerifier:
             config=config,
         )
 
+        if hasattr(response, "usage_metadata") and response.usage_metadata:
+            self.last_usage = {
+                "prompt_tokens": getattr(response.usage_metadata, "prompt_token_count", 0) or 0,
+                "output_tokens": getattr(response.usage_metadata, "candidates_token_count", 0) or 0,
+                "total_tokens": getattr(response.usage_metadata, "total_token_count", 0) or 0,
+            }
+
         cleaned_json = self._clean_json_text(response.text or "{}")
         try:
-            return ArticleVerificationReport.model_validate_json(cleaned_json)
+            rep = ArticleVerificationReport.model_validate_json(cleaned_json)
         except Exception:
             parsed = json.loads(cleaned_json)
-            return ArticleVerificationReport.model_validate(parsed)
+            rep = ArticleVerificationReport.model_validate(parsed)
+
+        return self._sanitize_report(rep, article)
 
     def verify_page_articles(
         self,
@@ -231,6 +277,7 @@ class AITextVerifier:
     ) -> Tuple[PageLayoutResult, PageVerificationSummary]:
         """
         한 지면 내의 모든 기사를 순차 검증하여 교정된 PageLayoutResult와 검증 요약을 반환합니다.
+        (안전 규칙: 명백한 활자 오독만 자동 적용, 숫자 변경이나 재점검 필요 건은 원문 보존 후 검수 플래그)
         """
         page_context = f"{page_result.masthead or ''} {page_result.issue_date or ''} 제{page_result.issue_number or ''} {page_result.page_num or 1}면"
         reports: List[ArticleVerificationReport] = []
@@ -247,13 +294,17 @@ class AITextVerifier:
                 corrected_articles_count += 1
                 total_corrections += rep.corrections_count
 
-                # 기사 본문 및 제목 교정본 적용
-                updated_art = art.model_copy(update={
-                    "headline": rep.verified_headline,
-                    "subtitle": rep.verified_subtitle if rep.verified_subtitle else art.subtitle,
-                    "body_text": rep.verified_body_text,
-                })
-                updated_articles.append(updated_art)
+                # 안전 자동 적용: 재점검이 필요 없고 신뢰도 0.8 이상인 안전한 활자 교열만 자동 적용
+                if not rep.needs_reinspection and rep.confidence_score >= 0.8:
+                    updated_art = art.model_copy(update={
+                        "headline": rep.verified_headline,
+                        "subtitle": rep.verified_subtitle if rep.verified_subtitle else art.subtitle,
+                        "body_text": rep.verified_body_text,
+                    })
+                    updated_articles.append(updated_art)
+                else:
+                    # 숫자 변경 등 민감 변조 의심 시 원문 유지 (사람이 QA 탭에서 확인 후 수동 적용)
+                    updated_articles.append(art)
             else:
                 updated_articles.append(art)
 
@@ -293,12 +344,16 @@ class AITextVerifier:
             if rep.has_corrections:
                 corrected_articles_count += 1
                 total_corrections += rep.corrections_count
-                updated_art = art.model_copy(update={
-                    "headline": rep.verified_headline,
-                    "subtitle": rep.verified_subtitle if rep.verified_subtitle else art.subtitle,
-                    "body_text": rep.verified_body_text,
-                })
-                updated_articles.append(updated_art)
+
+                if not rep.needs_reinspection and rep.confidence_score >= 0.8:
+                    updated_art = art.model_copy(update={
+                        "headline": rep.verified_headline,
+                        "subtitle": rep.verified_subtitle if rep.verified_subtitle else art.subtitle,
+                        "body_text": rep.verified_body_text,
+                    })
+                    updated_articles.append(updated_art)
+                else:
+                    updated_articles.append(art)
             else:
                 updated_articles.append(art)
 

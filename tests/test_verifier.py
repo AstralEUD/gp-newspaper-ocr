@@ -57,3 +57,34 @@ def test_ai_text_verifier_page_summary():
     assert summary.corrected_articles_count == 1
     assert summary.total_corrections == 1
     assert "대학의" in updated_page.articles[0].body_text
+
+
+def test_ai_text_verifier_sensitive_number_guardrail():
+    verifier = AITextVerifier(mock_mode=True)
+    art = Article(
+        id="art_01",
+        headline="인원 통계",
+        body_text="참석자는 100명이었다.",
+    )
+    # 인위적으로 숫자가 변경된 보고서 생성 후 _sanitize_report 검증
+    mock_rep = ArticleVerificationReport(
+        article_id="art_01",
+        original_headline="인원 통계",
+        verified_headline="인원 통계",
+        original_body_text="참석자는 100명이었다.",
+        verified_body_text="참석자는 150명이었다.",
+        has_corrections=True,
+        corrections_count=1,
+        corrections=[
+            OCRCorrectionItem(
+                original_snippet="100명",
+                corrected_snippet="150명",
+                reason="추정 수정",
+            )
+        ],
+    )
+    sanitized = verifier._sanitize_report(mock_rep, art)
+    assert sanitized.needs_reinspection is True
+    assert "숫자/연도 변경 감지" in sanitized.reinspection_reason
+    assert sanitized.corrections[0].severity == "sensitive_number_change"
+

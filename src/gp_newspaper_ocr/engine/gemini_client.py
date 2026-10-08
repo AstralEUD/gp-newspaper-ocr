@@ -195,6 +195,13 @@ class GeminiVisionEngine:
             config=config,
         )
 
+        if hasattr(response, "usage_metadata") and response.usage_metadata:
+            self.last_usage = {
+                "prompt_tokens": getattr(response.usage_metadata, "prompt_token_count", 0) or 0,
+                "output_tokens": getattr(response.usage_metadata, "candidates_token_count", 0) or 0,
+                "total_tokens": getattr(response.usage_metadata, "total_token_count", 0) or 0,
+            }
+
         raw_text = response.text or ""
         cleaned_json = self._clean_json_text(raw_text)
 
@@ -222,6 +229,7 @@ class GeminiVisionEngine:
         """
         if self.mock_mode:
             await asyncio.sleep(0.3)  # 비동기 지연 시뮬레이션
+            self.last_usage = {"prompt_tokens": 1200, "output_tokens": 850, "total_tokens": 2050}
             return self._create_mock_result(image_input)
 
         client = self._ensure_client()
@@ -243,6 +251,14 @@ class GeminiVisionEngine:
             config=config,
         )
 
+        if hasattr(response, "usage_metadata") and response.usage_metadata:
+            self.last_usage = {
+                "prompt_tokens": getattr(response.usage_metadata, "prompt_token_count", 0) or 0,
+                "output_tokens": getattr(response.usage_metadata, "candidates_token_count", 0) or 0,
+                "total_tokens": getattr(response.usage_metadata, "total_token_count", 0) or 0,
+            }
+
         raw_text = response.text or ""
         cleaned_json = self._clean_json_text(raw_text)
         return PageLayoutResult.model_validate_json(cleaned_json)
+

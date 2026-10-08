@@ -1,5 +1,6 @@
 import os
 import sys
+import re
 import json
 import asyncio
 from pathlib import Path
@@ -14,9 +15,10 @@ if _src_dir not in sys.path:
 
 from gp_newspaper_ocr.models.schemas import PageLayoutResult, Article
 from gp_newspaper_ocr.config import settings
-from gp_newspaper_ocr.orchestrator.db import CheckpointDatabase
+from gp_newspaper_ocr.orchestrator.db import CheckpointDatabase, make_task_id
 from gp_newspaper_ocr.orchestrator.batch_runner import BatchOrchestrator
 from gp_newspaper_ocr.orchestrator.continuity import find_and_merge_continued_articles
+from gp_newspaper_ocr.orchestrator.auditor import audit_archive_issues
 from gp_newspaper_ocr.engine.gemini_client import GeminiVisionEngine
 from gp_newspaper_ocr.engine.prompts import SYSTEM_INSTRUCTION, USER_PROMPT_TEMPLATE
 from gp_newspaper_ocr.extractor.image_utils import (
@@ -115,6 +117,17 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
+    # API 토큰 사용량 통계 카드
+    usage_sum = db.get_usage_summary()
+    tot_tokens = usage_sum.get("total_tokens", 0)
+    if tot_tokens > 0:
+        st.markdown("---")
+        st.markdown("**API 토큰 사용량 & 비용**")
+        st.metric("누적 토큰", f"{tot_tokens:,} tokens")
+        st.caption(f"프롬프트: {usage_sum.get('prompt_tokens', 0):,} / 생성: {usage_sum.get('output_tokens', 0):,}")
+        if usage_sum.get("pages"):
+            st.caption(f"지면당 평균: **{usage_sum.get('avg_total_tokens_per_page', 0):.0f}** 토큰/지면")
+
     st.markdown("---")
     st.markdown("**빠른 카탈로그 내보내기**")
     if st.button("📊 전체 기사 CSV 생성", use_container_width=True):
@@ -167,13 +180,14 @@ st.markdown(
 # -----------------------------------------------------------------------------
 # 5. 메인 탭 구성
 # -----------------------------------------------------------------------------
-tab_upload, tab_batch, tab_qa, tab_cms, tab_search, tab_continuity, tab_config = st.tabs([
+tab_upload, tab_batch, tab_qa, tab_cms, tab_search, tab_continuity, tab_audit, tab_config = st.tabs([
     "📤 업로드 (PDF/이미지 다중)",
     "🚀 배치 실행 & 모니터링",
     "🔍 시각적 검수 & 데이터 교정",
     "🌐 CMS 기사 배포 & 사진 매칭",
     "🔎 전문 검색 (Search)",
     "🔗 지면 간 연계 기사 (Merger)",
+    "📊 호수 완결성 감사 (Audit)",
     "⚙️ 시스템 설정 & 프롬프트",
 ])
 
@@ -298,6 +312,8 @@ with tab_upload:
                                 proc_i = preprocess_newspaper_page(raw_i) if folder_preproc else raw_i
                                 res = engine.analyze_page(proc_i)
 
+                                raw_res = res.model_copy(deep=True)
+                                v_sum = None
                                 # AI 사후 검증 적용
                                 if folder_ai_verify and not folder_mock:
                                     s_text.text(f"[{idx+1}/{len(expanded_images)}] '{img_p.name}' AI 오탈자/오독 자동 교열 중...")
@@ -312,16 +328,21 @@ with tab_upload:
                                     page_result=res,
                                     output_dir=out_dir,
                                     padding_ratio=settings.padding_ratio,
+                                    raw_page_result=raw_res if folder_ai_verify else None,
+                                    verification_summary=v_sum,
                                 )
 
                                 search_engine.index_page_articles(res, out_dir)
                                 db.register_files([img_p])
+                                db_tid = make_task_id(img_p)
+                                needs_rev = (v_sum is not None and any(r.needs_reinspection for r in v_sum.articles_reports))
                                 db.set_task_status(
-                                    task_id=img_p.stem,
-                                    status="completed",
+                                    task_id=db_tid,
+                                    status="needs_review" if needs_rev else "completed",
                                     issue_date=res.issue_date,
                                     page_num=res.page_num,
                                     output_dir=str(out_dir),
+                                    review_notes="AI 검수 확인 필요 (숫자 또는 원문 손상 감지)" if needs_rev else None,
                                 )
 
                                 folder_results.append({
@@ -413,9 +434,11 @@ with tab_upload:
                             proc_img = preprocess_newspaper_page(raw_img) if use_preproc else raw_img
                             res = engine.analyze_page(proc_img)
 
+                            raw_res = res.model_copy(deep=True)
+                            v_sum = None
                             if up_ai_verify and not use_mock_flag:
                                 status_text.text(f"[{idx+1}/{len(all_image_paths)}] '{img_path.name}' AI 오독 자동 교열 중...")
-                                res, _ = verifier.verify_page_articles(res)
+                                res, v_sum = verifier.verify_page_articles(res)
 
                             date_str = (res.issue_date or "unknown_date").replace(".", "-").replace("/", "-")
                             p_str = f"p{res.page_num:02d}" if res.page_num else "p01"
@@ -426,16 +449,21 @@ with tab_upload:
                                 page_result=res,
                                 output_dir=out_dir,
                                 padding_ratio=settings.padding_ratio,
+                                raw_page_result=raw_res if up_ai_verify else None,
+                                verification_summary=v_sum,
                             )
 
                             search_engine.index_page_articles(res, out_dir)
                             db.register_files([img_path])
+                            db_tid = make_task_id(img_path)
+                            needs_rev = (v_sum is not None and any(r.needs_reinspection for r in v_sum.articles_reports))
                             db.set_task_status(
-                                task_id=img_path.stem,
-                                status="completed",
+                                task_id=db_tid,
+                                status="needs_review" if needs_rev else "completed",
                                 issue_date=res.issue_date,
                                 page_num=res.page_num,
                                 output_dir=str(out_dir),
+                                review_notes="AI 검수 확인 필요 (숫자 또는 원문 손상 감지)" if needs_rev else None,
                             )
 
                             results_table.append({
@@ -562,11 +590,21 @@ with tab_batch:
 with tab_qa:
     st.markdown("#### 시각적 검수 및 데이터 인라인 교정 (Human-in-the-Loop QA)")
 
-    all_t = db.get_all_tasks(limit=300)
+    all_t = db.get_all_tasks(limit=500)
     done_t = [t for t in all_t if t.status in {"completed", "needs_review"} and t.output_dir]
 
+    f_c1, f_c2 = st.columns([2, 1])
+    with f_c1:
+        qa_filter = st.radio("필터링:", ["전체 완료 지면", "⚠️ 검수 대기 (needs_review)만"], horizontal=True)
+    with f_c2:
+        needs_cnt = len([t for t in all_t if t.status == "needs_review"])
+        st.markdown(f'<div style="padding-top:8px;"><span class="shadcn-badge badge-warning">검수 대기: {needs_cnt}장</span></div>', unsafe_allow_html=True)
+
+    if qa_filter.startswith("⚠️"):
+        done_t = [t for t in done_t if t.status == "needs_review"]
+
     if not done_t:
-        st.info("검수 가능한 완료 작업이 없습니다.")
+        st.info("선택한 필터 조건에 해당하는 지면이 없습니다.")
     else:
         select_map = {
             t.task_id: f"{'⚠️ [재점검 필요] ' if t.status == 'needs_review' else ''}[{t.issue_date or '날짜미상'} | {t.page_num or '?'}면] {t.task_id}"
@@ -576,6 +614,16 @@ with tab_qa:
 
         curr_t = next(t for t in done_t if t.task_id == chosen_id)
         out_dir = Path(curr_t.output_dir)
+
+        if curr_t.status == "needs_review":
+            app_c1, app_c2 = st.columns([3, 1])
+            with app_c1:
+                st.warning(f"⚠️ **[검수 필요 지면]** 사유: {curr_t.error_message or curr_t.review_notes or 'AI 안전 가드레일 감지 (숫자 또는 원문 손상)'}")
+            with app_c2:
+                if st.button("✅ 검수 완료 승인", type="primary", use_container_width=True, key=f"btn_approve_{curr_t.task_id}"):
+                    db.set_task_status(curr_t.task_id, status="completed", clear_error=True)
+                    st.success("지면 상태가 정상(completed)으로 승인되었습니다!")
+                    st.rerun()
 
         meta_p = out_dir / "page_meta.json"
         overlay_p = out_dir / "debug_overlay.jpg"
@@ -1012,7 +1060,49 @@ with tab_continuity:
 
 
 # ---------------------------------------------------------
-# TAB 7: 파라미터 & 프롬프트 설정 (Settings)
+# TAB 7: 호수 완결성 감사 (Audit Archive Issues)
+# ---------------------------------------------------------
+with tab_audit:
+    st.markdown("#### 호수별 지면 완결성 감사 (Audit & Missing Pages Detection)")
+    st.markdown("전체 산출물 지면을 전수 조사하여 호수별 빠진 면(예: 1~8면 중 5면 누락) 및 날짜/호수 불일치를 실시간 진단합니다.")
+
+    if st.button("🔄 아카이브 호수 완결성 정밀 감사 실행", type="primary", key="btn_run_audit"):
+        reports = audit_archive_issues(settings.dataset_output_dir)
+        st.session_state["audit_reports"] = reports
+
+    audit_reports = st.session_state.get("audit_reports", audit_archive_issues(settings.dataset_output_dir))
+
+    if not audit_reports:
+        st.info("현재 산출물 폴더에 생성된 지면이 없습니다.")
+    else:
+        total_issues = len(audit_reports)
+        complete_issues = len([r for r in audit_reports if r.is_complete])
+        incomplete_issues = total_issues - complete_issues
+
+        au_c1, au_c2, au_c3 = st.columns(3)
+        au_c1.metric("총 발행 호수", f"{total_issues}개 호수")
+        au_c2.metric("완결 호수", f"{complete_issues}개")
+        au_c3.metric("누락/경고 호수", f"{incomplete_issues}개")
+
+        st.markdown("---")
+        st.markdown("##### 호수별 상세 진단 결과")
+
+        for r in audit_reports:
+            icon = "✅" if r.is_complete else "⚠️"
+            status_text = "완결" if r.is_complete else "누락 지면 발생"
+            with st.expander(f"{icon} [{r.issue_identifier}] {status_text} (발견: {len(r.pages_list)}면, 기사: {r.total_articles}개, 사진: {r.total_images}개)"):
+                st.markdown(f"**제호:** `{r.masthead or '-'}` | **발행일:** `{r.issue_date or '-'}` | **호수:** `{r.issue_number or '-'}`")
+                st.markdown(f"**수집된 지면 목록:** `{r.pages_list}`")
+                if r.missing_pages:
+                    st.error(f"❌ **누락된 지면:** `{r.missing_pages}` (1~{max(r.pages_list) if r.pages_list else 1}면 중 빠짐)")
+                if r.has_date_mismatch:
+                    st.warning(f"⚠️ **지면 간 날짜 불일치:** `{r.date_mismatches}`")
+                for w in r.warnings:
+                    st.caption(f"- {w}")
+
+
+# ---------------------------------------------------------
+# TAB 8: 파라미터 & 프롬프트 설정 (Settings)
 # ---------------------------------------------------------
 with tab_config:
     st.markdown("#### 시스템 파라미터 및 AI 모델 튜닝")

@@ -17,6 +17,7 @@ from gp_newspaper_ocr.extractor.image_utils import create_page_zip
 from gp_newspaper_ocr.exporter.cms_exporter import export_dataset_cms_bundle
 from gp_newspaper_ocr.exporter.catalog import generate_archive_catalog
 from gp_newspaper_ocr.search.search_engine import ArticleSearchEngine
+from gp_newspaper_ocr.orchestrator.auditor import audit_archive_issues
 
 
 if sys.platform == "win32":
@@ -67,6 +68,9 @@ def main():
     # index-search 명령어
     subparsers.add_parser("index-search", help="SQLite FTS5 전문 검색 색인 재구축")
 
+    # audit 명령어
+    subparsers.add_parser("audit", help="호수별 지면 완결성 및 누락/불일치 정밀 감사")
+
     args = parser.parse_args()
 
     if not args.command:
@@ -85,13 +89,38 @@ def main():
 
     elif args.command == "stats":
         stats = db.get_stats()
+        usage = db.get_usage_summary()
         print("\n================== 배치 작업 통계 ==================")
         print(f"총 등록 파일 수: {stats['total']}")
         print(f"완료 (Completed): {stats['completed']}")
+        print(f"검수필요 (Review): {stats.get('needs_review', 0)}")
         print(f"대기 (Pending):   {stats['pending']}")
         print(f"처리중 (Running): {stats['processing']}")
         print(f"실패 (Failed):    {stats['failed']}")
+        print("------------------ API 토큰 사용량 -----------------")
+        print(f"누적 프롬프트 토큰 : {usage.get('prompt_tokens', 0):,} tokens")
+        print(f"누적 생성 토큰     : {usage.get('output_tokens', 0):,} tokens")
+        print(f"누적 총합 토큰     : {usage.get('total_tokens', 0):,} tokens")
+        print(f"지면당 평균 토큰   : {usage.get('avg_total_tokens_per_page', 0):.0f} tokens/page")
         print("===================================================\n")
+
+    elif args.command == "audit":
+        print(f"[아카이브 감사] {settings.dataset_output_dir} 호수별 완결성 검사 중...\n")
+        reports = audit_archive_issues(settings.dataset_output_dir)
+        if not reports:
+            print("[안내] 산출물 디렉토리에 아직 분석된 지면이 없습니다.")
+        else:
+            print(f"총 {len(reports)}개 호수 감사 결과:")
+            for r in reports:
+                status_icon = "✅" if r.is_complete else "⚠️"
+                print(f" {status_icon} [{r.issue_identifier}] 발견 면수: {r.pages_list} (총 {r.total_pages_found}면, 기사 {r.total_articles}개)")
+                if r.missing_pages:
+                    print(f"    ❌ 빠진 면: {r.missing_pages}")
+                if r.has_date_mismatch:
+                    print(f"    ⚠️ 날짜 불일치: {r.date_mismatches}")
+                for w in r.warnings:
+                    print(f"    - 경고: {w}")
+            print("\n[감사 완료]")
 
     elif args.command == "reset-failed":
         count = db.reset_failed_tasks()

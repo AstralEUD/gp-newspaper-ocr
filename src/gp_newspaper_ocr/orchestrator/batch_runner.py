@@ -93,10 +93,24 @@ class BatchOrchestrator:
 
                     # 2. Gemini VLM 호출
                     page_result = await self.engine.analyze_page_async(image)
+                    raw_page_result = page_result.model_copy(deep=True)
+
+                    if getattr(self.engine, "last_usage", None):
+                        u = self.engine.last_usage
+                        self.db.record_usage(
+                            task_id=task.task_id,
+                            call_type="vlm_layout",
+                            model=self.engine.model_name,
+                            prompt_tokens=u.get("prompt_tokens", 0),
+                            output_tokens=u.get("output_tokens", 0),
+                            total_tokens=u.get("total_tokens", 0),
+                        )
 
                     # 2-1. AI 사후 검증 및 오탈자/오독 자동 교열
                     needs_reinspection = False
                     reinspection_reason = None
+                    verification_summary = None
+
                     if self.enable_ai_verification and not self.engine.mock_mode:
                         try:
                             from gp_newspaper_ocr.engine.verifier import AITextVerifier
@@ -105,13 +119,25 @@ class BatchOrchestrator:
                                 model_name=self.engine.model_name,
                             )
                             self.log(f"[{task.task_id}] AI 텍스트 검증 및 오독 교정 중...")
-                            page_result, summary = await verifier.verify_page_articles_async(page_result)
-                            if summary.total_corrections > 0:
+                            page_result, verification_summary = await verifier.verify_page_articles_async(page_result)
+
+                            if getattr(verifier, "last_usage", None):
+                                vu = verifier.last_usage
+                                self.db.record_usage(
+                                    task_id=task.task_id,
+                                    call_type="ai_verification",
+                                    model=verifier.model_name,
+                                    prompt_tokens=vu.get("prompt_tokens", 0),
+                                    output_tokens=vu.get("output_tokens", 0),
+                                    total_tokens=vu.get("total_tokens", 0),
+                                    )
+
+                            if verification_summary.total_corrections > 0:
                                 self.log(
-                                    f"[{task.task_id}] AI 교열 완료: {summary.corrected_articles_count}개 기사에서 "
-                                    f"{summary.total_corrections}건의 OCR 오독 자동 수정됨."
+                                    f"[{task.task_id}] AI 교열 완료: {verification_summary.corrected_articles_count}개 기사에서 "
+                                    f"{verification_summary.total_corrections}건의 OCR 오독 자동 수정됨."
                                 )
-                            for rep in summary.articles_reports:
+                            for rep in verification_summary.articles_reports:
                                 if rep.needs_reinspection:
                                     needs_reinspection = True
                                     reinspection_reason = rep.reinspection_reason or "원문 훼손 의심"
@@ -122,18 +148,19 @@ class BatchOrchestrator:
                     # 3. 산출물 디렉토리 결정
                     folder_name = task.task_id
                     if page_result.issue_date and page_result.page_num:
-                        # 예: 1988-03-01_p02
                         date_str = page_result.issue_date.replace(".", "-").replace("/", "-")
                         folder_name = f"{date_str}_p{page_result.page_num:02d}"
 
                     out_dir = settings.dataset_output_dir / folder_name
 
-                    # 4. 자산 분리 크롭 및 파일 저장
+                    # 4. 자산 분리 크롭 및 파일 저장 (1차 원문 및 교열 보고서 보존)
                     saved_info = save_page_assets(
                         image=image,
                         page_result=page_result,
                         output_dir=out_dir,
                         padding_ratio=self.padding_ratio,
+                        raw_page_result=raw_page_result,
+                        verification_summary=verification_summary,
                     )
 
                     # 5. DB 상태 완료 업데이트 (재점검 필요 시 needs_review)
@@ -145,6 +172,7 @@ class BatchOrchestrator:
                         page_num=page_result.page_num,
                         output_dir=str(out_dir),
                         error_message=reinspection_reason if needs_reinspection else None,
+                        review_notes=reinspection_reason if needs_reinspection else None,
                     )
 
                     # 6. FTS5 전문 검색 인덱스 자동 갱신
