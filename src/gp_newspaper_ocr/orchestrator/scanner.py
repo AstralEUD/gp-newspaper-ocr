@@ -4,7 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Set, Tuple
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 
 from gp_newspaper_ocr.orchestrator.db import CheckpointDatabase, make_task_id, parse_path_hints, PathHints
 
@@ -52,6 +52,8 @@ def compute_fast_file_hash(file_path: Path, max_bytes: int = 1024 * 1024) -> str
 
 class ScannedFileInfo(BaseModel):
     """자동 감지된 신문 파일 정보"""
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     file_path: str
     file_name: str
     parent_folder: str

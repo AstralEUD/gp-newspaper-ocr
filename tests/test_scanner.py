@@ -109,3 +109,38 @@ async def test_auto_dedup_and_batch_orchestrator(tmp_path: Path):
     assert res["total"] == 1
     assert res["success"] == 1
     assert "merged_stories" in res
+
+
+def test_scanned_file_info_hints_compatibility():
+    from gp_newspaper_ocr.orchestrator.scanner import ScannedFileInfo
+    from gp_newspaper_ocr.orchestrator.db import PathHints
+
+    # 1. PathHints 인스턴스로 전달
+    hints_obj = PathHints(issue_date="1979-05-28", page_num=1, issue_number=1, issue_folder="1979.05.28(1호)")
+    item1 = ScannedFileInfo(
+        file_path="C:/test/1.jpg",
+        file_name="1.jpg",
+        parent_folder="test",
+        task_id="test_1",
+        extension=".jpg",
+        file_size_bytes=1000,
+        file_size_mb=0.01,
+        file_hash="abc",
+        hints=hints_obj,
+    )
+    assert item1.hints.page_num == 1
+
+    # 2. dict로 전달
+    item2 = ScannedFileInfo(
+        file_path="C:/test/2.jpg",
+        file_name="2.jpg",
+        parent_folder="test",
+        task_id="test_2",
+        extension=".jpg",
+        file_size_bytes=1000,
+        file_size_mb=0.01,
+        file_hash="abc",
+        hints={"issue_date": "1979-05-28", "page_num": 2},
+    )
+    assert item2.hints["page_num"] == 2
+

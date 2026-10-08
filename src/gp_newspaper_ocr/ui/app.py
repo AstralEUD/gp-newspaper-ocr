@@ -13,6 +13,12 @@ _src_dir = str(Path(__file__).resolve().parent.parent.parent)
 if _src_dir not in sys.path:
     sys.path.insert(0, _src_dir)
 
+import importlib
+import gp_newspaper_ocr.orchestrator.db as _db_mod
+import gp_newspaper_ocr.orchestrator.scanner as _scanner_mod
+importlib.reload(_db_mod)
+importlib.reload(_scanner_mod)
+
 from gp_newspaper_ocr.models.schemas import PageLayoutResult, Article
 from gp_newspaper_ocr.config import settings
 from gp_newspaper_ocr.orchestrator.db import CheckpointDatabase, make_task_id
@@ -491,13 +497,15 @@ with tab_ingest:
             table_rows = []
             for it in all_scanned_items[:60]:
                 st_badge = "🆕 신규 미등록" if it.status == "new" else ("🔁 중복 파일" if it.status == "duplicate" else "✅ DB 등록됨")
+                h_page = getattr(it.hints, "page_num", None) if not isinstance(it.hints, dict) else it.hints.get("page_num")
+                h_date = getattr(it.hints, "issue_date", None) if not isinstance(it.hints, dict) else it.hints.get("issue_date")
                 table_rows.append({
                     "상태": st_badge,
                     "파일명": it.file_name,
                     "폴더": it.parent_folder,
                     "용량": f"{it.file_size_mb:.2f} MB",
-                    "예상 면수": f"{it.hints.page_num}면" if it.hints.page_num else "-",
-                    "예상 발행일": it.hints.issue_date or "-",
+                    "예상 면수": f"{h_page}면" if h_page else "-",
+                    "예상 발행일": h_date or "-",
                     "비고": it.duplicate_reason or "-",
                 })
             st.dataframe(table_rows, use_container_width=True)
