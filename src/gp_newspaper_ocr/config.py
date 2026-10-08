@@ -16,6 +16,9 @@ class Settings(BaseModel):
     default_model: str = Field(
         default_factory=lambda: os.getenv("DEFAULT_MODEL", "gemini-3.8-flash")
     )
+    verifier_model: str = Field(
+        default_factory=lambda: os.getenv("VERIFIER_MODEL", "gemini-3.5-flash-lite")
+    )
     dataset_input_dir: Path = Field(
         default_factory=lambda: Path(os.getenv("DATASET_INPUT_DIR", "./data/input"))
     )

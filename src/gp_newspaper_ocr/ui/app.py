@@ -118,11 +118,13 @@ with st.sidebar:
 
     st.markdown("---")
     curr_model = st.session_state.get("custom_model", settings.default_model)
+    curr_verifier_model = st.session_state.get("custom_verifier_model", settings.verifier_model)
     has_key = bool(settings.gemini_api_key)
 
-    st.markdown("**🤖 AI 모델 엔진**")
-    st.markdown(f"`{curr_model}`")
-    if curr_model.startswith("mock"):
+    st.markdown("**🤖 AI 모델 이원화(Tiered) 엔진**")
+    st.markdown(f"- 📰 **OCR 비전**: `{curr_model}`")
+    st.markdown(f"- 🛡️ **가드레일**: `{curr_verifier_model}`")
+    if curr_model.startswith("mock") or curr_verifier_model.startswith("mock"):
         st.markdown('<span class="shadcn-badge badge-secondary">🧪 모의 시뮬레이션 모드</span>', unsafe_allow_html=True)
     elif has_key:
         st.markdown('<span class="shadcn-badge badge-success">🟢 Gemini API 정상 연결</span>', unsafe_allow_html=True)
@@ -179,17 +181,34 @@ with st.sidebar:
                 type="password",
                 help="Google AI Studio에서 발급받은 API 키를 입력하세요.",
             )
+            model_options = [
+                "gemini-3.8-flash",
+                "gemini-2.5-flash",
+                "gemini-2.0-flash",
+                "gemini-2.0-pro-exp-02-05",
+                "mock-simulation",
+            ]
+            ocr_idx = model_options.index(curr_model) if curr_model in model_options else 0
             model_choice = st.selectbox(
-                "AI VLM 모델 선택",
-                options=[
-                    "gemini-3.8-flash",
-                    "gemini-2.5-flash",
-                    "gemini-2.0-flash",
-                    "gemini-2.0-pro-exp-02-05",
-                    "mock-simulation",
-                ],
-                index=0,
+                "1. OCR/VLM 메인 모델 (고성능 레이아웃 파싱)",
+                options=model_options,
+                index=ocr_idx,
             )
+
+            verifier_options = [
+                "gemini-3.5-flash-lite",
+                "gemini-2.5-flash-lite",
+                "gemini-2.0-flash-lite",
+                "gemini-3.8-flash",
+                "mock-simulation",
+            ]
+            ver_idx = verifier_options.index(curr_verifier_model) if curr_verifier_model in verifier_options else 0
+            verifier_choice = st.selectbox(
+                "2. 교열/가드레일 경량 모델 (초고속·저비용 텍스트 검증)",
+                options=verifier_options,
+                index=ver_idx,
+            )
+
             workers = st.slider("배치 동시 작업자 수", min_value=1, max_value=10, value=settings.max_concurrent_workers)
             pad_ratio = st.slider("바운딩 박스 안전 여백 %", min_value=0.0, max_value=0.05, value=settings.padding_ratio, step=0.005)
             retries = st.number_input("최대 재시도 횟수", min_value=1, max_value=5, value=settings.max_retries)
@@ -198,15 +217,18 @@ with st.sidebar:
             if submitted:
                 settings.gemini_api_key = gemini_key
                 settings.default_model = model_choice
+                settings.verifier_model = verifier_choice
                 settings.max_concurrent_workers = workers
                 settings.padding_ratio = pad_ratio
                 settings.max_retries = int(retries)
                 st.session_state["custom_model"] = model_choice
+                st.session_state["custom_verifier_model"] = verifier_choice
 
                 env_file = Path(".env")
                 env_content = (
                     f"GEMINI_API_KEY={gemini_key}\n"
                     f"DEFAULT_MODEL={model_choice}\n"
+                    f"VERIFIER_MODEL={verifier_choice}\n"
                     f"DATASET_INPUT_DIR={settings.dataset_input_dir}\n"
                     f"DATASET_OUTPUT_DIR={settings.dataset_output_dir}\n"
                     f"CHECKPOINT_DB_PATH={settings.checkpoint_db_path}\n"
@@ -266,11 +288,11 @@ usage_data = db.get_usage_summary()
 tot_tokens_cnt = usage_data.get("total_tokens", 0)
 avg_tokens_cnt = usage_data.get("avg_total_tokens_per_page", 0)
 
-is_mock_active = curr_model.startswith("mock") or not bool(settings.gemini_api_key)
+is_mock_active = curr_model.startswith("mock") or curr_verifier_model.startswith("mock") or not bool(settings.gemini_api_key)
 mode_badge = (
-    '<span class="shadcn-badge badge-secondary">🧪 Mock 시뮬레이션</span>'
+    '<span class="shadcn-badge badge-secondary">🧪 Mock 시뮬레이션 모드</span>'
     if is_mock_active
-    else '<span class="shadcn-badge badge-success">🟢 Gemini 3.8 Flash 활성</span>'
+    else f'<span class="shadcn-badge badge-success">🟢 OCR: {curr_model}</span> <span class="shadcn-badge badge-secondary">🛡️ 가드레일: {curr_verifier_model}</span>'
 )
 
 st.markdown(
@@ -279,7 +301,7 @@ st.markdown(
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
             <div style="display:flex; align-items:center; gap:8px;">
                 <span class="ai-status-pulse"></span>
-                <span style="font-weight:700; font-size:1.05rem; color:#0f172a;">AI 엔진 실시간 가동 현황</span>
+                <span style="font-weight:700; font-size:1.05rem; color:#0f172a;">AI 이원화(Tiered) 엔진 가동 현황</span>
                 {mode_badge}
                 <span class="shadcn-badge badge-outline">🛡️ 숫자·통계 왜곡 방지 가드레일 활성</span>
             </div>
@@ -485,7 +507,8 @@ with tab_ingest:
             up_btn1, up_btn2 = st.columns(2)
             with up_btn1:
                 if st.button("🚀 선택한 모든 파일 즉시 AI 분석 & 자산 분리", type="primary", use_container_width=True, key="btn_run_direct"):
-                    target_model = "mock" if use_mock_flag else settings.default_model
+                    target_model = "mock" if use_mock_flag else curr_model
+                    target_verifier_model = "mock" if use_mock_flag else curr_verifier_model
                     engine = GeminiVisionEngine(
                         api_key="MOCK" if use_mock_flag else settings.gemini_api_key,
                         model_name=target_model,
@@ -493,7 +516,7 @@ with tab_ingest:
                     )
                     verifier = AITextVerifier(
                         api_key="MOCK" if use_mock_flag else settings.gemini_api_key,
-                        model_name=target_model,
+                        model_name=target_verifier_model,
                         mock_mode=use_mock_flag,
                     )
 
@@ -893,16 +916,16 @@ with tab_qa:
 
                     # AI 오탈자/오독 자동 교열
                     st.markdown("---")
-                    st.markdown("##### 🤖 AI 텍스트 검증 및 오독 교열 (Gemini 3.8 Flash)")
+                    st.markdown(f"##### 🤖 AI 텍스트 검증 및 오독 교열 (경량 고속 엔진: `{curr_verifier_model}`)")
 
                     v_col1, v_col2 = st.columns(2)
                     with v_col1:
                         if st.button("🔍 현재 기사 AI 오독 검증", use_container_width=True, key=f"btn_qa_verify_{sel_art_idx}"):
-                            with st.spinner("Gemini 3.8 Flash가 문맥과 역사적 고유명사, OCR 활자 오독을 분석 중..."):
+                            with st.spinner(f"{curr_verifier_model}가 문맥과 역사적 고유명사, 활자 오독을 정밀 검증 중..."):
                                 try:
                                     v_engine = AITextVerifier(
                                         api_key=settings.gemini_api_key,
-                                        model_name=settings.default_model,
+                                        model_name=curr_verifier_model,
                                     )
                                     target_art_obj = Article.model_validate(target_art_d)
                                     ctx = f"{meta_d.get('masthead', '')} {meta_d.get('issue_date', '')} {meta_d.get('page_num', '')}면"
@@ -914,11 +937,11 @@ with tab_qa:
 
                     with v_col2:
                         if st.button("⚡ 이 지면 전체 기사 일괄 AI 교열 & 자동 저장", use_container_width=True, key="btn_qa_verify_all"):
-                            with st.spinner("지면의 모든 기사에 대해 AI 오독 교정을 수행 중..."):
+                            with st.spinner(f"{curr_verifier_model}로 지면의 모든 기사에 대해 AI 교열을 수행 중..."):
                                 try:
                                     v_engine = AITextVerifier(
                                         api_key=settings.gemini_api_key,
-                                        model_name=settings.default_model,
+                                        model_name=curr_verifier_model,
                                     )
                                     page_obj = PageLayoutResult.model_validate(meta_d)
                                     up_page_obj, v_summary = v_engine.verify_page_articles(page_obj)

@@ -114,9 +114,10 @@ class BatchOrchestrator:
                     if self.enable_ai_verification and not self.engine.mock_mode:
                         try:
                             from gp_newspaper_ocr.engine.verifier import AITextVerifier
+                            verifier_model = "mock" if self.engine.mock_mode else settings.verifier_model
                             verifier = AITextVerifier(
                                 api_key=self.engine.api_key,
-                                model_name=self.engine.model_name,
+                                model_name=verifier_model,
                             )
                             self.log(f"[{task.task_id}] AI 텍스트 검증 및 오독 교정 중...")
                             page_result, verification_summary = await verifier.verify_page_articles_async(page_result)

@@ -79,7 +79,7 @@ class AITextVerifier:
         mock_mode: bool = False,
     ):
         self.api_key = api_key or settings.gemini_api_key
-        self.model_name = model_name or settings.default_model
+        self.model_name = model_name or settings.verifier_model or settings.default_model
         self.mock_mode = mock_mode or (self.api_key.upper() == "MOCK") or ("mock" in self.model_name.lower())
 
         self.last_usage: Optional[Dict[str, int]] = None
