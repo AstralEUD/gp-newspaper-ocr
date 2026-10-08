@@ -56,8 +56,8 @@ def main():
 
     if args.command == "scan":
         target_dir = Path(args.dir)
-        valid_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
-        files = [p for p in target_dir.glob("*") if p.suffix.lower() in valid_exts]
+        valid_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".pdf"}
+        files = [p for p in target_dir.rglob("*") if p.suffix.lower() in valid_exts and p.is_file()]
         added = db.register_files(files)
         print(f"[색인 완료] 폴더 '{target_dir}'에서 {len(files)}개 파일 발견, 신규 등록 {added}건.")
 

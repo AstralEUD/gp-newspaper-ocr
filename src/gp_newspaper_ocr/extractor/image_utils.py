@@ -396,7 +396,16 @@ def save_page_assets(
             except Exception:
                 pass
 
-    # 6. 디버그 오버레이 시각화 이미지 생성
+    # 6. CMS 웹 뉴스 업로드용 JSON 페이로드 자동 생성 (기사-사진 기하학적 매칭 포함)
+    try:
+        from gp_newspaper_ocr.exporter.cms_exporter import export_page_cms_articles
+        cms_payloads = export_page_cms_articles(page_result, output_dir)
+        for cp in cms_payloads:
+            saved_files.append(f"{cp.newspaper_meta.get('original_article_id')}_cms.json")
+    except Exception:
+        pass
+
+    # 7. 디버그 오버레이 시각화 이미지 생성
     try:
         overlay = render_layout_overlay(image, page_result)
         overlay_path = output_dir / "debug_overlay.jpg"

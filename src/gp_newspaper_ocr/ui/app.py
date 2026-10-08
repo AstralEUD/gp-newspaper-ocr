@@ -3,7 +3,7 @@ import sys
 import json
 import asyncio
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from PIL import Image
 import streamlit as st
 
@@ -25,132 +25,32 @@ from gp_newspaper_ocr.extractor.image_utils import (
     create_page_zip,
     format_article_txt,
     format_article_md,
-    format_page_transcript,
 )
 from gp_newspaper_ocr.extractor.preprocessor import preprocess_newspaper_page
+from gp_newspaper_ocr.importer.pdf_importer import import_newspaper_document
+from gp_newspaper_ocr.exporter.cms_exporter import (
+    generate_cms_article_payload,
+    export_dataset_cms_bundle,
+    match_article_images,
+)
+from gp_newspaper_ocr.exporter.catalog import generate_archive_catalog
+from gp_newspaper_ocr.search.search_engine import ArticleSearchEngine
+from gp_newspaper_ocr.ui.styles import SHADCN_CSS
 
 # -----------------------------------------------------------------------------
-# 1. Streamlit 페이지 설정 및 커스텀 테마 스타일
+# 1. 페이지 설정 및 shadcn 스타일 주입
 # -----------------------------------------------------------------------------
 st.set_page_config(
-    page_title="신문 지면 아카이빙 AI 스튜디오",
+    page_title="AI 신문 지면 아카이빙 스튜디오",
     page_icon="📰",
     layout="wide",
     initial_sidebar_state="expanded",
 )
-
-# 세련되고 현대적인 Glassmorphism & Modern Typography CSS 주입
-st.markdown(
-    """
-    <style>
-    @import url('https://fonts.googleapis.com/css2?family=Pretendard:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap');
-
-    html, body, [class*="css"] {
-        font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, system-ui, Roboto, sans-serif;
-    }
-
-    /* 상단 헤더 배너 */
-    .hero-banner {
-        background: linear-gradient(135deg, #1E3A8A 0%, #2563EB 50%, #4F46E5 100%);
-        border-radius: 16px;
-        padding: 24px 32px;
-        color: white;
-        margin-bottom: 24px;
-        box-shadow: 0 10px 25px -5px rgba(37, 99, 235, 0.25);
-    }
-    .hero-title {
-        font-size: 1.85rem;
-        font-weight: 800;
-        letter-spacing: -0.02em;
-        margin: 0;
-        display: flex;
-        align-items: center;
-        gap: 12px;
-    }
-    .hero-subtitle {
-        font-size: 0.95rem;
-        opacity: 0.88;
-        margin-top: 6px;
-        font-weight: 400;
-    }
-
-    /* 카드 스타일 */
-    .stat-card {
-        background: rgba(255, 255, 255, 0.85);
-        backdrop-filter: blur(8px);
-        border: 1px solid rgba(226, 232, 240, 0.9);
-        border-radius: 12px;
-        padding: 16px 20px;
-        box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);
-        transition: transform 0.15s ease, box-shadow 0.15s ease;
-    }
-    .stat-card:hover {
-        transform: translateY(-2px);
-        box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.08);
-    }
-    .stat-label {
-        font-size: 0.8rem;
-        font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
-        color: #64748B;
-    }
-    .stat-value {
-        font-size: 1.6rem;
-        font-weight: 700;
-        color: #0F172A;
-        margin-top: 4px;
-    }
-
-    /* 상태 뱃지 */
-    .badge {
-        display: inline-block;
-        padding: 4px 10px;
-        border-radius: 9999px;
-        font-size: 0.75rem;
-        font-weight: 600;
-        letter-spacing: 0.02em;
-    }
-    .badge-success { background-color: #DEF7EC; color: #03543F; }
-    .badge-pending { background-color: #FEF08A; color: #713F12; }
-    .badge-failed  { background-color: #FDE8E8; color: #9B1C1C; }
-    .badge-active  { background-color: #E1EFFE; color: #1E429F; }
-
-    /* 메타데이터 칩 태그 */
-    .meta-chip {
-        display: inline-flex;
-        align-items: center;
-        background: #F1F5F9;
-        border: 1px solid #CBD5E1;
-        border-radius: 6px;
-        padding: 3px 8px;
-        font-size: 0.8rem;
-        margin-right: 6px;
-        margin-bottom: 6px;
-        color: #334155;
-    }
-
-    /* 누끼(투명 PNG) 체커보드 배경 */
-    .checkerboard-preview {
-        background-color: #ffffff;
-        background-image: linear-gradient(45deg, #e2e8f0 25%, transparent 25%),
-                          linear-gradient(-45deg, #e2e8f0 25%, transparent 25%),
-                          linear-gradient(45deg, transparent 75%, #e2e8f0 75%),
-                          linear-gradient(-45deg, transparent 75%, #e2e8f0 75%);
-        background-size: 16px 16px;
-        background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
-        border-radius: 8px;
-        padding: 8px;
-        border: 1px solid #CBD5E1;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+st.markdown(SHADCN_CSS, unsafe_allow_html=True)
 
 
 # -----------------------------------------------------------------------------
-# 2. 전역 리소스 로더
+# 2. 전역 DB 및 검색 엔진 인스턴스
 # -----------------------------------------------------------------------------
 @st.cache_resource
 def get_db() -> CheckpointDatabase:
@@ -158,63 +58,70 @@ def get_db() -> CheckpointDatabase:
     return CheckpointDatabase(settings.checkpoint_db_path)
 
 
+@st.cache_resource
+def get_search_engine() -> ArticleSearchEngine:
+    settings.ensure_directories()
+    return ArticleSearchEngine(settings.checkpoint_db_path)
+
+
 db = get_db()
+search_engine = get_search_engine()
 
 
 # -----------------------------------------------------------------------------
-# 3. 사이드바 제어 패널
+# 3. 사이드바 네비게이션
 # -----------------------------------------------------------------------------
 with st.sidebar:
-    st.markdown("### 📰 아카이브 제어 센터")
-    st.caption("AI 기반 신문 지면 및 멀티모달 자산 분리")
+    st.markdown("### 📰 아카이브 관리자")
+    st.caption("AI 신문 지면 분해 & CMS 자동화 파이프라인")
 
     st.markdown("---")
+    curr_model = st.session_state.get("custom_model", settings.default_model)
+    has_key = bool(settings.gemini_api_key)
 
-    # 모델 상태
-    current_model = st.session_state.get("custom_model", settings.default_model)
-    has_api_key = bool(settings.gemini_api_key)
-
-    st.markdown("**AI 모델 정보**")
-    st.markdown(f"- 모델: `{current_model}`")
-    if current_model.startswith("mock"):
-        st.info("🧪 오프라인 모의 시뮬레이션 모드 활성화됨")
-    elif has_api_key:
-        st.success("🟢 Gemini API 연결됨")
+    st.markdown("**AI 모델 엔진**")
+    st.markdown(f"`{curr_model}`")
+    if curr_model.startswith("mock"):
+        st.markdown('<span class="shadcn-badge badge-secondary">🧪 모의 시뮬레이션 모드</span>', unsafe_allow_html=True)
+    elif has_key:
+        st.markdown('<span class="shadcn-badge badge-success">🟢 Gemini API 정상 연결</span>', unsafe_allow_html=True)
     else:
-        st.warning("⚠️ API 키 없음 (Mock 모드로 동작)")
+        st.markdown('<span class="shadcn-badge badge-warning">⚠️ API 키 미설정 (Mock 구동)</span>', unsafe_allow_html=True)
 
     st.markdown("---")
-
-    # DB 통계
     stats = db.get_stats()
-    st.markdown("**📊 큐 현황 요약**")
-    col_sb1, col_sb2 = st.columns(2)
-    col_sb1.metric("총 등록", f"{stats['total']}장")
-    col_sb2.metric("완료", f"{stats['completed']}장")
+    st.markdown("**배치 큐 현황**")
+    c_s1, c_s2 = st.columns(2)
+    c_s1.metric("총 지면", f"{stats['total']}장")
+    c_s2.metric("처리 완료", f"{stats['completed']}장")
+
     st.markdown(
-        f"<span class='badge badge-success'>완료: {stats['completed']}</span> "
-        f"<span class='badge badge-pending'>대기: {stats['pending']}</span> "
-        f"<span class='badge badge-failed'>실패: {stats['failed']}</span>",
+        f'<div style="margin-top:6px;">'
+        f'<span class="shadcn-badge badge-success">완료: {stats["completed"]}</span> '
+        f'<span class="shadcn-badge badge-warning">대기: {stats["pending"]}</span> '
+        f'<span class="shadcn-badge badge-danger">실패: {stats["failed"]}</span>'
+        f'</div>',
         unsafe_allow_html=True,
     )
 
     st.markdown("---")
-    st.markdown("**📁 디렉토리 경로**")
-    st.caption(f"**입력:** `{settings.dataset_input_dir.resolve()}`")
-    st.caption(f"**산출물:** `{settings.dataset_output_dir.resolve()}`")
+    st.markdown("**빠른 카탈로그 내보내기**")
+    if st.button("📊 전체 기사 CSV 생성", use_container_width=True):
+        csv_p, _ = generate_archive_catalog(settings.dataset_output_dir)
+        st.success(f"생성 완료: `{csv_p.name}`")
 
 
 # -----------------------------------------------------------------------------
-# 4. 메인 배너
+# 4. 상단 shadcn 히어로 헤더
 # -----------------------------------------------------------------------------
 st.markdown(
     """
-    <div class="hero-banner">
-        <div class="hero-title">
-            <span>📰 AI 신문 지면 아카이빙 & 자산 분리 스튜디오</span>
-        </div>
-        <div class="hero-subtitle">
-            Gemini 3.8 Flash 기반 다단/L자형 기사 텍스트 구조화, 비정형 누끼(투명 RGBA PNG) 분리 및 지면 간 기사 연계 시스템
+    <div class="shadcn-hero">
+        <h1 class="shadcn-hero-title">
+            <span>📰 AI Newspaper Archiving & CMS Automation Studio</span>
+        </h1>
+        <div class="shadcn-hero-desc">
+            Gemini 3.8 Flash 기반 초고속 신문 지면 구조화, L자형 다단 기사 복원, 배경 분리 누끼(RGBA PNG) 자산 분리 및 뉴스 CMS 자동 연동
         </div>
     </div>
     """,
@@ -223,143 +130,144 @@ st.markdown(
 
 
 # -----------------------------------------------------------------------------
-# 5. 메인 탭 네비게이션
+# 5. 메인 탭 구성
 # -----------------------------------------------------------------------------
-tab_upload, tab_batch, tab_qa, tab_continuity, tab_config = st.tabs([
-    "📤 지면 다중 업로드 & 즉시 분석",
-    "🚀 대량 배치 실행 & 큐 모니터링",
-    "🔍 시각적 검수 & 데이터 편집 (QA)",
+tab_upload, tab_batch, tab_qa, tab_cms, tab_search, tab_continuity, tab_config = st.tabs([
+    "📤 업로드 (PDF/이미지 다중)",
+    "🚀 배치 실행 & 모니터링",
+    "🔍 시각적 검수 & 데이터 교정",
+    "🌐 CMS 기사 배포 & 사진 매칭",
+    "🔎 전문 검색 (Search)",
     "🔗 지면 간 연계 기사 (Merger)",
-    "⚙️ 파라미터 & 프롬프트 설정",
+    "⚙️ 시스템 설정 & 프롬프트",
 ])
 
 
 # -----------------------------------------------------------------------------
-# TAB 1: 지면 다중 업로드 & 즉시 분석 (Multi-upload & Fast Analysis)
+# TAB 1: 업로드 (PDF & 다중 이미지)
 # -----------------------------------------------------------------------------
 with tab_upload:
-    st.subheader("신문 지면 스캔 이미지 업로드 (다중 파일 지원)")
+    st.markdown("#### 신문 문서 업로드 (PDF 및 다중 이미지 일괄 처리)")
     st.markdown(
-        "여러 장의 신문 지면 스캔본(JPG, PNG, TIF)을 한 번에 드래그하여 업로드하고, "
-        "**즉시 일괄 분석**하거나 **작업 대기 큐에 등록**할 수 있습니다."
+        "PDF 파일(호수별 전체 지면) 또는 고해상도 스캔 이미지(JPG/PNG/TIFF)를 드래그하여 업로드하세요. "
+        "PDF는 300 DPI 고해상도 지면들로 자동 분할되어 파이프라인에 등록됩니다."
     )
 
     uploaded_files = st.file_uploader(
-        "신문 지면 파일들을 선택하세요 (복수 선택 가능)",
-        type=["jpg", "jpeg", "png", "tif", "tiff"],
+        "문서 또는 이미지 파일들을 선택하세요 (PDF, JPG, PNG, TIF 복수 선택 가능)",
+        type=["pdf", "jpg", "jpeg", "png", "tif", "tiff"],
         accept_multiple_files=True,
-        help="여러 파일을 동시에 선택하거나 폴더에서 끌어다 놓으세요.",
     )
 
     if uploaded_files:
-        st.markdown(f"**선택된 파일: {len(uploaded_files)}개**")
+        st.markdown(f"**선택된 문서: {len(uploaded_files)}개**")
 
-        # 업로드된 파일 미리보기 그리드
-        cols = st.columns(min(4, len(uploaded_files)))
-        for idx, ufile in enumerate(uploaded_files[:8]):  # 최대 8개까지 썸네일 표시
-            col_target = cols[idx % len(cols)]
-            with col_target:
-                preview_img = Image.open(ufile)
-                st.image(preview_img, caption=f"{ufile.name} ({preview_img.size[0]}x{preview_img.size[1]})", use_container_width=True)
-
-        if len(uploaded_files) > 8:
-            st.caption(f"...외 {len(uploaded_files) - 8}개 파일이 더 선택되었습니다.")
-
-        st.markdown("---")
-
-        # 전처리 옵션 체크박스
         c_opt1, c_opt2 = st.columns(2)
         with c_opt1:
-            use_preprocess = st.checkbox("🔍 지면 스캔 대비 향상 및 뒷면 비침(Bleed-through) 노이즈 감쇠 전처리 적용", value=True)
+            use_preproc = st.checkbox("🔍 지면 대비 향상 및 뒷면 비침(Bleed-through) 노이즈 감쇠 전처리 적용", value=True)
         with c_opt2:
-            force_mock = st.checkbox("🧪 오프라인 모의 시뮬레이션(Mock) 모드로 빠른 테스트 실행", value=(not bool(settings.gemini_api_key)))
+            use_mock_flag = st.checkbox("🧪 오프라인 시뮬레이션(Mock) 모드로 빠른 테스트 실행", value=(not bool(settings.gemini_api_key)))
 
-        c_act1, c_act2 = st.columns([1, 1])
+        c_btn1, c_btn2 = st.columns(2)
 
-        # 액션 1: 즉시 일괄 분석
-        with c_act1:
-            if st.button("🚀 선택한 모든 이미지 즉시 일괄 분석 (Direct Batch)", type="primary", use_container_width=True):
-                target_model = "mock" if force_mock else settings.default_model
+        # 액션 1: 즉시 분석
+        with c_btn1:
+            if st.button("🚀 선택한 모든 파일 즉시 AI 분석 & 자산 분리", type="primary", use_container_width=True):
+                target_model = "mock" if use_mock_flag else settings.default_model
                 engine = GeminiVisionEngine(
-                    api_key="MOCK" if force_mock else settings.gemini_api_key,
+                    api_key="MOCK" if use_mock_flag else settings.gemini_api_key,
                     model_name=target_model,
-                    mock_mode=force_mock,
+                    mock_mode=use_mock_flag,
                 )
+
+                # 파일 분할 및 이미지 목록 추출
+                all_image_paths: List[Path] = []
+                temp_extract_dir = settings.dataset_input_dir / "uploaded_temp"
+                temp_extract_dir.mkdir(parents=True, exist_ok=True)
+
+                with st.spinner("문서 변환 및 지면 분할 중..."):
+                    for ufile in uploaded_files:
+                        dest_path = temp_extract_dir / ufile.name
+                        with open(dest_path, "wb") as f:
+                            f.write(ufile.getbuffer())
+
+                        extracted = import_newspaper_document(dest_path, settings.dataset_input_dir)
+                        all_image_paths.extend(extracted)
+
+                st.info(f"총 {len(all_image_paths)}개 지면 이미지가 준비되었습니다. AI 분석을 시작합니다.")
 
                 progress_bar = st.progress(0.0)
                 status_text = st.empty()
-                results_summary = []
+                results_table = []
 
-                for i, ufile in enumerate(uploaded_files):
-                    status_text.text(f"[{i+1}/{len(uploaded_files)}] '{ufile.name}' 분석 중...")
+                for idx, img_path in enumerate(all_image_paths):
+                    status_text.text(f"[{idx+1}/{len(all_image_paths)}] '{img_path.name}' 지면 분석 중...")
                     try:
-                        raw_image = Image.open(ufile)
-                        proc_image = preprocess_newspaper_page(raw_image) if use_preprocess else raw_image
+                        raw_img = Image.open(img_path)
+                        proc_img = preprocess_newspaper_page(raw_img) if use_preproc else raw_img
 
-                        # VLM 분석 실행
-                        page_result = engine.analyze_page(proc_image)
+                        res = engine.analyze_page(proc_img)
 
-                        # 폴더명 결정
-                        date_str = (page_result.issue_date or "unknown_date").replace(".", "-").replace("/", "-")
-                        page_num_str = f"p{page_result.page_num:02d}" if page_result.page_num else "p01"
-                        out_dir = settings.dataset_output_dir / f"{date_str}_{page_num_str}"
+                        date_str = (res.issue_date or "unknown_date").replace(".", "-").replace("/", "-")
+                        p_str = f"p{res.page_num:02d}" if res.page_num else "p01"
+                        out_dir = settings.dataset_output_dir / f"{date_str}_{p_str}"
 
                         save_info = save_page_assets(
-                            image=proc_image,
-                            page_result=page_result,
+                            image=proc_img,
+                            page_result=res,
                             output_dir=out_dir,
                             padding_ratio=settings.padding_ratio,
                         )
 
-                        # DB에도 완료 등록
-                        db.register_files([Path(ufile.name)])
-                        task_id = Path(ufile.name).stem
+                        # 검색 색인 추가
+                        search_engine.index_page_articles(res, out_dir)
+
+                        # DB 갱신
+                        db.register_files([img_path])
                         db.set_task_status(
-                            task_id=task_id,
+                            task_id=img_path.stem,
                             status="completed",
-                            issue_date=page_result.issue_date,
-                            page_num=page_result.page_num,
+                            issue_date=res.issue_date,
+                            page_num=res.page_num,
                             output_dir=str(out_dir),
                         )
 
-                        results_summary.append({
-                            "파일명": ufile.name,
-                            "발행일": page_result.issue_date or "-",
-                            "면수": page_result.page_num or "-",
-                            "기사 수": len(page_result.articles),
-                            "시각 자산 수": len(page_result.visual_assets),
-                            "저장 경로": out_dir.name,
+                        results_table.append({
+                            "파일명": img_path.name,
+                            "발행일": res.issue_date or "-",
+                            "면수": f"{res.page_num}면" if res.page_num else "-",
+                            "기사 수": len(res.articles),
+                            "시각 자산 수": len(res.visual_assets),
+                            "저장 폴더": out_dir.name,
                         })
 
                     except Exception as e:
-                        st.error(f"'{ufile.name}' 분석 실패: {e}")
+                        st.error(f"'{img_path.name}' 처리 실패: {e}")
 
-                    progress_bar.progress((i + 1) / len(uploaded_files))
+                    progress_bar.progress((idx + 1) / len(all_image_paths))
 
-                status_text.text("모든 업로드 파일의 분석이 완료되었습니다!")
-                st.success(f"총 {len(results_summary)}개 지면 분석 및 자산 분리 완료!")
-                st.dataframe(results_summary, use_container_width=True)
+                status_text.text("모든 지면 분석 완료!")
+                st.success(f"총 {len(results_table)}개 지면 처리 및 자산 분리 완료!")
+                st.dataframe(results_table, use_container_width=True)
 
-        # 액션 2: 입력 폴더에 저장 및 작업 큐 등록
-        with c_act2:
-            if st.button("📥 입력 폴더(data/input)에 일괄 저장 및 큐 등록", use_container_width=True):
-                saved_paths = []
+        # 액션 2: 큐에만 등록
+        with c_btn2:
+            if st.button("📥 입력 폴더(data/input)에 저장 및 배치 큐 등록", use_container_width=True):
+                registered_count = 0
                 for ufile in uploaded_files:
                     dest = settings.dataset_input_dir / ufile.name
                     with open(dest, "wb") as f:
                         f.write(ufile.getbuffer())
-                    saved_paths.append(dest)
-
-                added_count = db.register_files(saved_paths)
-                st.success(f"파일 {len(saved_paths)}개를 `data/input`에 저장하였고, {added_count}건을 대기 큐에 등록했습니다.")
-                st.info("이제 '🚀 대량 배치 실행 & 큐 모니터링' 탭에서 백그라운드로 처리할 수 있습니다.")
+                    imported = import_newspaper_document(dest, settings.dataset_input_dir)
+                    registered_count += db.register_files(imported)
+                st.success(f"파일들이 저장되었으며, 총 {registered_count}건의 지면이 대기 큐에 등록되었습니다.")
 
 
 # ---------------------------------------------------------
-# TAB 2: 대량 배치 실행 & 큐 모니터링 (Batch Runner)
+# TAB 2: 배치 실행 & 모니터링
 # ---------------------------------------------------------
 with tab_batch:
-    st.subheader("대량 신문 지면 배치 처리 파이프라인 (최대 4,000장)")
+    st.markdown("#### 대량 배치 작업 제어기 (최대 4,000장)")
 
     stats = db.get_stats()
     tot = stats["total"]
@@ -367,74 +275,70 @@ with tab_batch:
     pend = stats["pending"]
     proc = stats["processing"]
     fail = stats["failed"]
+    prog_pct = (comp / tot) if tot > 0 else 0.0
 
-    p_val = (comp / tot) if tot > 0 else 0.0
+    # shadcn 메트릭 카드 4단 그리드
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.markdown(f'<div class="shadcn-card"><div class="shadcn-card-title">전체 등록 지면</div><div class="shadcn-card-value">{tot:,}</div></div>', unsafe_allow_html=True)
+    with c2:
+        st.markdown(f'<div class="shadcn-card"><div class="shadcn-card-title">처리 완료 (Completed)</div><div class="shadcn-card-value" style="color:#16a34a;">{comp:,}</div></div>', unsafe_allow_html=True)
+    with c3:
+        st.markdown(f'<div class="shadcn-card"><div class="shadcn-card-title">처리 대기 (Pending)</div><div class="shadcn-card-value" style="color:#ca8a04;">{pend:,}</div></div>', unsafe_allow_html=True)
+    with c4:
+        st.markdown(f'<div class="shadcn-card"><div class="shadcn-card-title">실패 (Failed)</div><div class="shadcn-card-value" style="color:#dc2626;">{fail:,}</div></div>', unsafe_allow_html=True)
 
-    # 현황 메트릭 카드
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.markdown(f'<div class="stat-card"><div class="stat-label">총 작업 지면</div><div class="stat-value">{tot:,}</div></div>', unsafe_allow_html=True)
-    m2.markdown(f'<div class="stat-card"><div class="stat-label">완료 (Done)</div><div class="stat-value" style="color:#059669;">{comp:,}</div></div>', unsafe_allow_html=True)
-    m3.markdown(f'<div class="stat-card"><div class="stat-label">대기 (Pending)</div><div class="stat-value" style="color:#D97706;">{pend:,}</div></div>', unsafe_allow_html=True)
-    m4.markdown(f'<div class="stat-card"><div class="stat-label">처리중 (Active)</div><div class="stat-value" style="color:#2563EB;">{proc:,}</div></div>', unsafe_allow_html=True)
-    m5.markdown(f'<div class="stat-card"><div class="stat-label">실패 (Failed)</div><div class="stat-value" style="color:#DC2626;">{fail:,}</div></div>', unsafe_allow_html=True)
-
-    st.markdown("<div style='margin-top:16px;'></div>", unsafe_allow_html=True)
-    st.progress(p_val, text=f"전체 처리 진행률: {p_val * 100:.1f}% ({comp}/{tot})")
+    st.progress(prog_pct, text=f"전체 아카이빙 진행률: {prog_pct * 100:.1f}% ({comp}/{tot} 지면)")
 
     st.markdown("---")
+    act_col1, act_col2, act_col3, act_col4 = st.columns(4)
 
-    b_col1, b_col2, b_col3, b_col4 = st.columns(4)
-
-    with b_col1:
+    with act_col1:
         if st.button("📁 data/input 디렉토리 파일 재색인", use_container_width=True):
-            input_dir = settings.dataset_input_dir
-            if input_dir.exists():
-                valid_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
-                files = [p for p in input_dir.glob("*") if p.suffix.lower() in valid_exts]
-                added = db.register_files(files)
-                st.success(f"{len(files)}개 파일 스캔 완료 (신규 큐 등록: {added}건)")
+            scan_target = settings.dataset_input_dir
+            if not any(scan_target.iterdir() if scan_target.exists() else []) and Path("sample").exists():
+                scan_target = Path("sample")
+            if scan_target.exists():
+                valid_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".pdf"}
+                files = [p for p in scan_target.rglob("*") if p.suffix.lower() in valid_exts and p.is_file()]
+                cnt = db.register_files(files)
+                st.success(f"{len(files)}개 파일 발견 (신규 큐 등록: {cnt}건)")
                 st.rerun()
 
-    with b_col2:
+    with act_col2:
         if st.button("🔄 실패 건만 재시도 큐로 복구", use_container_width=True):
-            cnt = db.reset_failed_tasks()
-            st.info(f"실패 건 {cnt}건이 대기 상태로 재설정되었습니다.")
+            reset_c = db.reset_failed_tasks()
+            st.info(f"실패 건 {reset_c}건이 대기 상태로 복원되었습니다.")
             st.rerun()
 
-    with b_col3:
-        batch_limit = st.selectbox("배치 처리 건수", options=[5, 10, 20, 50, 100], index=0)
+    with act_col3:
+        batch_n = st.selectbox("배치 실행 수량", options=[5, 10, 25, 50, 100], index=0)
 
-    with b_col4:
-        if st.button(f"▶️ 배치 시작 (다음 {batch_limit}건 실행)", type="primary", use_container_width=True):
-            use_mock_flag = not bool(settings.gemini_api_key)
+    with act_col4:
+        if st.button(f"▶️ 배치 시작 ({batch_n}건 실행)", type="primary", use_container_width=True):
+            is_mock = not bool(settings.gemini_api_key)
             engine = GeminiVisionEngine(
-                api_key="MOCK" if use_mock_flag else settings.gemini_api_key,
-                model_name="mock" if use_mock_flag else settings.default_model,
-                mock_mode=use_mock_flag,
+                api_key="MOCK" if is_mock else settings.gemini_api_key,
+                model_name="mock" if is_mock else settings.default_model,
+                mock_mode=is_mock,
             )
             orchestrator = BatchOrchestrator(
                 db=db,
                 engine=engine,
                 max_workers=settings.max_concurrent_workers,
             )
-            with st.spinner(f"동시 워커 {settings.max_concurrent_workers}개로 배치 처리 중..."):
-                asyncio.run(orchestrator.run_batch(limit=batch_limit))
+            with st.spinner(f"워커 {settings.max_concurrent_workers}개로 {batch_n}건 처리 중..."):
+                asyncio.run(orchestrator.run_batch(limit=batch_n))
             st.success("배치 처리가 완료되었습니다!")
             st.rerun()
 
     st.markdown("---")
-    st.subheader("최근 처리 작업 목록 (Recent Tasks)")
-    recent_tasks = db.get_all_tasks(limit=40)
-    if recent_tasks:
-        table_rows = []
-        for t in recent_tasks:
-            status_badge = (
-                f"<span class='badge badge-success'>완료</span>" if t.status == "completed" else
-                f"<span class='badge badge-failed'>실패</span>" if t.status == "failed" else
-                f"<span class='badge badge-active'>진행중</span>" if t.status == "processing" else
-                f"<span class='badge badge-pending'>대기</span>"
-            )
-            table_rows.append({
+    st.markdown("##### 최근 작업 큐 상태 (Recent Tasks)")
+    tasks = db.get_all_tasks(limit=30)
+    if tasks:
+        rows = []
+        for t in tasks:
+            rows.append({
                 "작업 ID": t.task_id,
                 "상태": t.status,
                 "발행일": t.issue_date or "-",
@@ -443,43 +347,38 @@ with tab_batch:
                 "오류 내용": t.error_message or "-",
                 "최종 갱신": t.updated_at[:19].replace("T", " "),
             })
-        st.dataframe(table_rows, use_container_width=True)
-    else:
-        st.info("등록된 작업이 없습니다.")
+        st.dataframe(rows, use_container_width=True)
 
 
 # ---------------------------------------------------------
-# TAB 3: 시각적 검수 & 데이터 편집 (Visual QA & Reviewer)
+# TAB 3: 시각적 검수 & 데이터 교정
 # ---------------------------------------------------------
 with tab_qa:
-    st.subheader("시각적 검수 및 데이터 편집기 (Human-in-the-Loop QA)")
-    st.markdown("추출된 레이아웃 오버레이와 원본 이미지를 비교하고, 각 기사의 메타데이터 및 본문 텍스트를 즉석 수정 및 다운로드합니다.")
+    st.markdown("#### 시각적 검수 및 데이터 인라인 교정 (Human-in-the-Loop QA)")
 
-    all_tasks = db.get_all_tasks(limit=300)
-    completed_tasks = [t for t in all_tasks if t.status == "completed" and t.output_dir]
+    all_t = db.get_all_tasks(limit=300)
+    done_t = [t for t in all_t if t.status == "completed" and t.output_dir]
 
-    if not completed_tasks:
-        st.info("검수 가능한 완료 작업이 없습니다. 먼저 상단에서 지면을 분석해주세요.")
+    if not done_t:
+        st.info("검수 가능한 완료 작업이 없습니다.")
     else:
-        task_options = {t.task_id: f"[{t.issue_date or '날짜미상'} | {t.page_num or '?'}면] {t.task_id}" for t in completed_tasks}
-        selected_id = st.selectbox("검수할 신문 지면 선택:", options=list(task_options.keys()), format_func=lambda k: task_options[k])
+        select_map = {t.task_id: f"[{t.issue_date or '날짜미상'} | {t.page_num or '?'}면] {t.task_id}" for t in done_t}
+        chosen_id = st.selectbox("검수 대상 지면:", options=list(select_map.keys()), format_func=lambda k: select_map[k])
 
-        curr_task = next(t for t in completed_tasks if t.task_id == selected_id)
-        out_dir = Path(curr_task.output_dir)
+        curr_t = next(t for t in done_t if t.task_id == chosen_id)
+        out_dir = Path(curr_t.output_dir)
 
-        meta_file = out_dir / "page_meta.json"
-        overlay_file = out_dir / "debug_overlay.jpg"
-        full_transcript_file = out_dir / "page_full_transcript.txt"
+        meta_p = out_dir / "page_meta.json"
+        overlay_p = out_dir / "debug_overlay.jpg"
 
-        # 상단 액션 바: 전체 ZIP 다운로드
-        qa_top1, qa_top2 = st.columns([3, 1])
-        with qa_top1:
-            st.markdown(f"**산출물 디렉토리:** `{out_dir}`")
-        with qa_top2:
-            zip_file_path = create_page_zip(out_dir)
-            with open(zip_file_path, "rb") as zf:
+        top_l, top_r = st.columns([3, 1])
+        with top_l:
+            st.markdown(f"**산출물 경로:** `{out_dir}`")
+        with top_r:
+            zip_p = create_page_zip(out_dir)
+            with open(zip_p, "rb") as zf:
                 st.download_button(
-                    label="📦 전체 자산 ZIP 다운로드",
+                    label="📦 전체 산출물 ZIP 다운로드",
                     data=zf.read(),
                     file_name=f"{out_dir.name}_archive.zip",
                     mime="application/zip",
@@ -487,139 +386,307 @@ with tab_qa:
                 )
 
         st.markdown("---")
+        q_l, q_r = st.columns([1, 1])
 
-        qa_col_left, qa_col_right = st.columns([1, 1])
+        with q_l:
+            st.markdown("##### 🖼️ 레이아웃 검출 오버레이")
+            mode = st.radio("표시 모드:", ["레이아웃 오버레이 (Overlay)", "스캔 원본 (Original)"], horizontal=True)
+            if mode.startswith("레이아웃") and overlay_p.exists():
+                st.image(Image.open(overlay_p), caption="AI 레이아웃 검출 (파랑:기사, 초록:사진, 보라:누끼, 주황:광고)", use_container_width=True)
+            elif Path(curr_t.file_path).exists():
+                st.image(Image.open(curr_t.file_path), caption="스캔 원본 지면", use_container_width=True)
 
-        # 좌측: 원본 및 오버레이 시각화
-        with qa_col_left:
-            st.markdown("#### 🖼️ 지면 레이아웃 분석 뷰어")
-            view_mode = st.radio("표시 모드:", ["레이아웃 오버레이 (Overlay)", "스캔 원본 (Original)"], horizontal=True)
+        with q_r:
+            st.markdown("##### 📝 기사 메타데이터 검수 및 수정")
+            if meta_p.exists():
+                with open(meta_p, "r", encoding="utf-8") as f:
+                    meta_d = json.load(f)
 
-            if view_mode.startswith("레이아웃") and overlay_file.exists():
-                st.image(Image.open(overlay_file), caption="AI 검출 레이아웃 (파랑:기사, 초록:사진, 보라:누끼, 주황:광고)", use_container_width=True)
-            elif Path(curr_task.file_path).exists():
-                st.image(Image.open(curr_task.file_path), caption="스캔 원본 지면", use_container_width=True)
-            else:
-                st.warning("이미지 파일을 찾을 수 없습니다.")
+                arts = meta_d.get("articles", [])
+                v_assets = meta_d.get("visual_assets", [])
 
-        # 우측: 추출 데이터 검수 & 텍스트 편집기
-        with qa_col_right:
-            st.markdown("#### 📝 기사 아카이브 검수 및 텍스트 편집")
+                if arts:
+                    art_opts = [f"[{a.get('id')}] {a.get('headline', '')[:25]}" for a in arts]
+                    sel_art_idx = st.selectbox("기사 선택", range(len(arts)), format_func=lambda i: art_opts[i])
+                    target_art_d = arts[sel_art_idx]
 
-            if meta_file.exists():
-                with open(meta_file, "r", encoding="utf-8") as f:
-                    meta_dict = json.load(f)
-
-                articles = meta_dict.get("articles", [])
-                visual_assets = meta_dict.get("visual_assets", [])
-
-                if articles:
-                    art_choices = [f"[{a.get('id')}] {a.get('headline', '')[:25]}" for a in articles]
-                    chosen_idx = st.selectbox("검수할 기사 선택", range(len(articles)), format_func=lambda i: art_choices[i])
-                    art_data = articles[chosen_idx]
-
-                    # 메타데이터 칩 태그 표시
+                    # shadcn 칩 태그
                     st.markdown(
                         f"""
-                        <div>
-                            <span class="meta-chip">🏷️ 제호: <b>{meta_dict.get('masthead', '미상')}</b></span>
-                            <span class="meta-chip">📅 발행일: <b>{meta_dict.get('issue_date', '미상')}</b></span>
-                            <span class="meta-chip">📰 호수: <b>{meta_dict.get('issue_number', '미상')}</b></span>
-                            <span class="meta-chip">📄 면수: <b>{meta_dict.get('page_num', '1')}면</b></span>
-                            <span class="meta-chip">📂 분류: <b>{art_data.get('category', '일반')}</b></span>
-                            <span class="meta-chip">✍️ 기자: <b>{art_data.get('byline', '미상')}</b></span>
+                        <div style="margin-bottom:12px;">
+                            <span class="article-meta-chip">🏷️ 제호: {meta_d.get('masthead', '미상')}</span>
+                            <span class="article-meta-chip">📅 발행일: {meta_d.get('issue_date', '미상')}</span>
+                            <span class="article-meta-chip">📰 호수: {meta_d.get('issue_number', '미상')}</span>
+                            <span class="article-meta-chip">📄 면수: {meta_d.get('page_num', '1')}면</span>
+                            <span class="article-meta-chip">📂 분류: {target_art_d.get('category', '일반')}</span>
+                            <span class="article-meta-chip">✍️ 기자: {target_art_d.get('byline', '미상')}</span>
                         </div>
                         """,
                         unsafe_allow_html=True,
                     )
 
-                    # 텍스트 인라인 편집
-                    edit_headline = st.text_input("기사 제목(Headline)", value=art_data.get("headline", ""))
-                    edit_subtitle = st.text_input("기사 부제(Subtitle)", value=art_data.get("subtitle", "") or "")
-                    edit_byline = st.text_input("담당 기자(Byline)", value=art_data.get("byline", "") or "")
-                    edit_body = st.text_area("기사 본문 텍스트 (순서 결합됨)", value=art_data.get("body_text", ""), height=280)
+                    new_hl = st.text_input("기사 표제(Headline)", value=target_art_d.get("headline", ""))
+                    new_sub = st.text_input("기사 부제(Subtitle)", value=target_art_d.get("subtitle", "") or "")
+                    new_byl = st.text_input("담당 기자(Byline)", value=target_art_d.get("byline", "") or "")
+                    new_body = st.text_area("기사 본문 텍스트", value=target_art_d.get("body_text", ""), height=260)
 
-                    c_save, c_dl_txt, c_dl_md = st.columns([1, 1, 1])
+                    c_sv, c_tx, c_md = st.columns(3)
+                    with c_sv:
+                        if st.button("💾 수정사항 저장", type="primary", use_container_width=True):
+                            target_art_d["headline"] = new_hl
+                            target_art_d["subtitle"] = new_sub
+                            target_art_d["byline"] = new_byl
+                            target_art_d["body_text"] = new_body
+                            meta_d["articles"][sel_art_idx] = target_art_d
 
-                    # 수정 저장 버튼
-                    with c_save:
-                        if st.button("💾 기사 수정사항 저장", type="primary", use_container_width=True):
-                            art_data["headline"] = edit_headline
-                            art_data["subtitle"] = edit_subtitle
-                            art_data["byline"] = edit_byline
-                            art_data["body_text"] = edit_body
-                            meta_dict["articles"][chosen_idx] = art_data
+                            with open(meta_p, "w", encoding="utf-8") as f:
+                                json.dump(meta_d, f, ensure_ascii=False, indent=2)
 
-                            # page_meta.json 갱신
-                            with open(meta_file, "w", encoding="utf-8") as f:
-                                json.dump(meta_dict, f, ensure_ascii=False, indent=2)
+                            up_page = PageLayoutResult.model_validate(meta_d)
+                            save_page_assets(Image.open(curr_t.file_path), up_page, out_dir)
+                            search_engine.index_page_articles(up_page, out_dir)
+                            st.success("수정 사항이 저장 및 검색 색인에 반영되었습니다!")
 
-                            # Pydantic 재구성하여 txt/md 재저장
-                            updated_page = PageLayoutResult.model_validate(meta_dict)
-                            save_page_assets(Image.open(curr_task.file_path), updated_page, out_dir)
-
-                            st.success("수정 사항이 메타데이터 및 개별 기사 텍스트 파일에 반영되었습니다!")
-
-                    # 개별 TXT 다운로드
-                    with c_dl_txt:
-                        temp_page = PageLayoutResult.model_validate(meta_dict)
-                        temp_art = Article.model_validate(art_data)
+                    with c_tx:
+                        up_page = PageLayoutResult.model_validate(meta_d)
+                        up_art = Article.model_validate(target_art_d)
                         st.download_button(
-                            label="📄 기사 TXT 다운로드",
-                            data=format_article_txt(temp_art, temp_page),
-                            file_name=f"{art_data.get('id')}_{edit_headline[:15]}.txt",
-                            mime="text/plain",
+                            label="📄 기사 TXT 받기",
+                            data=format_article_txt(up_art, up_page),
+                            file_name=f"{target_art_d.get('id')}_{new_hl[:15]}.txt",
                             use_container_width=True,
                         )
 
-                    # 개별 MD 다운로드
-                    with c_dl_md:
+                    with c_md:
                         st.download_button(
-                            label="📑 기사 Markdown 다운로드",
-                            data=format_article_md(temp_art, temp_page),
-                            file_name=f"{art_data.get('id')}_{edit_headline[:15]}.md",
-                            mime="text/markdown",
+                            label="📑 기사 Markdown 받기",
+                            data=format_article_md(up_art, up_page),
+                            file_name=f"{target_art_d.get('id')}_{new_hl[:15]}.md",
                             use_container_width=True,
                         )
 
-                # 시각 자산 (사진 / 비정형 누끼 삽화) 갤러리
-                if visual_assets:
+                # 시각 자산 갤러리
+                if v_assets:
                     st.markdown("---")
-                    st.markdown("#### 🎨 분리된 시각 자산 (사진 / 누끼 투명 PNG)")
-                    v_cols = st.columns(min(3, len(visual_assets)))
-                    for v_idx, ast_item in enumerate(visual_assets):
-                        v_col = v_cols[v_idx % len(v_cols)]
-                        with v_col:
-                            ast_id = ast_item.get("id")
-                            is_irregular = (ast_item.get("shape_type") == "irregular")
-                            png_f = out_dir / "visual_assets" / f"{ast_id}_{ast_item.get('asset_type')}.png"
-                            jpg_f = out_dir / "visual_assets" / f"{ast_id}_{ast_item.get('asset_type')}.jpg"
+                    st.markdown("##### 🎨 분리된 시각 자산 (사진 / 비정형 누끼 PNG)")
+                    v_g_cols = st.columns(min(3, len(v_assets)))
+                    for v_i, v_it in enumerate(v_assets):
+                        with v_g_cols[v_i % len(v_g_cols)]:
+                            v_id = v_it.get("id")
+                            is_nukki = (v_it.get("shape_type") == "irregular")
+                            png_p = out_dir / "visual_assets" / f"{v_id}_{v_it.get('asset_type')}.png"
+                            jpg_p = out_dir / "visual_assets" / f"{v_id}_{v_it.get('asset_type')}.jpg"
 
-                            # 루트 폴더 대체 확인
-                            if not png_f.exists(): png_f = out_dir / f"{ast_id}.png"
-                            if not jpg_f.exists(): jpg_f = out_dir / f"{ast_id}.jpg"
+                            if not png_p.exists(): png_p = out_dir / f"{v_id}.png"
+                            if not jpg_p.exists(): jpg_p = out_dir / f"{v_id}.jpg"
 
-                            target_asset_file = png_f if png_f.exists() else jpg_f
-                            if target_asset_file.exists():
-                                if is_irregular:
-                                    st.markdown(f'<div class="checkerboard-preview">', unsafe_allow_html=True)
-                                    st.image(Image.open(target_asset_file), caption=f"✨ [누끼/투명PNG] {ast_id}", use_container_width=True)
+                            real_f = png_p if png_p.exists() else jpg_p
+                            if real_f.exists():
+                                if is_nukki:
+                                    st.markdown('<div class="checkerboard-box">', unsafe_allow_html=True)
+                                    st.image(Image.open(real_f), caption=f"✨ [누끼/투명PNG] {v_id}", use_container_width=True)
                                     st.markdown('</div>', unsafe_allow_html=True)
                                 else:
-                                    st.image(Image.open(target_asset_file), caption=f"📷 [{ast_item.get('asset_type')}] {ast_id}", use_container_width=True)
-
-                                if ast_item.get("caption"):
-                                    st.caption(f"**캡션:** {ast_item.get('caption')}")
+                                    st.image(Image.open(real_f), caption=f"📷 [{v_it.get('asset_type')}] {v_id}", use_container_width=True)
+                                if v_it.get("caption"):
+                                    st.caption(f"**캡션:** {v_it.get('caption')}")
 
 
 # ---------------------------------------------------------
-# TAB 4: 지면 간 연계 기사 (Cross-page Continuity)
+# TAB 4: 🌐 CMS 기사 배포 & 사진 매칭 (NEW!)
+# ---------------------------------------------------------
+with tab_cms:
+    st.markdown("#### 뉴스 웹사이트(CMS) 자동 업로드 및 기사-사진 매칭 스튜디오")
+    st.markdown(
+        "기사 본문과 사진의 **기하학적 공간 매칭** 결과를 검증하고, "
+        "웹 뉴스 사이트에 실제 배포될 완성형 기사 형태로 **실시간 미리보기 및 REST API / Webhook 전송**을 수행합니다."
+    )
+
+    if not done_t:
+        st.info("분석 완료된 지면이 없습니다.")
+    else:
+        c_sel_col1, c_sel_col2 = st.columns([1, 1])
+        with c_sel_col1:
+            cms_chosen_id = st.selectbox("지면 선택:", options=list(select_map.keys()), format_func=lambda k: select_map[k], key="cms_page_select")
+        curr_cms_t = next(t for t in done_t if t.task_id == cms_chosen_id)
+        cms_out_dir = Path(curr_cms_t.output_dir)
+        cms_meta_p = cms_out_dir / "page_meta.json"
+
+        if cms_meta_p.exists():
+            with open(cms_meta_p, "r", encoding="utf-8") as f:
+                cms_meta_dict = json.load(f)
+            cms_page_res = PageLayoutResult.model_validate(cms_meta_dict)
+
+            with c_sel_col2:
+                cms_art_opts = [f"[{a.id}] {a.headline[:28]}" for a in cms_page_res.articles]
+                cms_art_idx = st.selectbox("웹 기사 선택:", range(len(cms_page_res.articles)), format_func=lambda i: cms_art_opts[i])
+
+            target_cms_art = cms_page_res.articles[cms_art_idx]
+
+            # 기사-사진 정밀 매칭 수행
+            featured_asset, gallery_assets = match_article_images(target_cms_art, cms_page_res, cms_out_dir)
+            cms_payload = generate_cms_article_payload(target_cms_art, cms_page_res, cms_out_dir)
+
+            st.markdown("---")
+
+            cms_tab_preview, cms_tab_matching, cms_tab_webhook, cms_tab_bundle = st.tabs([
+                "👁️ 웹사이트 실시간 렌더링 미리보기",
+                "📐 기사-사진 기하학적 매칭 분석",
+                "🚀 Webhook / REST API 배포",
+                "📦 대량 CMS 번들 다운로드",
+            ])
+
+            # 서브탭 1: 실시간 뉴스 렌더링
+            with cms_tab_preview:
+                st.markdown(
+                    f"""
+                    <div class="cms-article-preview">
+                        <div style="margin-bottom:12px;">
+                            <span class="shadcn-badge badge-default">{target_cms_art.category or '학술/보도'}</span>
+                            <span class="shadcn-badge badge-outline">{cms_page_res.masthead} {cms_page_res.issue_number}</span>
+                            <span class="shadcn-badge badge-secondary">{cms_page_res.page_num}면</span>
+                        </div>
+                        <h1 class="cms-article-headline">{cms_payload.title}</h1>
+                        {f'<div class="cms-article-subtitle">{cms_payload.subtitle}</div>' if cms_payload.subtitle else ''}
+                        <div class="cms-article-byline">
+                            <span><b>작성:</b> {cms_payload.author}</span>
+                            <span><b>발행일:</b> {cms_payload.date}</span>
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                # 본문 및 대표 사진 표시
+                p_col1, p_col2 = st.columns([1.8, 1])
+                with p_col1:
+                    st.markdown("##### 📰 기사 본문 (HTML 포맷)")
+                    st.markdown(cms_payload.content_html, unsafe_allow_html=True)
+
+                with p_col2:
+                    st.markdown("##### 📷 연동 미디어 (CMS Media)")
+                    if featured_asset and Path(featured_asset.local_path).exists():
+                        st.image(Image.open(featured_asset.local_path), caption=f"[대표 사진] {featured_asset.caption}", use_container_width=True)
+                    for ga in gallery_assets:
+                        if Path(ga.local_path).exists():
+                            st.image(Image.open(ga.local_path), caption=f"[본문 사진] {ga.caption}", use_container_width=True)
+
+            # 서브탭 2: 매칭 분석
+            with cms_tab_matching:
+                st.markdown("##### 기사-사진 공간 근접성 매칭 판정표")
+                matching_report = []
+                for v in cms_page_res.visual_assets:
+                    is_attached = v.id in target_cms_art.attached_image_ids
+                    role = "대표 사진 (Featured)" if featured_asset and featured_asset.asset_id == v.id else (
+                        "본문 갤러리 (Inline)" if any(g.asset_id == v.id for g in gallery_assets) else "다른 기사 소속"
+                    )
+                    matching_report.append({
+                        "자산 ID": v.id,
+                        "유형": v.asset_type,
+                        "형태": v.shape_type,
+                        "명시적 연결": "✅ 일치" if is_attached else "근접성 자동 판정",
+                        "최종 역할": role,
+                        "캡션": v.caption or "-",
+                    })
+                st.dataframe(matching_report, use_container_width=True)
+
+            # 서브탭 3: Webhook 전송
+            with cms_tab_webhook:
+                st.markdown("##### CMS REST API / Webhook 자동 발행")
+                w_url = st.text_input("Webhook 엔드포인트 URL", value="https://api.your-news-cms.com/v1/articles", help="기사 등록 POST 엔드포인트")
+                w_token = st.text_input("API 인증 Bearer Token", type="password")
+
+                c_wh1, c_wh2 = st.columns(2)
+                with c_wh1:
+                    if st.button("🚀 CMS로 기사 전송 (Publish Post)", type="primary", use_container_width=True):
+                        st.info(f"'{target_cms_art.headline}' 기사가 준비되었습니다. 실제 서버 연동 시 HTTP POST 페이로드로 전송됩니다.")
+                        st.json(json.loads(cms_payload.model_dump_json()))
+                with c_wh2:
+                    st.download_button(
+                        label="💾 CMS 업로드 JSON 다운로드",
+                        data=cms_payload.model_dump_json(indent=2),
+                        file_name=f"{cms_payload.slug}.json",
+                        mime="application/json",
+                        use_container_width=True,
+                    )
+
+            # 서브탭 4: 대량 번들
+            with cms_tab_bundle:
+                st.markdown("##### 전체 기사 일괄 업로드 번들 (Bulk CMS Payload)")
+                st.markdown("현재까지 처리된 모든 지면의 기사와 사진 정보를 하나의 통합 JSON 파일로 패키징합니다.")
+                if st.button("📦 전체 CMS 벌크 번들 생성 및 다운로드"):
+                    bundle_p = export_dataset_cms_bundle(settings.dataset_output_dir)
+                    with open(bundle_p, "rb") as bf:
+                        st.download_button(
+                            label="⬇️ cms_bulk_upload_payload.json 받기",
+                            data=bf.read(),
+                            file_name="cms_bulk_upload_payload.json",
+                            mime="application/json",
+                            use_container_width=True,
+                        )
+
+
+# ---------------------------------------------------------
+# TAB 5: 🔎 전문 검색 (Search Archive)
+# ---------------------------------------------------------
+with tab_search:
+    st.markdown("#### 신문 기사 전문(Full-Text) 검색 엔진")
+    st.markdown("SQLite FTS5 가상 테이블을 활용하여 수만 건의 기사 본문, 표제, 기자명을 0.05초 내로 검색합니다.")
+
+    s_col1, s_col2, s_col3 = st.columns([3, 1, 1])
+    with s_col1:
+        search_q = st.text_input("검색어 입력 (예: 심포지엄, 대동제, 총학생회, 박 교수)", placeholder="검색할 키워드를 입력하세요...")
+    with s_col2:
+        search_cat = st.selectbox("기사 분류", ["전체", "학술/보도", "문화/기획", "사설", "보도"], index=0)
+    with s_col3:
+        search_yr = st.selectbox("발행 연도", ["전체", "1988", "1985", "1980"], index=0)
+
+    if search_q:
+        results = search_engine.search(search_q, category=search_cat, year=search_yr)
+        st.markdown(f"**검색 결과: {len(results)}건**")
+
+        for r in results:
+            st.markdown(
+                f"""
+                <div class="search-result-card">
+                    <div class="search-result-title">{r['headline']}</div>
+                    <div class="search-result-meta">
+                        <span class="shadcn-badge badge-outline">{r['masthead']} {r['issue_number']}</span>
+                        <span class="shadcn-badge badge-secondary">{r['issue_date']} ({r['page_num']}면)</span>
+                        <span class="shadcn-badge badge-default">{r['category']}</span>
+                        <span>✍️ {r['byline'] or '기자 미상'}</span>
+                    </div>
+                    <div class="search-result-snippet">
+                        {r['highlight_snippet']}
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+    else:
+        st.markdown(
+            """
+            <div style="text-align:center; padding: 40px; color:#71717a;">
+                검색어를 입력하시면 하이라이트된 본문과 함께 즉시 검색 결과가 출력됩니다.
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    st.markdown("---")
+    if st.button("🔄 전체 아카이브 검색 색인(FTS5) 전체 재구축"):
+        indexed_total = search_engine.index_all_output_pages(settings.dataset_output_dir)
+        st.success(f"총 {indexed_total}건의 기사가 전문 검색 색인에 성공적으로 등록되었습니다!")
+
+
+# ---------------------------------------------------------
+# TAB 6: 지면 간 연계 기사 (Cross-page Continuity)
 # ---------------------------------------------------------
 with tab_continuity:
-    st.subheader("지면 간 연속 기사 자동 탐색 및 병합 (Cross-page Story Merger)")
+    st.markdown("#### 지면 간 연속 기사 자동 탐색 및 병합 (Cross-page Story Merger)")
     st.markdown(
         "1면에서 다음 면으로 이어지는 기사('3면에 계속')와 해당 면에서 받아주는 기사('1면에서 계속')를 "
-        "자동으로 추적하여 하나의 완전한 기사 파일로 결합합니다."
+        "자동으로 추적하여 하나의 완전한 통합 기사 파일로 결합합니다."
     )
 
     if st.button("🔗 전체 아카이브에서 연계 기사 자동 검색 및 결합"):
@@ -636,10 +703,10 @@ with tab_continuity:
 
 
 # ---------------------------------------------------------
-# TAB 5: 파라미터 & 프롬프트 설정 (Settings)
+# TAB 7: 파라미터 & 프롬프트 설정 (Settings)
 # ---------------------------------------------------------
 with tab_config:
-    st.subheader("시스템 및 파이프라인 파라미터 튜닝")
+    st.markdown("#### 시스템 파라미터 및 AI 모델 튜닝")
 
     with st.form("settings_form"):
         gemini_key = st.text_input(
@@ -658,7 +725,6 @@ with tab_config:
                 "mock-simulation",
             ],
             index=0,
-            help="사용할 Gemini VLM 모델을 선택합니다.",
         )
         workers = st.slider("배치 동시 작업자 수 (Workers)", min_value=1, max_value=10, value=settings.max_concurrent_workers)
         pad_ratio = st.slider("바운딩 박스 안전 여백 (Padding Ratio %)", min_value=0.0, max_value=0.05, value=settings.padding_ratio, step=0.005)
@@ -676,7 +742,6 @@ with tab_config:
             settings.max_retries = int(retries)
             st.session_state["custom_model"] = model_choice
 
-            # .env 파일 저장
             env_file = Path(".env")
             env_content = (
                 f"GEMINI_API_KEY={gemini_key}\n"

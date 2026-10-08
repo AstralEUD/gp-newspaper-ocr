@@ -54,19 +54,38 @@ class CheckpointDatabase:
 
     def register_files(self, file_paths: List[Path]) -> int:
         """새로운 이미지 파일 목록을 pending 상태로 등록합니다 (이미 등록된 파일은 무시)."""
+        import re
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         inserted_count = 0
 
         with self._get_connection() as conn:
             for p in file_paths:
-                task_id = p.stem
+                # 상위 폴더명이 특정 호수/날짜인 경우 task_id에 포함하여 고유성 보장
+                parent_name = p.parent.name
+                if parent_name and parent_name not in {"input", ".", "data", ""}:
+                    task_id = f"{parent_name}_{p.stem}"
+                else:
+                    task_id = p.stem
+
+                # 파일 경로로부터 발행일 및 면수 힌트 추출 (예: 1994.10.18(201호)/1면.jpg)
+                hint_date = None
+                hint_page = None
+                date_match = re.search(r'(\d{4})[.-](\d{1,2})[.-](\d{1,2})', str(p))
+                if date_match:
+                    y, m, d = date_match.groups()
+                    hint_date = f"{y}-{int(m):02d}-{int(d):02d}"
+
+                page_match = re.search(r'(\d+)\s*면', p.name) or re.search(r'[pP](\d+)', p.name)
+                if page_match:
+                    hint_page = int(page_match.group(1))
+
                 cursor = conn.execute(
                     """
                     INSERT OR IGNORE INTO page_tasks 
-                    (task_id, file_path, status, retry_count, created_at, updated_at)
-                    VALUES (?, ?, 'pending', 0, ?, ?)
+                    (task_id, file_path, issue_date, page_num, status, retry_count, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
                     """,
-                    (task_id, str(p.resolve()), now, now),
+                    (task_id, str(p.resolve()), hint_date, hint_page, now, now),
                 )
                 if cursor.rowcount > 0:
                     inserted_count += 1

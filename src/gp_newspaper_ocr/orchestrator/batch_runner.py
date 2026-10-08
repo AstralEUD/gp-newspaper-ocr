@@ -113,6 +113,14 @@ class BatchOrchestrator:
                         output_dir=str(out_dir),
                     )
 
+                    # 6. FTS5 전문 검색 인덱스 자동 갱신
+                    try:
+                        from gp_newspaper_ocr.search.search_engine import ArticleSearchEngine
+                        search_eng = ArticleSearchEngine(settings.checkpoint_db_path)
+                        search_eng.index_page_articles(page_result, out_dir)
+                    except Exception:
+                        pass
+
                     self.log(
                         f"[{task.task_id}] 완료! 기사 {saved_info['article_count']}건, "
                         f"시각자산 {saved_info['visual_asset_count']}건 저장됨 -> {out_dir.name}"
