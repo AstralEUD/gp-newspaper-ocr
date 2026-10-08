@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gp-newspaper-ocr"
+version = "0.1.0"
+description = "AI-powered Newspaper Archiving & Multimodal Asset Extraction Pipeline"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "google-genai>=0.1.1",
+    "pydantic>=2.5.0",
+    "pillow>=10.0.0",
+    "numpy>=1.24.0",
+    "streamlit>=1.30.0",
+    "python-dotenv>=1.0.0",
+    "tqdm>=4.66.0",
+]
+
+[project.scripts]
+newspaper-ocr = "gp_newspaper_ocr.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

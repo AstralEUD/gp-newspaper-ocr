@@ -1,0 +1,117 @@
+import argparse
+import asyncio
+import sys
+from pathlib import Path
+
+# src 디렉토리를 sys.path에 추가하여 패키지 임포트 보장
+_src_dir = str(Path(__file__).resolve().parent.parent)
+if _src_dir not in sys.path:
+    sys.path.insert(0, _src_dir)
+
+from gp_newspaper_ocr.config import settings
+from gp_newspaper_ocr.orchestrator.db import CheckpointDatabase
+from gp_newspaper_ocr.orchestrator.batch_runner import BatchOrchestrator
+from gp_newspaper_ocr.orchestrator.continuity import find_and_merge_continued_articles
+from gp_newspaper_ocr.engine.gemini_client import GeminiVisionEngine
+from gp_newspaper_ocr.extractor.image_utils import create_page_zip
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Newspaper OCR & Multimodal Asset Extraction Pipeline CLI"
+    )
+    subparsers = parser.add_subparsers(dest="command", help="명령어 선택")
+
+    # scan 명령어
+    scan_parser = subparsers.add_parser("scan", help="입력 디렉토리의 신문 이미지 파일 색인")
+    scan_parser.add_argument("--dir", type=str, default=str(settings.dataset_input_dir), help="입력 폴더 경로")
+
+    # run 명령어
+    run_parser = subparsers.add_parser("run", help="배치 추출 파이프라인 실행")
+    run_parser.add_argument("--limit", type=int, default=None, help="처리할 최대 지면 수")
+    run_parser.add_argument("--workers", type=int, default=settings.max_concurrent_workers, help="동시 실행 워커 수")
+    run_parser.add_argument("--model", type=str, default="gemini-3.8-flash", help="사용할 Gemini 모델 이름 (기본: gemini-3.8-flash)")
+    run_parser.add_argument("--mock", action="store_true", help="오프라인 모의 시뮬레이션 모드로 실행")
+
+    # stats 명령어
+    subparsers.add_parser("stats", help="현재 데이터베이스 처리 상태 통계 출력")
+
+    # reset-failed 명령어
+    subparsers.add_parser("reset-failed", help="실패한 작업 대기 상태로 재설정")
+
+    # merge-stories 명령어
+    subparsers.add_parser("merge-stories", help="지면 간 연결 기사(1면 ➔ 3면 등) 자동 검색 및 병합")
+
+    # zip-all 명령어
+    subparsers.add_parser("zip-all", help="모든 산출물 지면 폴더를 ZIP 파일로 일괄 압축")
+
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
+        sys.exit(0)
+
+    settings.ensure_directories()
+    db = CheckpointDatabase(settings.checkpoint_db_path)
+
+    if args.command == "scan":
+        target_dir = Path(args.dir)
+        valid_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+        files = [p for p in target_dir.glob("*") if p.suffix.lower() in valid_exts]
+        added = db.register_files(files)
+        print(f"[색인 완료] 폴더 '{target_dir}'에서 {len(files)}개 파일 발견, 신규 등록 {added}건.")
+
+    elif args.command == "stats":
+        stats = db.get_stats()
+        print("\n================== 배치 작업 통계 ==================")
+        print(f"총 등록 파일 수: {stats['total']}")
+        print(f"완료 (Completed): {stats['completed']}")
+        print(f"대기 (Pending):   {stats['pending']}")
+        print(f"처리중 (Running): {stats['processing']}")
+        print(f"실패 (Failed):    {stats['failed']}")
+        print("===================================================\n")
+
+    elif args.command == "reset-failed":
+        count = db.reset_failed_tasks()
+        print(f"[재설정 완료] 실패했던 {count}건의 작업이 다시 대기(pending) 상태로 전환되었습니다.")
+
+    elif args.command == "merge-stories":
+        print("[연계 기사 병합] output_dataset 디렉토리 검색 중...")
+        merged_list = find_and_merge_continued_articles(settings.dataset_output_dir)
+        print(f"[완료] 총 {len(merged_list)}건의 지면 간 연계 기사가 병합되었습니다.")
+        for item in merged_list:
+            print(f" - [{item['from_page']}면 ➔ {item['to_page']}면] {item['headline']} -> {item['file_path']}")
+
+    elif args.command == "zip-all":
+        subdirs = [p for p in settings.dataset_output_dir.glob("*") if p.is_dir() and p.name != "merged_stories"]
+        print(f"[ZIP 압축 시작] 대상 지면 폴더: {len(subdirs)}개")
+        for sd in subdirs:
+            zip_p = create_page_zip(sd)
+            print(f" - 생성됨: {zip_p.name} ({zip_p.stat().st_size / 1024:.1f} KB)")
+        print("[ZIP 일괄 압축 완료]")
+
+    elif args.command == "run":
+        mock_mode = args.mock or (not settings.gemini_api_key)
+        model_to_use = "mock" if mock_mode else args.model
+
+        if not settings.gemini_api_key and not args.mock:
+            print("[안내] GEMINI_API_KEY가 없어 모의(Mock) 시뮬레이션 모드로 실행합니다.")
+
+        engine = GeminiVisionEngine(
+            api_key="MOCK" if mock_mode else settings.gemini_api_key,
+            model_name=model_to_use,
+            mock_mode=mock_mode,
+        )
+        orchestrator = BatchOrchestrator(
+            db=db,
+            engine=engine,
+            max_workers=args.workers,
+        )
+
+        print(f"[배치 시작] 모델: {model_to_use}, 워커 수: {args.workers}, Limit: {args.limit}")
+        asyncio.run(orchestrator.run_batch(limit=args.limit))
+        print("[배치 완료]")
+
+
+if __name__ == "__main__":
+    main()

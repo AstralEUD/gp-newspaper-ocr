@@ -218,3 +218,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Newspaper Dataset & Output
+output_dataset/
+data/
+*.sqlite
