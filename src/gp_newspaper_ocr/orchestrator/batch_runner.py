@@ -83,13 +83,16 @@ class BatchOrchestrator:
 
                 attempt += 1
                 try:
-                    # 1. 이미지 로드 (PDF 및 일반 이미지 지원)
+                    # 1. 이미지 로드 및 전처리 (수평 보정, 비침 감쇠, 대비 개선)
                     if file_path.suffix.lower() == ".pdf":
                         import pypdfium2 as pdfium
                         doc = pdfium.PdfDocument(str(file_path))
                         image = doc[0].render(scale=3.0).to_pil()
                     else:
                         image = Image.open(file_path)
+
+                    from gp_newspaper_ocr.extractor.preprocessor import preprocess_newspaper_page
+                    image = preprocess_newspaper_page(image)
 
                     # 2. Gemini VLM 호출
                     page_result = await self.engine.analyze_page_async(image)
@@ -131,7 +134,7 @@ class BatchOrchestrator:
                                     prompt_tokens=vu.get("prompt_tokens", 0),
                                     output_tokens=vu.get("output_tokens", 0),
                                     total_tokens=vu.get("total_tokens", 0),
-                                    )
+                                )
 
                             if verification_summary.total_corrections > 0:
                                 self.log(
@@ -145,6 +148,10 @@ class BatchOrchestrator:
                                     break
                         except Exception as v_err:
                             self.log(f"[{task.task_id}] AI 검증 경고 (원문 유지): {v_err}")
+
+                    # 2-2. 한자-한글 독음 자동 병기 (예: 總學生會 -> 總學生會(총학생회))
+                    from gp_newspaper_ocr.extractor.hanja_utils import annotate_page_hanja
+                    page_result = annotate_page_hanja(page_result)
 
                     # 3. 산출물 디렉토리 결정
                     folder_name = task.task_id

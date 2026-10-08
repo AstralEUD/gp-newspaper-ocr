@@ -14,7 +14,14 @@ from .image_utils import (
 from .preprocessor import (
     enhance_scan_contrast,
     attenuate_bleed_through,
+    estimate_skew_angle,
+    deskew_newspaper_page,
     preprocess_newspaper_page,
+)
+from .hanja_utils import (
+    annotate_hanja_with_hangul,
+    annotate_article_hanja,
+    annotate_page_hanja,
 )
 
 __all__ = [
@@ -31,5 +38,10 @@ __all__ = [
     "sanitize_filename",
     "enhance_scan_contrast",
     "attenuate_bleed_through",
+    "estimate_skew_angle",
+    "deskew_newspaper_page",
     "preprocess_newspaper_page",
+    "annotate_hanja_with_hangul",
+    "annotate_article_hanja",
+    "annotate_page_hanja",
 ]

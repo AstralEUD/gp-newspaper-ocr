@@ -35,6 +35,12 @@ from gp_newspaper_ocr.extractor.image_utils import (
     format_article_md,
 )
 from gp_newspaper_ocr.extractor.preprocessor import preprocess_newspaper_page
+from gp_newspaper_ocr.extractor.hanja_utils import (
+    annotate_page_hanja,
+    annotate_article_hanja,
+    annotate_hanja_with_hangul,
+)
+from gp_newspaper_ocr.ui.deep_zoom_viewer import render_deep_zoom_viewer
 import base64
 from gp_newspaper_ocr.importer.pdf_importer import import_newspaper_document, extract_pdf_to_images
 from gp_newspaper_ocr.exporter.cms_exporter import (
@@ -551,6 +557,9 @@ with tab_ingest:
                                 s_text.text(f"[{idx+1}/{len(all_image_paths)}] '{img_p.name}' AI 오독 자동 교열 중...")
                                 res, v_sum = verifier.verify_page_articles(res)
 
+                            # 한자-한글 독음 자동 병기 (예: 總學生會 -> 總學生會(총학생회))
+                            res = annotate_page_hanja(res)
+
                             date_str = (res.issue_date or "unknown_date").replace(".", "-").replace("/", "-")
                             p_str = f"p{res.page_num:02d}" if res.page_num else "p01"
                             out_dir = settings.dataset_output_dir / f"{date_str}_{p_str}"
@@ -836,14 +845,22 @@ with tab_qa:
         st.markdown("---")
         q_l, q_r = st.columns([1, 1])
 
-        # 좌측: 시각적 지면 뷰어
+        # 좌측: 10배 인터랙티브 딥 줌 (Deep Zoom / Pan & Zoom) 뷰어
         with q_l:
-            st.markdown("##### 🖼️ 지면 시각적 레이아웃 뷰어")
-            mode = st.radio("표시 모드:", ["레이아웃 오버레이 (Overlay)", "스캔 원본 (Original)"], horizontal=True)
-            if mode.startswith("레이아웃") and overlay_p.exists():
-                show_image(Image.open(overlay_p), caption="AI 레이아웃 검출 (파랑:기사, 초록:사진, 보라:누끼, 주황:광고)")
-            elif Path(curr_t.file_path).exists():
-                show_image(Image.open(curr_t.file_path), caption="스캔 원본 지면")
+            st.markdown("##### 🔬 10배 인터랙티브 딥 줌 (Deep Zoom) 원본·오버레이 검수")
+            v_tab1, v_tab2 = st.tabs(["🔍 인터랙티브 딥 줌 (10x Pan & Zoom)", "🖼️ 표준 정적 뷰어"])
+            with v_tab1:
+                render_deep_zoom_viewer(
+                    original_image=curr_t.file_path,
+                    overlay_image=overlay_p if overlay_p.exists() else None,
+                    height=630,
+                )
+            with v_tab2:
+                mode = st.radio("표시 모드:", ["레이아웃 오버레이 (Overlay)", "스캔 원본 (Original)"], horizontal=True, key=f"std_mode_{chosen_id}")
+                if mode.startswith("레이아웃") and overlay_p.exists():
+                    show_image(Image.open(overlay_p), caption="AI 레이아웃 검출 (파랑:기사, 초록:사진, 보라:누끼, 주황:광고)")
+                elif Path(curr_t.file_path).exists():
+                    show_image(Image.open(curr_t.file_path), caption="스캔 원본 지면")
 
         # 우측: 기사 메타데이터 에디터 & AI 교열
         with q_r:
@@ -882,10 +899,10 @@ with tab_qa:
                     c_sv, c_tx, c_md = st.columns(3)
                     with c_sv:
                         if st.button("💾 수정사항 저장", type="primary", use_container_width=True):
-                            target_art_d["headline"] = new_hl
-                            target_art_d["subtitle"] = new_sub
+                            target_art_d["headline"] = annotate_hanja_with_hangul(new_hl)
+                            target_art_d["subtitle"] = annotate_hanja_with_hangul(new_sub)
                             target_art_d["byline"] = new_byl
-                            target_art_d["body_text"] = new_body
+                            target_art_d["body_text"] = annotate_hanja_with_hangul(new_body)
                             meta_d["articles"][sel_art_idx] = target_art_d
 
                             with open(meta_p, "w", encoding="utf-8") as f:
@@ -894,7 +911,7 @@ with tab_qa:
                             up_page = PageLayoutResult.model_validate(meta_d)
                             save_page_assets(Image.open(curr_t.file_path), up_page, out_dir)
                             search_engine.index_page_articles(up_page, out_dir)
-                            st.success("수정 사항이 저장 및 검색 색인에 반영되었습니다!")
+                            st.success("수정 사항(한자 독음 자동 병기 포함)이 저장 및 검색 색인에 반영되었습니다!")
 
                     with c_tx:
                         up_page = PageLayoutResult.model_validate(meta_d)
@@ -914,11 +931,11 @@ with tab_qa:
                             use_container_width=True,
                         )
 
-                    # AI 오탈자/오독 자동 교열
+                    # AI 오탈자/오독 자동 교열 및 한자 독음 병기
                     st.markdown("---")
-                    st.markdown(f"##### 🤖 AI 텍스트 검증 및 오독 교열 (경량 고속 엔진: `{curr_verifier_model}`)")
+                    st.markdown(f"##### 🤖 AI 텍스트 검증 및 오독 교열 (경량 고속 엔진: `{curr_verifier_model}`) & 🈳 한자 독음 병기")
 
-                    v_col1, v_col2 = st.columns(2)
+                    v_col1, v_col2, v_col3 = st.columns(3)
                     with v_col1:
                         if st.button("🔍 현재 기사 AI 오독 검증", use_container_width=True, key=f"btn_qa_verify_{sel_art_idx}"):
                             with st.spinner(f"{curr_verifier_model}가 문맥과 역사적 고유명사, 활자 오독을 정밀 검증 중..."):
@@ -936,7 +953,7 @@ with tab_qa:
                                     st.error(f"검증 실패: {ve}")
 
                     with v_col2:
-                        if st.button("⚡ 이 지면 전체 기사 일괄 AI 교열 & 자동 저장", use_container_width=True, key="btn_qa_verify_all"):
+                        if st.button("⚡ 지면 전체 AI 교열 & 자동 저장", use_container_width=True, key="btn_qa_verify_all"):
                             with st.spinner(f"{curr_verifier_model}로 지면의 모든 기사에 대해 AI 교열을 수행 중..."):
                                 try:
                                     v_engine = AITextVerifier(
@@ -945,6 +962,7 @@ with tab_qa:
                                     )
                                     page_obj = PageLayoutResult.model_validate(meta_d)
                                     up_page_obj, v_summary = v_engine.verify_page_articles(page_obj)
+                                    up_page_obj = annotate_page_hanja(up_page_obj)
 
                                     with open(meta_p, "w", encoding="utf-8") as f:
                                         f.write(up_page_obj.model_dump_json(indent=2))
@@ -954,6 +972,20 @@ with tab_qa:
                                     st.rerun()
                                 except Exception as ve:
                                     st.error(f"일괄 검증 실패: {ve}")
+
+                    with v_col3:
+                        if st.button("🈳 지면 한자 독음 일괄 병기", use_container_width=True, key=f"btn_qa_hanja_{chosen_id}"):
+                            try:
+                                page_obj = PageLayoutResult.model_validate(meta_d)
+                                annotated_page = annotate_page_hanja(page_obj)
+                                with open(meta_p, "w", encoding="utf-8") as f:
+                                    f.write(annotated_page.model_dump_json(indent=2))
+                                save_page_assets(Image.open(curr_t.file_path), annotated_page, out_dir)
+                                search_engine.index_page_articles(annotated_page, out_dir)
+                                st.success("지면 내 모든 기사의 한자에 한글 독음이 텍스트 자체에 병기 저장되었습니다!")
+                                st.rerun()
+                            except Exception as he:
+                                st.error(f"한자 병기 처리 실패: {he}")
 
                     rep_key = f"qa_verify_rep_{chosen_id}_{target_art_d.get('id')}"
                     if rep_key in st.session_state:
