@@ -223,5 +223,65 @@ html, body, [class*="css"] {
     border-radius: 4px;
     font-weight: 600;
 }
+
+/* AI 교열 및 오독 검증 카드 스타일 */
+.verification-card {
+    background: #f8fafc;
+    border: 1px solid #cbd5e1;
+    border-left: 4px solid #3b82f6;
+    border-radius: 8px;
+    padding: 14px 18px;
+    margin-bottom: 12px;
+}
+.verification-card.has-error {
+    background: #fffbeb;
+    border-color: #fde68a;
+    border-left-color: #f59e0b;
+}
+.verification-diff-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 6px 0;
+    font-size: 0.9rem;
+}
+.diff-orig {
+    color: #dc2626;
+    text-decoration: line-through;
+    background: #fee2e2;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-family: 'JetBrains Mono', monospace;
+}
+.diff-arrow {
+    color: #94a3b8;
+    font-weight: 700;
+}
+.diff-corr {
+    color: #16a34a;
+    font-weight: 600;
+    background: #dcfce7;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-family: 'JetBrains Mono', monospace;
+}
+.diff-reason {
+    color: #64748b;
+    font-size: 0.8rem;
+    font-style: italic;
+}
+
+/* 상단 로고 브랜드 장식 컨테이너 */
+.logo-brand-header {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+}
+.logo-emblem-img {
+    height: 52px;
+    width: auto;
+    border-radius: 6px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+}
 </style>
 """

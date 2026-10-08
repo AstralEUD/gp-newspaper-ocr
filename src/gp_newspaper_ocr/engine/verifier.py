@@ -1,0 +1,313 @@
+from __future__ import annotations
+
+import json
+import re
+import asyncio
+from typing import Optional, List, Dict, Any, Tuple
+from pydantic import BaseModel, Field
+
+from google import genai
+from google.genai import types
+
+from gp_newspaper_ocr.config import settings
+from gp_newspaper_ocr.models.schemas import Article, PageLayoutResult
+
+
+class OCRCorrectionItem(BaseModel):
+    """개별 오탈자/오독 교정 내역"""
+    original_snippet: str = Field(description="오류가 있던 원문 텍스트 단편")
+    corrected_snippet: str = Field(description="교정된 텍스트 단편")
+    reason: str = Field(description="교정 사유 (예: '잉크 번짐으로 인한 대학->대합 오타 교정')")
+    severity: str = Field(default="ocr_glyph_error", description="typo | ocr_glyph_error | formatting | severe")
+
+
+class ArticleVerificationReport(BaseModel):
+    """단일 기사에 대한 AI 텍스트 검증 및 교열 결과"""
+    article_id: str
+    original_headline: str
+    verified_headline: str
+    original_subtitle: Optional[str] = None
+    verified_subtitle: Optional[str] = None
+    original_body_text: str
+    verified_body_text: str
+    has_corrections: bool
+    corrections_count: int = 0
+    corrections: List[OCRCorrectionItem] = Field(default_factory=list)
+    confidence_score: float = Field(default=1.0, ge=0.0, le=1.0, description="텍스트 신뢰도 점수 (0.0~1.0)")
+    needs_reinspection: bool = Field(default=False, description="텍스트 훼손이 심해 재점검이 필요한지 여부")
+    reinspection_reason: Optional[str] = None
+    review_notes: str = ""
+
+
+class PageVerificationSummary(BaseModel):
+    """한 지면 전체 기사의 AI 검증 종합 요약"""
+    page_id: str
+    total_articles: int
+    corrected_articles_count: int
+    total_corrections: int
+    articles_reports: List[ArticleVerificationReport]
+
+
+VERIFIER_SYSTEM_PROMPT = """당신은 대한민국 과거 대학신문(1980년대~1990년대) 및 역사 기록물 디지털 아카이빙을 위한 최고 수준의 신문 교열 전문 AI입니다.
+입력된 기사 텍스트는 수십 년 전 신문 활자본 스캔 이미지에서 OCR 모델이 1차 추출한 결과물입니다.
+스캔 노이즈, 인쇄 잉크 번짐, 활자 마모, 단(column) 줄바꿈 등으로 인해 미세한 문자 오인식(OCR Typo/Glyph Error)이 발생할 수 있습니다.
+
+[교열 및 검증 핵심 원칙]
+1. 문맥적 정합성 및 OCR 오독 교정:
+   - 전후 문맥상 명백한 활자 오독(예: '대학' -> '대합', '물리학과' -> '물리화과', '총장' -> '총정')을 정확히 찾아 교정하십시오.
+   - 당시 대학 조직(총학생회, 학과평가, 교수협의회, 단과대명, 학과명 등)과 고유명사의 정확성을 복원하십시오.
+2. 기계적 글자 깨짐 및 자모 분리 교정:
+   - 인쇄 노이즈나 인코딩 오류로 자모가 분리되거나 특수문자가 섞인 경우 본래 단어로 복원하십시오.
+3. 칼럼 줄바꿈 단어 결합:
+   - 신문 조판 특성상 단어 중간에 어색하게 개행이 들어간 경우 자연스럽게 결합하십시오.
+4. 원문 사실 및 문체 훼손 금지 (가장 중요):
+   - 기사의 본래 사실이나 기자가 서술한 내용, 1990년대 당시의 문체/어휘를 임의로 요약, 윤색하거나 왜곡하지 마십시오.
+   - 절대 새로운 사실을 지어내지(환각) 마십시오.
+   - 오직 '명백한 기계적 활자 오탈자/오독'만 최소한으로 정밀 교정하십시오.
+5. 재점검(needs_reinspection) 판정:
+   - 본문 중간이 크게 누락되었거나 판독 불가 문자가 다수 있어 이미지 원본 재확인이 필수적인 경우 needs_reinspection을 true로 설정하고 사유를 명시하십시오.
+"""
+
+
+class AITextVerifier:
+    """Gemini 3.8 Flash를 활용한 고정밀 신문 OCR 텍스트 검증 및 교열 엔진."""
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model_name: Optional[str] = None,
+        mock_mode: bool = False,
+    ):
+        self.api_key = api_key or settings.gemini_api_key
+        self.model_name = model_name or settings.default_model
+        self.mock_mode = mock_mode or (self.api_key.upper() == "MOCK") or ("mock" in self.model_name.lower())
+
+        if self.mock_mode or not self.api_key:
+            self.client = None
+        else:
+            self.client = genai.Client(api_key=self.api_key)
+
+    def _ensure_client(self) -> genai.Client:
+        if self.client is None:
+            if not self.api_key:
+                raise ValueError("Gemini API 키가 설정되지 않았습니다.")
+            self.client = genai.Client(api_key=self.api_key)
+        return self.client
+
+    def _clean_json_text(self, text: str) -> str:
+        text = text.strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
+            text = re.sub(r"\n?```$", "", text)
+        return text.strip()
+
+    def _mock_verify(self, article: Article) -> ArticleVerificationReport:
+        # Mock 검증 시뮬레이션
+        corrections = []
+        body_text = article.body_text
+        if "대합의" in body_text:
+            corrections.append(OCRCorrectionItem(
+                original_snippet="대합의",
+                corrected_snippet="대학의",
+                reason="잉크 번짐으로 인한 '대학' -> '대합' 오독 교정",
+                severity="ocr_glyph_error",
+            ))
+            body_text = body_text.replace("대합의", "대학의")
+
+        return ArticleVerificationReport(
+            article_id=article.id,
+            original_headline=article.headline,
+            verified_headline=article.headline,
+            original_subtitle=article.subtitle,
+            verified_subtitle=article.subtitle,
+            original_body_text=article.body_text,
+            verified_body_text=body_text,
+            has_corrections=len(corrections) > 0,
+            corrections_count=len(corrections),
+            corrections=corrections,
+            confidence_score=0.98 if len(corrections) > 0 else 1.0,
+            needs_reinspection=False,
+            review_notes="모의 검증 완료",
+        )
+
+    def verify_article(
+        self,
+        article: Article,
+        page_context: str = "",
+    ) -> ArticleVerificationReport:
+        """단일 기사의 헤드라인, 부제, 본문을 검증하고 교정 보고서를 반환합니다."""
+        if self.mock_mode:
+            return self._mock_verify(article)
+
+        client = self._ensure_client()
+
+        user_content = f"""[검증 대상 기사 메타데이터]
+- 기사 ID: {article.id}
+- 지면 컨텍스트: {page_context}
+- 카테고리: {article.category}
+
+[헤드라인 원문]
+{article.headline}
+
+[부제 원문]
+{article.subtitle or "(부제 없음)"}
+
+[본문 원문]
+{article.body_text}
+
+위 기사의 OCR 텍스트를 철저히 검수하여 오탈자, 오독, 깨진 문자를 교정하고 정형화된 JSON 보고서로 응답하십시오."""
+
+        config = types.GenerateContentConfig(
+            system_instruction=VERIFIER_SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            response_schema=ArticleVerificationReport,
+            temperature=0.1,
+        )
+
+        response = client.models.generate_content(
+            model=self.model_name,
+            contents=[user_content],
+            config=config,
+        )
+
+        cleaned_json = self._clean_json_text(response.text or "{}")
+        try:
+            return ArticleVerificationReport.model_validate_json(cleaned_json)
+        except Exception:
+            parsed = json.loads(cleaned_json)
+            return ArticleVerificationReport.model_validate(parsed)
+
+    async def verify_article_async(
+        self,
+        article: Article,
+        page_context: str = "",
+    ) -> ArticleVerificationReport:
+        """비동기 방식으로 단일 기사를 검증합니다."""
+        if self.mock_mode:
+            await asyncio.sleep(0.1)
+            return self._mock_verify(article)
+
+        client = self._ensure_client()
+
+        user_content = f"""[검증 대상 기사 메타데이터]
+- 기사 ID: {article.id}
+- 지면 컨텍스트: {page_context}
+- 카테고리: {article.category}
+
+[헤드라인 원문]
+{article.headline}
+
+[부제 원문]
+{article.subtitle or "(부제 없음)"}
+
+[본문 원문]
+{article.body_text}
+
+위 기사의 OCR 텍스트를 철저히 검수하여 오탈자, 오독, 깨진 문자를 교정하고 정형화된 JSON 보고서로 응답하십시오."""
+
+        config = types.GenerateContentConfig(
+            system_instruction=VERIFIER_SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            response_schema=ArticleVerificationReport,
+            temperature=0.1,
+        )
+
+        response = await client.aio.models.generate_content(
+            model=self.model_name,
+            contents=[user_content],
+            config=config,
+        )
+
+        cleaned_json = self._clean_json_text(response.text or "{}")
+        try:
+            return ArticleVerificationReport.model_validate_json(cleaned_json)
+        except Exception:
+            parsed = json.loads(cleaned_json)
+            return ArticleVerificationReport.model_validate(parsed)
+
+    def verify_page_articles(
+        self,
+        page_result: PageLayoutResult,
+    ) -> Tuple[PageLayoutResult, PageVerificationSummary]:
+        """
+        한 지면 내의 모든 기사를 순차 검증하여 교정된 PageLayoutResult와 검증 요약을 반환합니다.
+        """
+        page_context = f"{page_result.masthead or ''} {page_result.issue_date or ''} 제{page_result.issue_number or ''} {page_result.page_num or 1}면"
+        reports: List[ArticleVerificationReport] = []
+        updated_articles: List[Article] = []
+
+        total_corrections = 0
+        corrected_articles_count = 0
+
+        for art in page_result.articles:
+            rep = self.verify_article(art, page_context=page_context)
+            reports.append(rep)
+
+            if rep.has_corrections:
+                corrected_articles_count += 1
+                total_corrections += rep.corrections_count
+
+                # 기사 본문 및 제목 교정본 적용
+                updated_art = art.model_copy(update={
+                    "headline": rep.verified_headline,
+                    "subtitle": rep.verified_subtitle if rep.verified_subtitle else art.subtitle,
+                    "body_text": rep.verified_body_text,
+                })
+                updated_articles.append(updated_art)
+            else:
+                updated_articles.append(art)
+
+        updated_page_result = page_result.model_copy(update={"articles": updated_articles})
+        summary = PageVerificationSummary(
+            page_id=f"{page_result.issue_date}_p{page_result.page_num}",
+            total_articles=len(page_result.articles),
+            corrected_articles_count=corrected_articles_count,
+            total_corrections=total_corrections,
+            articles_reports=reports,
+        )
+        return updated_page_result, summary
+
+    async def verify_page_articles_async(
+        self,
+        page_result: PageLayoutResult,
+        max_concurrency: int = 3,
+    ) -> Tuple[PageLayoutResult, PageVerificationSummary]:
+        """
+        지면 내의 모든 기사를 비동기 병렬로 검증합니다.
+        """
+        page_context = f"{page_result.masthead or ''} {page_result.issue_date or ''} 제{page_result.issue_number or ''} {page_result.page_num or 1}면"
+        sem = asyncio.Semaphore(max_concurrency)
+
+        async def _run_single(art: Article):
+            async with sem:
+                return await self.verify_article_async(art, page_context=page_context)
+
+        tasks = [_run_single(art) for art in page_result.articles]
+        reports: List[ArticleVerificationReport] = await asyncio.gather(*tasks)
+
+        updated_articles: List[Article] = []
+        total_corrections = 0
+        corrected_articles_count = 0
+
+        for art, rep in zip(page_result.articles, reports):
+            if rep.has_corrections:
+                corrected_articles_count += 1
+                total_corrections += rep.corrections_count
+                updated_art = art.model_copy(update={
+                    "headline": rep.verified_headline,
+                    "subtitle": rep.verified_subtitle if rep.verified_subtitle else art.subtitle,
+                    "body_text": rep.verified_body_text,
+                })
+                updated_articles.append(updated_art)
+            else:
+                updated_articles.append(art)
+
+        updated_page_result = page_result.model_copy(update={"articles": updated_articles})
+        summary = PageVerificationSummary(
+            page_id=f"{page_result.issue_date}_p{page_result.page_num}",
+            total_articles=len(page_result.articles),
+            corrected_articles_count=corrected_articles_count,
+            total_corrections=total_corrections,
+            articles_reports=reports,
+        )
+        return updated_page_result, summary

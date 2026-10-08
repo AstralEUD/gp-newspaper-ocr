@@ -27,7 +27,8 @@ from gp_newspaper_ocr.extractor.image_utils import (
     format_article_md,
 )
 from gp_newspaper_ocr.extractor.preprocessor import preprocess_newspaper_page
-from gp_newspaper_ocr.importer.pdf_importer import import_newspaper_document
+import base64
+from gp_newspaper_ocr.importer.pdf_importer import import_newspaper_document, extract_pdf_to_images
 from gp_newspaper_ocr.exporter.cms_exporter import (
     generate_cms_article_payload,
     export_dataset_cms_bundle,
@@ -35,6 +36,7 @@ from gp_newspaper_ocr.exporter.cms_exporter import (
 )
 from gp_newspaper_ocr.exporter.catalog import generate_archive_catalog
 from gp_newspaper_ocr.search.search_engine import ArticleSearchEngine
+from gp_newspaper_ocr.engine.verifier import AITextVerifier, OCRCorrectionItem, ArticleVerificationReport
 from gp_newspaper_ocr.ui.styles import SHADCN_CSS
 
 # -----------------------------------------------------------------------------
@@ -69,11 +71,19 @@ search_engine = get_search_engine()
 
 
 # -----------------------------------------------------------------------------
-# 3. 사이드바 네비게이션
+# 3. 사이드바 네비게이션 및 로고 장식
 # -----------------------------------------------------------------------------
 with st.sidebar:
-    st.markdown("### 📰 아카이브 관리자")
-    st.caption("AI 신문 지면 분해 & CMS 자동화 파이프라인")
+    # 공식 로고 브랜딩
+    logo_dir = Path("logo")
+    logo_bi = logo_dir / "01 BI 기본형.jpg"
+    logo_emblem = logo_dir / "언론사로고.jpg"
+    if logo_bi.exists():
+        st.image(str(logo_bi), use_container_width=True)
+    elif logo_emblem.exists():
+        st.image(str(logo_emblem), width=180)
+
+    st.markdown('<div style="text-align:center; font-size:0.82rem; color:#64748b; font-weight:600; margin-top:4px; margin-bottom:12px;">안동대학교 신문방송사 디지털 아카이브</div>', unsafe_allow_html=True)
 
     st.markdown("---")
     curr_model = st.session_state.get("custom_model", settings.default_model)
@@ -91,9 +101,10 @@ with st.sidebar:
     st.markdown("---")
     stats = db.get_stats()
     st.markdown("**배치 큐 현황**")
-    c_s1, c_s2 = st.columns(2)
+    c_s1, c_s2, c_s3 = st.columns(3)
     c_s1.metric("총 지면", f"{stats['total']}장")
-    c_s2.metric("처리 완료", f"{stats['completed']}장")
+    c_s2.metric("완료", f"{stats['completed']}장")
+    c_s3.metric("재점검", f"{stats.get('needs_review', 0)}장")
 
     st.markdown(
         f'<div style="margin-top:6px;">'
@@ -110,18 +121,42 @@ with st.sidebar:
         csv_p, _ = generate_archive_catalog(settings.dataset_output_dir)
         st.success(f"생성 완료: `{csv_p.name}`")
 
+    with st.expander("🏛️ 신문사 공식 로고 자산 (7종)"):
+        logo_files = sorted(list(logo_dir.glob("*.jpg")))
+        for lf in logo_files:
+            st.caption(lf.name)
+            st.image(str(lf), use_container_width=True)
+
 
 # -----------------------------------------------------------------------------
-# 4. 상단 shadcn 히어로 헤더
+# 4. 상단 shadcn 히어로 헤더 (로고 엠블럼 결합)
 # -----------------------------------------------------------------------------
+emblem_path = Path("logo/언론사로고.jpg")
+if not emblem_path.exists():
+    emblem_path = Path("logo/신문사_필봉.jpg")
+
+emblem_html = ""
+if emblem_path.exists():
+    try:
+        with open(emblem_path, "rb") as ef:
+            b64_str = base64.b64encode(ef.read()).decode("utf-8")
+            emblem_html = f'<img src="data:image/jpeg;base64,{b64_str}" class="logo-emblem-img" alt="신문사 로고" />'
+    except Exception:
+        pass
+
 st.markdown(
-    """
+    f"""
     <div class="shadcn-hero">
-        <h1 class="shadcn-hero-title">
-            <span>📰 AI Newspaper Archiving & CMS Automation Studio</span>
-        </h1>
-        <div class="shadcn-hero-desc">
-            Gemini 3.8 Flash 기반 초고속 신문 지면 구조화, L자형 다단 기사 복원, 배경 분리 누끼(RGBA PNG) 자산 분리 및 뉴스 CMS 자동 연동
+        <div class="logo-brand-header">
+            {emblem_html}
+            <div>
+                <h1 class="shadcn-hero-title">
+                    <span>📰 AI Newspaper Archiving & CMS Automation Studio</span>
+                </h1>
+                <div class="shadcn-hero-desc">
+                    Gemini 3.8 Flash 기반 초고속 신문 지면 구조화, AI 사후 오탈자/오독 자동 교열, 배경 분리 누끼(RGBA PNG) 및 뉴스 CMS 자동 연동
+                </div>
+            </div>
         </div>
     </div>
     """,
@@ -144,123 +179,293 @@ tab_upload, tab_batch, tab_qa, tab_cms, tab_search, tab_continuity, tab_config =
 
 
 # -----------------------------------------------------------------------------
-# TAB 1: 업로드 (PDF & 다중 이미지)
+# TAB 1: 업로드 (PDF & 다중 이미지 & 폴더별)
 # -----------------------------------------------------------------------------
 with tab_upload:
-    st.markdown("#### 신문 문서 업로드 (PDF 및 다중 이미지 일괄 처리)")
+    st.markdown("#### 신문 문서 수집 및 지면 분할 (폴더별 / PDF / 다중 이미지)")
     st.markdown(
-        "PDF 파일(호수별 전체 지면) 또는 고해상도 스캔 이미지(JPG/PNG/TIFF)를 드래그하여 업로드하세요. "
-        "PDF는 300 DPI 고해상도 지면들로 자동 분할되어 파이프라인에 등록됩니다."
+        "로컬 폴더 경로를 지정하여 수십~수백 장의 지면을 일괄 수집하거나, "
+        "면별로 분할된 PDF 및 통합 PDF, 고해상도 이미지(JPG/PNG/TIFF)를 업로드하세요."
     )
 
-    uploaded_files = st.file_uploader(
-        "문서 또는 이미지 파일들을 선택하세요 (PDF, JPG, PNG, TIF 복수 선택 가능)",
-        type=["pdf", "jpg", "jpeg", "png", "tif", "tiff"],
-        accept_multiple_files=True,
-    )
+    up_sub1, up_sub2 = st.tabs([
+        "📁 폴더별 일괄 수집 (sample/호수 폴더)",
+        "📤 직접 파일 업로드 (PDF 및 이미지)",
+    ])
 
-    if uploaded_files:
-        st.markdown(f"**선택된 문서: {len(uploaded_files)}개**")
+    # -------------------------------------------------------------------------
+    # 서브탭 1: 로컬 폴더별 일괄 수집
+    # -------------------------------------------------------------------------
+    with up_sub1:
+        st.markdown("##### 📁 로컬 폴더 경로 지정 및 일괄 색인")
+        
+        # 기본 감지 폴더 목록 구성
+        candidate_folders = []
+        if Path("sample").exists():
+            candidate_folders.extend([str(p) for p in Path("sample").glob("*") if p.is_dir()])
+        if settings.dataset_input_dir.exists():
+            candidate_folders.extend([str(p) for p in settings.dataset_input_dir.glob("*") if p.is_dir()])
 
-        c_opt1, c_opt2 = st.columns(2)
+        default_folder_str = candidate_folders[0] if candidate_folders else "sample/1994.10.18(201호)"
+
+        c_f1, c_f2 = st.columns([3, 1])
+        with c_f1:
+            target_folder_path = st.text_input("수집 대상 폴더 경로", value=default_folder_str)
+        with c_f2:
+            if candidate_folders:
+                sel_cand = st.selectbox("감지된 폴더 선택", options=["(직접 입력)"] + candidate_folders)
+                if sel_cand != "(직접 입력)":
+                    target_folder_path = sel_cand
+
+        c_opt1, c_opt2, c_opt3 = st.columns(3)
         with c_opt1:
-            use_preproc = st.checkbox("🔍 지면 대비 향상 및 뒷면 비침(Bleed-through) 노이즈 감쇠 전처리 적용", value=True)
+            folder_preproc = st.checkbox("🔍 지면 대비/노이즈 전처리 적용", value=True, key="f_preproc")
         with c_opt2:
-            use_mock_flag = st.checkbox("🧪 오프라인 시뮬레이션(Mock) 모드로 빠른 테스트 실행", value=(not bool(settings.gemini_api_key)))
+            folder_ai_verify = st.checkbox("🤖 AI 사후 오독·오탈자 자동 교열 적용", value=True, key="f_verify")
+        with c_opt3:
+            folder_mock = st.checkbox("🧪 Mock 시뮬레이션 모드", value=(not bool(settings.gemini_api_key)), key="f_mock")
 
-        c_btn1, c_btn2 = st.columns(2)
+        # 폴더 파일 스캔
+        scan_folder_p = Path(target_folder_path)
+        valid_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".pdf"}
 
-        # 액션 1: 즉시 분석
-        with c_btn1:
-            if st.button("🚀 선택한 모든 파일 즉시 AI 분석 & 자산 분리", type="primary", use_container_width=True):
-                target_model = "mock" if use_mock_flag else settings.default_model
-                engine = GeminiVisionEngine(
-                    api_key="MOCK" if use_mock_flag else settings.gemini_api_key,
-                    model_name=target_model,
-                    mock_mode=use_mock_flag,
-                )
+        if scan_folder_p.exists() and scan_folder_p.is_dir():
+            found_files = sorted([p for p in scan_folder_p.rglob("*") if p.suffix.lower() in valid_exts and p.is_file()])
+            st.caption(f"폴더 내 발견된 문서 파일: **{len(found_files)}개**")
 
-                # 파일 분할 및 이미지 목록 추출
-                all_image_paths: List[Path] = []
-                temp_extract_dir = settings.dataset_input_dir / "uploaded_temp"
-                temp_extract_dir.mkdir(parents=True, exist_ok=True)
+            if found_files:
+                preview_list = []
+                for p in found_files[:10]:
+                    page_hint = "-"
+                    p_match = re.search(r'(\d+)\s*면|[pP](\d+)', p.name)
+                    if p_match:
+                        page_hint = f"{p_match.group(1) or p_match.group(2)}면"
+                    
+                    pdf_info = "일반 이미지"
+                    if p.suffix.lower() == ".pdf":
+                        try:
+                            import pypdfium2 as pdfium
+                            doc = pdfium.PdfDocument(str(p))
+                            pdf_info = f"PDF (총 {len(doc)}페이지)"
+                        except Exception:
+                            pdf_info = "PDF"
 
-                with st.spinner("문서 변환 및 지면 분할 중..."):
+                    preview_list.append({
+                        "파일명": p.name,
+                        "종류": pdf_info,
+                        "용량": f"{p.stat().st_size / 1024 / 1024:.2f} MB",
+                        "예상 면수": page_hint,
+                    })
+
+                st.dataframe(preview_list, use_container_width=True)
+                if len(found_files) > 10:
+                    st.caption(f"... 외 {len(found_files) - 10}개 파일")
+
+                f_btn1, f_btn2 = st.columns(2)
+                with f_btn1:
+                    if st.button("🚀 이 폴더의 모든 지면 즉시 AI 분석 & 자산 분리", type="primary", use_container_width=True, key="btn_run_folder"):
+                        target_model = "mock" if folder_mock else settings.default_model
+                        engine = GeminiVisionEngine(
+                            api_key="MOCK" if folder_mock else settings.gemini_api_key,
+                            model_name=target_model,
+                            mock_mode=folder_mock,
+                        )
+                        verifier = AITextVerifier(
+                            api_key="MOCK" if folder_mock else settings.gemini_api_key,
+                            model_name=target_model,
+                            mock_mode=folder_mock,
+                        )
+
+                        # PDF는 고해상도 지면 이미지로 변환
+                        expanded_images: List[Path] = []
+                        with st.spinner("지면 문서 준비 및 변환 중..."):
+                            for fp in found_files:
+                                if fp.suffix.lower() == ".pdf":
+                                    extracted = extract_pdf_to_images(fp, settings.dataset_input_dir / "pdf_extracted", file_stem=fp.stem)
+                                    expanded_images.extend(extracted)
+                                else:
+                                    expanded_images.append(fp)
+
+                        st.info(f"총 {len(expanded_images)}개 지면에 대해 AI 분석을 시작합니다.")
+                        p_bar = st.progress(0.0)
+                        s_text = st.empty()
+                        folder_results = []
+
+                        for idx, img_p in enumerate(expanded_images):
+                            s_text.text(f"[{idx+1}/{len(expanded_images)}] '{img_p.name}' AI 지면 분석 중...")
+                            try:
+                                raw_i = Image.open(img_p)
+                                proc_i = preprocess_newspaper_page(raw_i) if folder_preproc else raw_i
+                                res = engine.analyze_page(proc_i)
+
+                                # AI 사후 검증 적용
+                                if folder_ai_verify and not folder_mock:
+                                    s_text.text(f"[{idx+1}/{len(expanded_images)}] '{img_p.name}' AI 오탈자/오독 자동 교열 중...")
+                                    res, v_sum = verifier.verify_page_articles(res)
+
+                                date_str = (res.issue_date or "unknown_date").replace(".", "-").replace("/", "-")
+                                p_str = f"p{res.page_num:02d}" if res.page_num else "p01"
+                                out_dir = settings.dataset_output_dir / f"{date_str}_{p_str}"
+
+                                save_info = save_page_assets(
+                                    image=proc_i,
+                                    page_result=res,
+                                    output_dir=out_dir,
+                                    padding_ratio=settings.padding_ratio,
+                                )
+
+                                search_engine.index_page_articles(res, out_dir)
+                                db.register_files([img_p])
+                                db.set_task_status(
+                                    task_id=img_p.stem,
+                                    status="completed",
+                                    issue_date=res.issue_date,
+                                    page_num=res.page_num,
+                                    output_dir=str(out_dir),
+                                )
+
+                                folder_results.append({
+                                    "파일명": img_p.name,
+                                    "발행일": res.issue_date or "-",
+                                    "면수": f"{res.page_num}면" if res.page_num else "-",
+                                    "기사 수": len(res.articles),
+                                    "시각 자산 수": len(res.visual_assets),
+                                    "저장 폴더": out_dir.name,
+                                })
+                            except Exception as e:
+                                st.error(f"'{img_p.name}' 처리 실패: {e}")
+
+                            p_bar.progress((idx + 1) / len(expanded_images))
+
+                        s_text.text("폴더 전체 지면 분석 완료!")
+                        st.success(f"총 {len(folder_results)}개 지면 분석 및 자산 분리가 완료되었습니다!")
+                        st.dataframe(folder_results, use_container_width=True)
+
+                with f_btn2:
+                    if st.button("📥 작업 큐(DB)에 일괄 등록 (백그라운드 배치용)", use_container_width=True, key="btn_queue_folder"):
+                        cnt = db.register_files(found_files)
+                        st.success(f"성공! 총 {cnt}건의 파일이 배치 대기 큐에 등록되었습니다.")
+        else:
+            st.warning(f"지정한 폴더를 찾을 수 없습니다: `{target_folder_path}`")
+
+    # -------------------------------------------------------------------------
+    # 서브탭 2: 직접 파일 업로드 (PDF & 다중 이미지)
+    # -------------------------------------------------------------------------
+    with up_sub2:
+        st.markdown("##### 📤 드래그 & 드롭 개별/복수 파일 업로드")
+        uploaded_files = st.file_uploader(
+            "문서 또는 이미지 파일들을 선택하세요 (PDF, JPG, PNG, TIF 복수 선택 가능)",
+            type=["pdf", "jpg", "jpeg", "png", "tif", "tiff"],
+            accept_multiple_files=True,
+            key="direct_file_uploader",
+        )
+
+        if uploaded_files:
+            st.markdown(f"**선택된 문서: {len(uploaded_files)}개**")
+
+            c_opt1, c_opt2, c_opt3 = st.columns(3)
+            with c_opt1:
+                use_preproc = st.checkbox("🔍 지면 대비/노이즈 전처리 적용", value=True, key="up_preproc")
+            with c_opt2:
+                up_ai_verify = st.checkbox("🤖 AI 사후 오독·오탈자 자동 교열 적용", value=True, key="up_verify")
+            with c_opt3:
+                use_mock_flag = st.checkbox("🧪 Mock 모드", value=(not bool(settings.gemini_api_key)), key="up_mock")
+
+            c_btn1, c_btn2 = st.columns(2)
+
+            with c_btn1:
+                if st.button("🚀 선택한 모든 파일 즉시 AI 분석 & 자산 분리", type="primary", use_container_width=True, key="btn_run_direct"):
+                    target_model = "mock" if use_mock_flag else settings.default_model
+                    engine = GeminiVisionEngine(
+                        api_key="MOCK" if use_mock_flag else settings.gemini_api_key,
+                        model_name=target_model,
+                        mock_mode=use_mock_flag,
+                    )
+                    verifier = AITextVerifier(
+                        api_key="MOCK" if use_mock_flag else settings.gemini_api_key,
+                        model_name=target_model,
+                        mock_mode=use_mock_flag,
+                    )
+
+                    all_image_paths: List[Path] = []
+                    temp_extract_dir = settings.dataset_input_dir / "uploaded_temp"
+                    temp_extract_dir.mkdir(parents=True, exist_ok=True)
+
+                    with st.spinner("문서 변환 및 지면 분할 중..."):
+                        for ufile in uploaded_files:
+                            dest_path = temp_extract_dir / ufile.name
+                            with open(dest_path, "wb") as f:
+                                f.write(ufile.getbuffer())
+
+                            extracted = import_newspaper_document(dest_path, settings.dataset_input_dir)
+                            all_image_paths.extend(extracted)
+
+                    st.info(f"총 {len(all_image_paths)}개 지면 이미지가 준비되었습니다. AI 분석을 시작합니다.")
+
+                    progress_bar = st.progress(0.0)
+                    status_text = st.empty()
+                    results_table = []
+
+                    for idx, img_path in enumerate(all_image_paths):
+                        status_text.text(f"[{idx+1}/{len(all_image_paths)}] '{img_path.name}' 지면 분석 중...")
+                        try:
+                            raw_img = Image.open(img_path)
+                            proc_img = preprocess_newspaper_page(raw_img) if use_preproc else raw_img
+                            res = engine.analyze_page(proc_img)
+
+                            if up_ai_verify and not use_mock_flag:
+                                status_text.text(f"[{idx+1}/{len(all_image_paths)}] '{img_path.name}' AI 오독 자동 교열 중...")
+                                res, _ = verifier.verify_page_articles(res)
+
+                            date_str = (res.issue_date or "unknown_date").replace(".", "-").replace("/", "-")
+                            p_str = f"p{res.page_num:02d}" if res.page_num else "p01"
+                            out_dir = settings.dataset_output_dir / f"{date_str}_{p_str}"
+
+                            save_info = save_page_assets(
+                                image=proc_img,
+                                page_result=res,
+                                output_dir=out_dir,
+                                padding_ratio=settings.padding_ratio,
+                            )
+
+                            search_engine.index_page_articles(res, out_dir)
+                            db.register_files([img_path])
+                            db.set_task_status(
+                                task_id=img_path.stem,
+                                status="completed",
+                                issue_date=res.issue_date,
+                                page_num=res.page_num,
+                                output_dir=str(out_dir),
+                            )
+
+                            results_table.append({
+                                "파일명": img_path.name,
+                                "발행일": res.issue_date or "-",
+                                "면수": f"{res.page_num}면" if res.page_num else "-",
+                                "기사 수": len(res.articles),
+                                "시각 자산 수": len(res.visual_assets),
+                                "저장 폴더": out_dir.name,
+                            })
+
+                        except Exception as e:
+                            st.error(f"'{img_path.name}' 처리 실패: {e}")
+
+                        progress_bar.progress((idx + 1) / len(all_image_paths))
+
+                    status_text.text("모든 지면 분석 완료!")
+                    st.success(f"총 {len(results_table)}개 지면 처리 및 자산 분리 완료!")
+                    st.dataframe(results_table, use_container_width=True)
+
+            with c_btn2:
+                if st.button("📥 입력 폴더(data/input)에 저장 및 배치 큐 등록", use_container_width=True, key="btn_queue_direct"):
+                    registered_count = 0
                     for ufile in uploaded_files:
-                        dest_path = temp_extract_dir / ufile.name
-                        with open(dest_path, "wb") as f:
+                        dest = settings.dataset_input_dir / ufile.name
+                        with open(dest, "wb") as f:
                             f.write(ufile.getbuffer())
-
-                        extracted = import_newspaper_document(dest_path, settings.dataset_input_dir)
-                        all_image_paths.extend(extracted)
-
-                st.info(f"총 {len(all_image_paths)}개 지면 이미지가 준비되었습니다. AI 분석을 시작합니다.")
-
-                progress_bar = st.progress(0.0)
-                status_text = st.empty()
-                results_table = []
-
-                for idx, img_path in enumerate(all_image_paths):
-                    status_text.text(f"[{idx+1}/{len(all_image_paths)}] '{img_path.name}' 지면 분석 중...")
-                    try:
-                        raw_img = Image.open(img_path)
-                        proc_img = preprocess_newspaper_page(raw_img) if use_preproc else raw_img
-
-                        res = engine.analyze_page(proc_img)
-
-                        date_str = (res.issue_date or "unknown_date").replace(".", "-").replace("/", "-")
-                        p_str = f"p{res.page_num:02d}" if res.page_num else "p01"
-                        out_dir = settings.dataset_output_dir / f"{date_str}_{p_str}"
-
-                        save_info = save_page_assets(
-                            image=proc_img,
-                            page_result=res,
-                            output_dir=out_dir,
-                            padding_ratio=settings.padding_ratio,
-                        )
-
-                        # 검색 색인 추가
-                        search_engine.index_page_articles(res, out_dir)
-
-                        # DB 갱신
-                        db.register_files([img_path])
-                        db.set_task_status(
-                            task_id=img_path.stem,
-                            status="completed",
-                            issue_date=res.issue_date,
-                            page_num=res.page_num,
-                            output_dir=str(out_dir),
-                        )
-
-                        results_table.append({
-                            "파일명": img_path.name,
-                            "발행일": res.issue_date or "-",
-                            "면수": f"{res.page_num}면" if res.page_num else "-",
-                            "기사 수": len(res.articles),
-                            "시각 자산 수": len(res.visual_assets),
-                            "저장 폴더": out_dir.name,
-                        })
-
-                    except Exception as e:
-                        st.error(f"'{img_path.name}' 처리 실패: {e}")
-
-                    progress_bar.progress((idx + 1) / len(all_image_paths))
-
-                status_text.text("모든 지면 분석 완료!")
-                st.success(f"총 {len(results_table)}개 지면 처리 및 자산 분리 완료!")
-                st.dataframe(results_table, use_container_width=True)
-
-        # 액션 2: 큐에만 등록
-        with c_btn2:
-            if st.button("📥 입력 폴더(data/input)에 저장 및 배치 큐 등록", use_container_width=True):
-                registered_count = 0
-                for ufile in uploaded_files:
-                    dest = settings.dataset_input_dir / ufile.name
-                    with open(dest, "wb") as f:
-                        f.write(ufile.getbuffer())
-                    imported = import_newspaper_document(dest, settings.dataset_input_dir)
-                    registered_count += db.register_files(imported)
-                st.success(f"파일들이 저장되었으며, 총 {registered_count}건의 지면이 대기 큐에 등록되었습니다.")
+                        imported = import_newspaper_document(dest, settings.dataset_input_dir)
+                        registered_count += db.register_files(imported)
+                    st.success(f"파일들이 저장되었으며, 총 {registered_count}건의 지면이 대기 큐에 등록되었습니다.")
 
 
 # ---------------------------------------------------------
@@ -326,8 +531,9 @@ with tab_batch:
                 db=db,
                 engine=engine,
                 max_workers=settings.max_concurrent_workers,
+                enable_ai_verification=True,
             )
-            with st.spinner(f"워커 {settings.max_concurrent_workers}개로 {batch_n}건 처리 중..."):
+            with st.spinner(f"워커 {settings.max_concurrent_workers}개로 {batch_n}건 처리 중... (AI 오탈자 자동 교열 적용)"):
                 asyncio.run(orchestrator.run_batch(limit=batch_n))
             st.success("배치 처리가 완료되었습니다!")
             st.rerun()
@@ -357,12 +563,15 @@ with tab_qa:
     st.markdown("#### 시각적 검수 및 데이터 인라인 교정 (Human-in-the-Loop QA)")
 
     all_t = db.get_all_tasks(limit=300)
-    done_t = [t for t in all_t if t.status == "completed" and t.output_dir]
+    done_t = [t for t in all_t if t.status in {"completed", "needs_review"} and t.output_dir]
 
     if not done_t:
         st.info("검수 가능한 완료 작업이 없습니다.")
     else:
-        select_map = {t.task_id: f"[{t.issue_date or '날짜미상'} | {t.page_num or '?'}면] {t.task_id}" for t in done_t}
+        select_map = {
+            t.task_id: f"{'⚠️ [재점검 필요] ' if t.status == 'needs_review' else ''}[{t.issue_date or '날짜미상'} | {t.page_num or '?'}면] {t.task_id}"
+            for t in done_t
+        }
         chosen_id = st.selectbox("검수 대상 지면:", options=list(select_map.keys()), format_func=lambda k: select_map[k])
 
         curr_t = next(t for t in done_t if t.task_id == chosen_id)
@@ -465,7 +674,107 @@ with tab_qa:
                             use_container_width=True,
                         )
 
-                # 시각 자산 갤러리
+                    # -------------------------------------------------------------
+                    # AI 텍스트 검증 및 오탈자/오독 자동 교열 섹션
+                    # -------------------------------------------------------------
+                    st.markdown("---")
+                    st.markdown("##### 🤖 AI 텍스트 검증 및 오독 교열 (Gemini 3.8 Flash)")
+                    
+                    v_col1, v_col2 = st.columns(2)
+                    with v_col1:
+                        if st.button("🔍 현재 기사 AI 오독 검증 실행", use_container_width=True, key=f"btn_qa_verify_{sel_art_idx}"):
+                            with st.spinner("Gemini 3.8 Flash가 문맥과 역사적 고유명사, OCR 활자 오독을 분석 중..."):
+                                try:
+                                    v_engine = AITextVerifier(
+                                        api_key=settings.gemini_api_key,
+                                        model_name=settings.default_model,
+                                    )
+                                    target_art_obj = Article.model_validate(target_art_d)
+                                    ctx = f"{meta_d.get('masthead', '')} {meta_d.get('issue_date', '')} {meta_d.get('page_num', '')}면"
+                                    v_rep = v_engine.verify_article(target_art_obj, page_context=ctx)
+                                    st.session_state[f"qa_verify_rep_{chosen_id}_{target_art_d.get('id')}"] = v_rep
+                                    st.rerun()
+                                except Exception as ve:
+                                    st.error(f"검증 실패: {ve}")
+
+                    with v_col2:
+                        if st.button("⚡ 이 지면 전체 기사 일괄 AI 교열 & 자동 저장", use_container_width=True, key="btn_qa_verify_all"):
+                            with st.spinner("지면의 모든 기사에 대해 AI 오독 교정을 수행 중..."):
+                                try:
+                                    v_engine = AITextVerifier(
+                                        api_key=settings.gemini_api_key,
+                                        model_name=settings.default_model,
+                                    )
+                                    page_obj = PageLayoutResult.model_validate(meta_d)
+                                    up_page_obj, v_summary = v_engine.verify_page_articles(page_obj)
+                                    
+                                    # 저장
+                                    with open(meta_p, "w", encoding="utf-8") as f:
+                                        f.write(up_page_obj.model_dump_json(indent=2))
+                                    save_page_assets(Image.open(curr_t.file_path), up_page_obj, out_dir)
+                                    search_engine.index_page_articles(up_page_obj, out_dir)
+                                    st.success(f"일괄 교열 완료! 총 {v_summary.total_articles}개 기사 중 {v_summary.corrected_articles_count}개 기사에서 {v_summary.total_corrections}건 오독 수정됨.")
+                                    st.rerun()
+                                except Exception as ve:
+                                    st.error(f"일괄 검증 실패: {ve}")
+
+                    # 단일 기사 검증 보고서 렌더링
+                    rep_key = f"qa_verify_rep_{chosen_id}_{target_art_d.get('id')}"
+                    if rep_key in st.session_state:
+                        report: ArticleVerificationReport = st.session_state[rep_key]
+                        if report.has_corrections:
+                            st.markdown(
+                                f"""
+                                <div class="verification-card has-error">
+                                    <div style="font-weight:700; color:#b45309; margin-bottom:6px;">
+                                        ⚠️ AI가 {report.corrections_count}건의 OCR 활자 오독 및 오탈자를 탐지했습니다 (신뢰도: {report.confidence_score*100:.0f}%)
+                                    </div>
+                                """,
+                                unsafe_allow_html=True,
+                            )
+                            for c in report.corrections:
+                                st.markdown(
+                                    f"""
+                                    <div class="verification-diff-row">
+                                        <span class="diff-orig">{c.original_snippet}</span>
+                                        <span class="diff-arrow">➔</span>
+                                        <span class="diff-corr">{c.corrected_snippet}</span>
+                                        <span class="diff-reason">({c.reason})</span>
+                                    </div>
+                                    """,
+                                    unsafe_allow_html=True,
+                                )
+                            st.markdown("</div>", unsafe_allow_html=True)
+
+                            if report.needs_reinspection:
+                                st.warning(f"⚠️ 원문 텍스트 심각한 훼손 의심: {report.reinspection_reason or '재점검 권장'}")
+
+                            if st.button("✨ 위 AI 교정본을 본문에 즉시 적용 & 파일 저장", type="primary", use_container_width=True, key=f"btn_apply_v_{target_art_d.get('id')}"):
+                                target_art_d["headline"] = report.verified_headline
+                                if report.verified_subtitle:
+                                    target_art_d["subtitle"] = report.verified_subtitle
+                                target_art_d["body_text"] = report.verified_body_text
+                                meta_d["articles"][sel_art_idx] = target_art_d
+
+                                with open(meta_p, "w", encoding="utf-8") as f:
+                                    json.dump(meta_d, f, ensure_ascii=False, indent=2)
+
+                                up_page = PageLayoutResult.model_validate(meta_d)
+                                save_page_assets(Image.open(curr_t.file_path), up_page, out_dir)
+                                search_engine.index_page_articles(up_page, out_dir)
+                                del st.session_state[rep_key]
+                                st.success("교정본이 성공적으로 적용되어 저장 및 검색 색인에 반영되었습니다!")
+                                st.rerun()
+                        else:
+                            st.markdown(
+                                f"""
+                                <div class="verification-card">
+                                    <span class="shadcn-badge badge-success">✓ 오독/오탈자 없음</span>
+                                    <span>해당 기사의 본문 및 제목이 문맥상 자연스럽고 결함이 없습니다. (신뢰도: {report.confidence_score*100:.0f}%)</span>
+                                </div>
+                                """,
+                                unsafe_allow_html=True,
+                            )
                 if v_assets:
                     st.markdown("---")
                     st.markdown("##### 🎨 분리된 시각 자산 (사진 / 비정형 누끼 PNG)")

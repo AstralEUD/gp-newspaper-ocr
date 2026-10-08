@@ -26,6 +26,7 @@ class BatchOrchestrator:
         max_workers: Optional[int] = None,
         padding_ratio: Optional[float] = None,
         max_retries: Optional[int] = None,
+        enable_ai_verification: bool = True,
         log_callback: Optional[Callable[[str], None]] = None,
     ):
         self.db = db
@@ -33,6 +34,7 @@ class BatchOrchestrator:
         self.max_workers = max_workers or settings.max_concurrent_workers
         self.padding_ratio = padding_ratio if padding_ratio is not None else settings.padding_ratio
         self.max_retries = max_retries or settings.max_retries
+        self.enable_ai_verification = enable_ai_verification
         self.log_callback = log_callback
 
         self._is_running = False
@@ -81,11 +83,41 @@ class BatchOrchestrator:
 
                 attempt += 1
                 try:
-                    # 1. 이미지 로드
-                    image = Image.open(file_path)
+                    # 1. 이미지 로드 (PDF 및 일반 이미지 지원)
+                    if file_path.suffix.lower() == ".pdf":
+                        import pypdfium2 as pdfium
+                        doc = pdfium.PdfDocument(str(file_path))
+                        image = doc[0].render(scale=3.0).to_pil()
+                    else:
+                        image = Image.open(file_path)
 
                     # 2. Gemini VLM 호출
                     page_result = await self.engine.analyze_page_async(image)
+
+                    # 2-1. AI 사후 검증 및 오탈자/오독 자동 교열
+                    needs_reinspection = False
+                    reinspection_reason = None
+                    if self.enable_ai_verification and not self.engine.mock_mode:
+                        try:
+                            from gp_newspaper_ocr.engine.verifier import AITextVerifier
+                            verifier = AITextVerifier(
+                                api_key=self.engine.api_key,
+                                model_name=self.engine.model_name,
+                            )
+                            self.log(f"[{task.task_id}] AI 텍스트 검증 및 오독 교정 중...")
+                            page_result, summary = await verifier.verify_page_articles_async(page_result)
+                            if summary.total_corrections > 0:
+                                self.log(
+                                    f"[{task.task_id}] AI 교열 완료: {summary.corrected_articles_count}개 기사에서 "
+                                    f"{summary.total_corrections}건의 OCR 오독 자동 수정됨."
+                                )
+                            for rep in summary.articles_reports:
+                                if rep.needs_reinspection:
+                                    needs_reinspection = True
+                                    reinspection_reason = rep.reinspection_reason or "원문 훼손 의심"
+                                    break
+                        except Exception as v_err:
+                            self.log(f"[{task.task_id}] AI 검증 경고 (원문 유지): {v_err}")
 
                     # 3. 산출물 디렉토리 결정
                     folder_name = task.task_id
@@ -104,13 +136,15 @@ class BatchOrchestrator:
                         padding_ratio=self.padding_ratio,
                     )
 
-                    # 5. DB 상태 완료 업데이트
+                    # 5. DB 상태 완료 업데이트 (재점검 필요 시 needs_review)
+                    final_status = "needs_review" if needs_reinspection else "completed"
                     self.db.set_task_status(
                         task.task_id,
-                        status="completed",
+                        status=final_status,
                         issue_date=page_result.issue_date,
                         page_num=page_result.page_num,
                         output_dir=str(out_dir),
+                        error_message=reinspection_reason if needs_reinspection else None,
                     )
 
                     # 6. FTS5 전문 검색 인덱스 자동 갱신
