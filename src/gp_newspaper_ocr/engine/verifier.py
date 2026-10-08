@@ -69,8 +69,37 @@ VERIFIER_SYSTEM_PROMPT = """당신은 대한민국 과거 대학신문(1980년�
 """
 
 
+import logging
+import time
+
+logger = logging.getLogger(__name__)
+
+
+def is_transient_api_error(exc: Exception) -> bool:
+    """503, 429, 500, Deadline expired 등 일시적인 네트워크/API 과부하 오류인지 확인합니다."""
+    msg = str(exc).lower()
+    transient_indicators = [
+        "503",
+        "deadline expired",
+        "unavailable",
+        "resource_exhausted",
+        "rate limit",
+        "429",
+        "500",
+        "502",
+        "504",
+        "connection reset",
+        "timed out",
+        "timeout",
+    ]
+    return any(ind in msg for ind in transient_indicators)
+
+
 class AITextVerifier:
     """Gemini 3.8 Flash를 활용한 고정밀 신문 OCR 텍스트 검증 및 교열 엔진."""
+
+    # 텍스트 검증용 HTTP 타임아웃 (120초)
+    DEFAULT_TIMEOUT_MS = 120000
 
     def __init__(
         self,
@@ -87,13 +116,15 @@ class AITextVerifier:
         if self.mock_mode or not self.api_key:
             self.client = None
         else:
-            self.client = genai.Client(api_key=self.api_key)
+            http_options = types.HttpOptions(timeout=self.DEFAULT_TIMEOUT_MS)
+            self.client = genai.Client(api_key=self.api_key, http_options=http_options)
 
     def _ensure_client(self) -> genai.Client:
         if self.client is None:
             if not self.api_key:
                 raise ValueError("Gemini API 키가 설정되지 않았습니다.")
-            self.client = genai.Client(api_key=self.api_key)
+            http_options = types.HttpOptions(timeout=self.DEFAULT_TIMEOUT_MS)
+            self.client = genai.Client(api_key=self.api_key, http_options=http_options)
         return self.client
 
     def _clean_json_text(self, text: str) -> str:
@@ -189,11 +220,26 @@ class AITextVerifier:
             temperature=0.1,
         )
 
-        response = client.models.generate_content(
-            model=self.model_name,
-            contents=[user_content],
-            config=config,
-        )
+        response = None
+        delay = 2.0
+        for attempt in range(1, 4):
+            try:
+                response = client.models.generate_content(
+                    model=self.model_name,
+                    contents=[user_content],
+                    config=config,
+                )
+                break
+            except Exception as e:
+                if attempt < 3 and is_transient_api_error(e):
+                    logger.warning(
+                        f"[AITextVerifier] 기사 검증 호출 일시적 오류({e}). {delay:.1f}초 후 재시도 ({attempt}/3)..."
+                    )
+                    time.sleep(delay)
+                    delay *= 2.0
+                else:
+                    logger.error(f"[AITextVerifier] 기사 검증 실패: {e}")
+                    raise
 
         if hasattr(response, "usage_metadata") and response.usage_metadata:
             self.last_usage = {
@@ -249,11 +295,26 @@ class AITextVerifier:
             temperature=0.1,
         )
 
-        response = await client.aio.models.generate_content(
-            model=self.model_name,
-            contents=[user_content],
-            config=config,
-        )
+        response = None
+        delay = 2.0
+        for attempt in range(1, 4):
+            try:
+                response = await client.aio.models.generate_content(
+                    model=self.model_name,
+                    contents=[user_content],
+                    config=config,
+                )
+                break
+            except Exception as e:
+                if attempt < 3 and is_transient_api_error(e):
+                    logger.warning(
+                        f"[AITextVerifier] 기사 비동기 검증 일시적 오류({e}). {delay:.1f}초 후 재시도 ({attempt}/3)..."
+                    )
+                    await asyncio.sleep(delay)
+                    delay *= 2.0
+                else:
+                    logger.error(f"[AITextVerifier] 기사 비동기 검증 실패: {e}")
+                    raise
 
         if hasattr(response, "usage_metadata") and response.usage_metadata:
             self.last_usage = {

@@ -24,8 +24,39 @@ from gp_newspaper_ocr.models.schemas import (
 from gp_newspaper_ocr.engine.prompts import SYSTEM_INSTRUCTION, USER_PROMPT_TEMPLATE
 
 
+import logging
+import time
+
+logger = logging.getLogger(__name__)
+
+
+def is_transient_api_error(exc: Exception) -> bool:
+    """503, 429, 500, Deadline expired 등 일시적인 네트워크/API 과부하 오류인지 확인합니다."""
+    msg = str(exc).lower()
+    transient_indicators = [
+        "503",
+        "deadline expired",
+        "unavailable",
+        "resource_exhausted",
+        "rate limit",
+        "429",
+        "500",
+        "502",
+        "504",
+        "connection reset",
+        "timed out",
+        "timeout",
+    ]
+    return any(ind in msg for ind in transient_indicators)
+
+
 class GeminiVisionEngine:
     """Gemini VLM을 호출하여 신문 지면 레이아웃 분석 및 구조화 데이터를 추출하는 엔진."""
+
+    # 고밀도 신문 이미지 분석을 고려한 HTTP 타임아웃 (180초 = 180,000ms)
+    DEFAULT_TIMEOUT_MS = 180000
+    # API 전송 시 안정적인 처리를 위한 최대 해상도 상한 (가로/세로 최대 3200px)
+    MAX_IMAGE_DIMENSION = 3200
 
     def __init__(
         self,
@@ -40,23 +71,42 @@ class GeminiVisionEngine:
         if self.mock_mode or not self.api_key:
             self.client = None
         else:
-            self.client = genai.Client(api_key=self.api_key)
+            http_options = types.HttpOptions(timeout=self.DEFAULT_TIMEOUT_MS)
+            self.client = genai.Client(api_key=self.api_key, http_options=http_options)
 
     def _ensure_client(self) -> genai.Client:
         if self.client is None:
             if not self.api_key:
                 raise ValueError("Gemini API 키가 설정되지 않았습니다. .env 파일이나 대시보드에서 API 키를 입력해주세요.")
-            self.client = genai.Client(api_key=self.api_key)
+            http_options = types.HttpOptions(timeout=self.DEFAULT_TIMEOUT_MS)
+            self.client = genai.Client(api_key=self.api_key, http_options=http_options)
         return self.client
 
     def _load_image(self, image_input: Union[Image.Image, Path, str]) -> Image.Image:
-        """입력된 경로 또는 이미지를 PIL Image 객체로 통일합니다."""
+        """입력된 경로 또는 이미지를 PIL Image(RGB)로 통일하고, 초고해상도인 경우 최적 크기로 조정합니다."""
         if isinstance(image_input, (str, Path)):
-            return Image.open(image_input)
+            img = Image.open(image_input)
         elif isinstance(image_input, Image.Image):
-            return image_input
+            img = image_input
         else:
             raise TypeError(f"지원하지 않는 이미지 입력 타입: {type(image_input)}")
+
+        # CMYK 또는 RGBA 모드를 RGB로 정규화
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+
+        # 최대 변 길이가 MAX_IMAGE_DIMENSION을 초과할 경우 비율 유지 축소
+        max_dim = max(img.width, img.height)
+        if max_dim > self.MAX_IMAGE_DIMENSION:
+            scale = self.MAX_IMAGE_DIMENSION / max_dim
+            new_w = int(img.width * scale)
+            new_h = int(img.height * scale)
+            logger.info(
+                f"[GeminiVisionEngine] 이미지 최적화 축소: {img.width}x{img.height} -> {new_w}x{new_h}"
+            )
+            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+        return img
 
     def _clean_json_text(self, text: str) -> str:
         """응답 텍스트에서 마크다운 코드 블록(```json ... ```)을 제거합니다."""
@@ -169,9 +219,11 @@ class GeminiVisionEngine:
         image_input: Union[Image.Image, Path, str],
         custom_prompt: Optional[str] = None,
         system_instruction: Optional[str] = None,
+        max_retries: int = 3,
     ) -> PageLayoutResult:
         """
         신문 지면 이미지를 분석하여 PageLayoutResult 구조화 객체로 반환합니다.
+        일시적 503 / 429 / Deadline Expired 에러 발생 시 지수 백오프로 자동 재시도합니다.
         """
         if self.mock_mode:
             return self._create_mock_result(image_input)
@@ -189,11 +241,26 @@ class GeminiVisionEngine:
             temperature=0.1,  # 레이아웃 분석 및 좌표 추출 정확도를 위한 낮은 온도
         )
 
-        response = client.models.generate_content(
-            model=self.model_name,
-            contents=[image, user_prompt],
-            config=config,
-        )
+        response = None
+        delay = 2.0
+        for attempt in range(1, max_retries + 1):
+            try:
+                response = client.models.generate_content(
+                    model=self.model_name,
+                    contents=[image, user_prompt],
+                    config=config,
+                )
+                break
+            except Exception as e:
+                if attempt < max_retries and is_transient_api_error(e):
+                    logger.warning(
+                        f"[GeminiVisionEngine] Gemini 호출 일시적 오류({e}). {delay:.1f}초 후 재시도 ({attempt}/{max_retries})..."
+                    )
+                    time.sleep(delay)
+                    delay *= 2.0
+                else:
+                    logger.error(f"[GeminiVisionEngine] Gemini 분석 호출 실패: {e}")
+                    raise
 
         if hasattr(response, "usage_metadata") and response.usage_metadata:
             self.last_usage = {
@@ -223,9 +290,11 @@ class GeminiVisionEngine:
         image_input: Union[Image.Image, Path, str],
         custom_prompt: Optional[str] = None,
         system_instruction: Optional[str] = None,
+        max_retries: int = 3,
     ) -> PageLayoutResult:
         """
         비동기 방식으로 지면 이미지를 분석합니다 (배치 오케스트레이터 연동용).
+        일시적 503 / 429 / Deadline Expired 에러 발생 시 비동기 지수 백오프로 재시도합니다.
         """
         if self.mock_mode:
             await asyncio.sleep(0.3)  # 비동기 지연 시뮬레이션
@@ -245,11 +314,26 @@ class GeminiVisionEngine:
             temperature=0.1,
         )
 
-        response = await client.aio.models.generate_content(
-            model=self.model_name,
-            contents=[image, user_prompt],
-            config=config,
-        )
+        response = None
+        delay = 2.0
+        for attempt in range(1, max_retries + 1):
+            try:
+                response = await client.aio.models.generate_content(
+                    model=self.model_name,
+                    contents=[image, user_prompt],
+                    config=config,
+                )
+                break
+            except Exception as e:
+                if attempt < max_retries and is_transient_api_error(e):
+                    logger.warning(
+                        f"[GeminiVisionEngine] Gemini 비동기 호출 일시적 오류({e}). {delay:.1f}초 후 재시도 ({attempt}/{max_retries})..."
+                    )
+                    await asyncio.sleep(delay)
+                    delay *= 2.0
+                else:
+                    logger.error(f"[GeminiVisionEngine] Gemini 비동기 분석 호출 실패: {e}")
+                    raise
 
         if hasattr(response, "usage_metadata") and response.usage_metadata:
             self.last_usage = {
