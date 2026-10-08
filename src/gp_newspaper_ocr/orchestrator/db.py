@@ -368,6 +368,30 @@ class CheckpointDatabase:
             conn.commit()
             return cursor.rowcount
 
+    def purge_all_tasks(self, status: Optional[str] = None) -> int:
+        """데이터베이스의 작업들을 초기화/삭제합니다. status가 None이면 전체 초기화."""
+        with self._get_connection() as conn:
+            if status:
+                cursor = conn.execute("DELETE FROM page_tasks WHERE status = ?", (status,))
+            else:
+                cursor = conn.execute("DELETE FROM page_tasks")
+            conn.commit()
+            return cursor.rowcount
+
+    def update_tasks_status(self, task_ids: List[str], target_status: str) -> int:
+        """선택된 작업들의 상태를 일괄 변경합니다 (예: pending, completed, needs_review 등)."""
+        if not task_ids:
+            return 0
+        placeholders = ",".join("?" for _ in task_ids)
+        now = _now()
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                f"UPDATE page_tasks SET status = ?, updated_at = ? WHERE task_id IN ({placeholders})",
+                (target_status, now, *task_ids),
+            )
+            conn.commit()
+            return cursor.rowcount
+
     def deduplicate_tasks(self) -> Dict[str, int]:
         """
         작업 큐(page_tasks) 내의 중복 작업을 자동으로 탐지하고 정리합니다.

@@ -47,17 +47,16 @@ SHADCN_CSS = """
 /* =============================================================================
    1. 글로벌 타이포그래피 & 캔버스 렌더링
    ============================================================================= */
-html, body, [class*="css"], [class*="st-"] {
+html, body, p, h1, h2, h3, h4, h5, h6, label, span:not([data-testid="stIconMaterial"]):not([class*="material"]) {
     font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, system-ui, Roboto, "Helvetica Neue", "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
     -webkit-font-smoothing: antialiased !important;
     -moz-osx-font-smoothing: grayscale !important;
-    color: var(--text-primary);
     letter-spacing: -0.015em;
     word-break: keep-all;
     overflow-wrap: break-word;
 }
 
-/* Material Symbols 아이콘 폰트 강제 보존 (글자 깨짐 및 ligature 겹침 방지) */
+/* Material Symbols 아이콘 폰트 강제 보존 (글자 깨짐 및 ligature 겹침 원천 방지) */
 [data-testid="stIconMaterial"], 
 span[data-testid="stIconMaterial"],
 i[class*="material"], 
@@ -92,7 +91,7 @@ section[data-testid="stSidebar"] > div {
    2. 버튼 시스템 (Button Specs - DESIGN.md Section 4.1)
    ============================================================================= */
 /* Primary CTA Button (Deep Blue #2563EB) */
-button[kind="primary"], .stButton > button[kind="primary"] {
+.stButton > button[kind="primary"] {
     background-color: var(--primary-blue) !important;
     border: 1px solid var(--primary-blue) !important;
     color: #ffffff !important;
@@ -104,17 +103,17 @@ button[kind="primary"], .stButton > button[kind="primary"] {
     transition: all 0.15s ease !important;
     outline: none !important;
 }
-button[kind="primary"]:hover, .stButton > button[kind="primary"]:hover {
+.stButton > button[kind="primary"]:hover {
     background-color: var(--primary-blue-hover) !important;
     border-color: var(--primary-blue-hover) !important;
     box-shadow: 0 4px 6px -1px rgba(37, 99, 235, 0.2) !important;
 }
-button[kind="primary"]:active, .stButton > button[kind="primary"]:active {
+.stButton > button[kind="primary"]:active {
     transform: scale(0.98) !important;
 }
 
-/* Secondary / Outline Button (Subtle Sky Hover) */
-button[kind="secondary"], .stButton > button[kind="secondary"], button:not([kind]) {
+/* Secondary / Outline Button (Subtle Sky Hover) - .stButton으로 한정하여 상단 시스템 메뉴 파괴 방지 */
+.stButton > button[kind="secondary"], .stButton > button:not([kind="primary"]) {
     background-color: #ffffff !important;
     border: 1px solid var(--border-default) !important;
     color: var(--text-primary) !important;
@@ -126,17 +125,17 @@ button[kind="secondary"], .stButton > button[kind="secondary"], button:not([kind
     transition: all 0.15s ease !important;
     outline: none !important;
 }
-button[kind="secondary"]:hover, .stButton > button[kind="secondary"]:hover, button:not([kind]):hover {
+.stButton > button[kind="secondary"]:hover, .stButton > button:not([kind="primary"]):hover {
     border-color: var(--sky-border) !important;
     background-color: var(--sky-subdued) !important;
     color: var(--primary-blue-hover) !important;
 }
-button[kind="secondary"]:active, .stButton > button[kind="secondary"]:active, button:not([kind]):active {
+.stButton > button[kind="secondary"]:active, .stButton > button:not([kind="primary"]):active {
     transform: scale(0.98) !important;
 }
 
 /* 포커스 링 */
-button:focus-visible, input:focus-visible, textarea:focus-visible {
+.stButton > button:focus-visible, input:focus-visible, textarea:focus-visible {
     box-shadow: 0 0 0 3px var(--focus-ring) !important;
     outline: none !important;
 }

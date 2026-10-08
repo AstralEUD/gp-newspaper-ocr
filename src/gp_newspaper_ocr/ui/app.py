@@ -386,13 +386,14 @@ st.markdown(
 )
 
 # -----------------------------------------------------------------------------
-# 5. 직관적인 4대 워크플로우 탭 구성 (수집 ➔ 실행 ➔ 검수 ➔ 배포)
+# 5. 직관적인 5대 워크플로우 탭 구성 (수집 ➔ 실행 ➔ 검수 ➔ 배포 ➔ 관리)
 # -----------------------------------------------------------------------------
-tab_ingest, tab_batch, tab_qa, tab_dist = st.tabs([
+tab_ingest, tab_batch, tab_qa, tab_dist, tab_manage = st.tabs([
     "📥 지면 수집 · 자동 감지",
     "⚡ AI 배치 분석 · 모니터",
     "🔎 AI 교열 · 10배 정밀 검수",
     "🌐 전문 검색 · CMS 배포",
+    "🛠️ 데이터 관리 · 초기화",
 ])
 
 
@@ -1398,3 +1399,183 @@ with tab_dist:
                 st.rerun()
             else:
                 st.info("지면 간 연결(continuation) 설정이 포함된 기사 쌍이 없습니다.")
+
+
+# =============================================================================
+# TAB 5: 데이터 관리 및 상태 변경/초기화 (Data Management & Reset)
+# =============================================================================
+with tab_manage:
+    st.markdown("#### 🛠️ 아카이브 데이터 관리 · 상태 임의 변경 및 초기화")
+    st.markdown(
+        '<div class="workflow-nav-desc">'
+        '데이터베이스의 개별 또는 전체 작업에 대해 상태(대기, 완료, 검수필요 등)를 임의로 변경하거나, '
+        '실패/중단 작업을 안전하게 초기화하고 산출물 또는 큐 레코드를 영구 삭제할 수 있습니다.'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    manage_sub1, manage_sub2, manage_sub3 = st.tabs([
+        "✏️ 개별 작업 임의 편집 · 상태 변경",
+        "🔄 배치 상태 일괄 재설정",
+        "🗑️ 선택 삭제 및 전체 데이터베이스 초기화",
+    ])
+
+    # 서브탭 1: 개별 작업 조회 및 상태/메타데이터 임의 수정
+    with manage_sub1:
+        st.markdown("##### ✏️ 개별 지면 작업 상태 및 메타데이터 임의 변경")
+        all_manage_tasks = db.get_all_tasks(limit=300)
+        if not all_manage_tasks:
+            st.info("데이터베이스에 등록된 작업이 없습니다.")
+        else:
+            task_options = {
+                t.task_id: f"[{t.status}] {t.task_id} ({t.issue_date or '날짜미상'}, {t.page_num or '?'}면)"
+                for t in all_manage_tasks
+            }
+            sel_manage_id = st.selectbox(
+                "편집할 대상 작업 선택:",
+                options=list(task_options.keys()),
+                format_func=lambda k: task_options[k],
+                key="manage_sel_task_id",
+            )
+            target_t = next(t for t in all_manage_tasks if t.task_id == sel_manage_id)
+
+            with st.form("form_edit_single_task"):
+                m_c1, m_c2 = st.columns(2)
+                with m_c1:
+                    new_status = st.selectbox(
+                        "작업 상태 (Status) 변경",
+                        options=["pending", "completed", "needs_review", "failed", "processing"],
+                        index=["pending", "completed", "needs_review", "failed", "processing"].index(target_t.status)
+                        if target_t.status in ["pending", "completed", "needs_review", "failed", "processing"] else 0,
+                        help="작업의 상태를 강제로 원하는 상태로 전환합니다.",
+                    )
+                    new_issue_date = st.text_input("신문 발행일자 (YYYY-MM-DD)", value=target_t.issue_date or "")
+                    new_page_num = st.number_input("지면 번호 (Page No.)", min_value=1, max_value=64, value=target_t.page_num or 1)
+
+                with m_c2:
+                    new_notes = st.text_area("검수 메모 / 오류 사유 (Review Notes / Error)", value=target_t.error_message or target_t.review_notes or "")
+                    new_out_dir = st.text_input("산출물 디렉토리 경로 (Output Dir)", value=target_t.output_dir or "")
+
+                st.caption(f"원본 파일 경로: `{target_t.file_path}` | 최종 갱신(KST): `{format_to_kst(target_t.updated_at)}`")
+
+                save_edit_btn = st.form_submit_button("💾 변경사항 DB에 즉시 적용하기", type="primary", use_container_width=True)
+                if save_edit_btn:
+                    db.set_task_status(
+                        task_id=target_t.task_id,
+                        status=new_status,
+                        issue_date=new_issue_date.strip() if new_issue_date.strip() else None,
+                        page_num=int(new_page_num),
+                        output_dir=new_out_dir.strip() if new_out_dir.strip() else None,
+                        error_message=new_notes.strip() if (new_notes.strip() and new_status == "failed") else None,
+                        review_notes=new_notes.strip() if (new_notes.strip() and new_status != "failed") else None,
+                        clear_error=(new_status != "failed"),
+                    )
+                    st.success(f"작업 '{target_t.task_id}'의 정보가 성공적으로 변경되었어요!")
+                    st.rerun()
+
+            # 단일 작업 삭제
+            st.markdown("---")
+            del_c1, del_c2 = st.columns([3, 1])
+            with del_c1:
+                st.caption(f"이 작업(`{target_t.task_id}`)을 큐 데이터베이스에서 안전하게 제거합니다.")
+            with del_c2:
+                if st.button("🗑️ 이 작업 DB에서 삭제", key=f"btn_del_single_{target_t.task_id}", use_container_width=True):
+                    db.remove_tasks([target_t.task_id])
+                    st.success(f"작업 '{target_t.task_id}'가 삭제되었어요.")
+                    st.rerun()
+
+    # 서브탭 2: 배치 상태 일괄 재설정
+    with manage_sub2:
+        st.markdown("##### 🔄 작업 상태 일괄 재설정 및 복구")
+        st.caption("비정상 종료나 오류로 인해 상태가 꼬인 작업들을 원클릭으로 일괄 재조정합니다.")
+
+        r_col1, r_col2 = st.columns(2)
+
+        with r_col1:
+            st.markdown('<div class="shadcn-card">', unsafe_allow_html=True)
+            st.markdown("**1. 멈춘 작업(processing) 복구**")
+            st.caption("프로그램 강제 종료 등으로 인해 '처리 중(processing)' 상태로 멈춘 작업을 '대기(pending)' 상태로 되돌립니다.")
+            if st.button("⚡ 처리 중(processing) 멈춤 작업 대기 복구", use_container_width=True, key="btn_reset_stuck_m"):
+                cnt = db.reset_stuck_processing()
+                st.success(f"총 {cnt}건의 멈춘 작업이 대기 상태로 복구되었어요.")
+                st.rerun()
+            st.markdown('</div>', unsafe_allow_html=True)
+
+        with r_col2:
+            st.markdown('<div class="shadcn-card">', unsafe_allow_html=True)
+            st.markdown("**2. 실패 작업(failed) 일괄 재시도 설정**")
+            st.caption("API 일시 오류 등으로 실패(failed) 처리된 모든 작업을 대기(pending) 상태로 재등록합니다.")
+            if st.button("🔄 실패(failed) 작업 전체 대기 재등록", use_container_width=True, key="btn_reset_failed_m"):
+                cnt = db.reset_failed_tasks()
+                st.success(f"총 {cnt}건의 실패 작업이 대기 상태로 재등록되었어요.")
+                st.rerun()
+            st.markdown('</div>', unsafe_allow_html=True)
+
+        st.markdown("---")
+        st.markdown("##### 🔀 조건별 일괄 상태 변경")
+        with st.form("form_bulk_status_change"):
+            b_c1, b_c2 = st.columns(2)
+            with b_c1:
+                from_status = st.selectbox("변경 전 대상 상태 (From)", options=["failed", "needs_review", "pending", "completed"])
+            with b_c2:
+                to_status = st.selectbox("변경 후 목표 상태 (To)", options=["pending", "completed", "needs_review", "failed"])
+
+            bulk_submit = st.form_submit_button("일괄 상태 변경 실행", use_container_width=True)
+            if bulk_submit:
+                target_records = db.get_tasks_by_status([from_status], limit=1000)
+                if not target_records:
+                    st.info(f"'{from_status}' 상태의 작업이 존재하지 않습니다.")
+                else:
+                    t_ids = [t.task_id for t in target_records]
+                    up_cnt = db.update_tasks_status(t_ids, to_status)
+                    st.success(f"총 {up_cnt}건의 작업이 '{from_status}' ➔ '{to_status}'로 일괄 변경되었어요!")
+                    st.rerun()
+
+    # 서브탭 3: 선택 삭제 및 전체 데이터베이스 초기화
+    with manage_sub3:
+        st.markdown("##### 🗑️ 큐 및 데이터베이스 초기화 (위험 영역)")
+        st.markdown(
+            """
+            <div class="info-callout" style="border-color:#fca5a5; background-color:#fef2f2;">
+                <div style="font-size:18px; color:#ef4444;">⚠️</div>
+                <div class="info-callout-text" style="color:#991b1b;">
+                    <strong>주의:</strong> 초기화 작업은 되돌릴 수 없습니다. 원본 이미지 파일(`data/input`)은 보존되지만, 
+                    데이터베이스의 지면 등록 기록 및 처리 진행 상태가 초기화됩니다.
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        d_c1, d_c2 = st.columns(2)
+
+        with d_c1:
+            st.markdown('<div class="shadcn-card">', unsafe_allow_html=True)
+            st.markdown("**1. 대기 큐(pending)만 비우기**")
+            st.caption("아직 처리되지 않은 대기(pending) 지면 등록 기록만 제거합니다.")
+            if st.button("🧹 대기(pending) 큐만 초기화", use_container_width=True, key="btn_purge_pending"):
+                del_cnt = db.purge_all_tasks(status="pending")
+                get_cached_scan(settings.dataset_input_dir, force_refresh=True)
+                st.success(f"대기 큐 {del_cnt}건이 안전하게 삭제되었어요.")
+                st.rerun()
+            st.markdown('</div>', unsafe_allow_html=True)
+
+        with d_c2:
+            st.markdown('<div class="shadcn-card">', unsafe_allow_html=True)
+            st.markdown("**2. 실패(failed) 작업 기록만 비우기**")
+            st.caption("실패했던 작업 기록만 큐에서 깨끗하게 제거합니다.")
+            if st.button("🧹 실패(failed) 작업만 삭제", use_container_width=True, key="btn_purge_failed"):
+                del_cnt = db.purge_all_tasks(status="failed")
+                st.success(f"실패 작업 {del_cnt}건이 삭제되었어요.")
+                st.rerun()
+            st.markdown('</div>', unsafe_allow_html=True)
+
+        st.markdown("---")
+        st.markdown("##### 🚨 전체 데이터베이스 완전 초기화 (Factory Reset)")
+        reset_confirm = st.checkbox("위험을 이해했으며, 데이터베이스의 모든 작업 레코드를 완전히 초기화합니다.", value=False, key="chk_confirm_full_reset")
+        if st.button("💥 전체 DB 완전 초기화 실행", type="primary", disabled=not reset_confirm, use_container_width=True, key="btn_full_db_reset"):
+            tot_purged = db.purge_all_tasks(status=None)
+            get_cached_scan(settings.dataset_input_dir, force_refresh=True)
+            st.success(f"데이터베이스가 완전 초기화되었습니다! (총 {tot_purged}건 삭제됨)")
+            st.rerun()
+
