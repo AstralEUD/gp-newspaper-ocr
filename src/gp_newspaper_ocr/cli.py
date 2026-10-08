@@ -19,6 +19,16 @@ from gp_newspaper_ocr.exporter.catalog import generate_archive_catalog
 from gp_newspaper_ocr.search.search_engine import ArticleSearchEngine
 
 
+if sys.platform == "win32":
+    try:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
+        if hasattr(sys.stderr, "reconfigure"):
+            sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Newspaper OCR & Multimodal Asset Extraction Pipeline CLI"
@@ -43,7 +53,7 @@ def main():
     subparsers.add_parser("reset-failed", help="실패한 작업 대기 상태로 재설정")
 
     # merge-stories 명령어
-    subparsers.add_parser("merge-stories", help="지면 간 연결 기사(1면 ➔ 3면 등) 자동 검색 및 병합")
+    subparsers.add_parser("merge-stories", help="지면 간 연결 기사(1면 -> 3면 등) 자동 검색 및 병합")
 
     # zip-all 명령어
     subparsers.add_parser("zip-all", help="모든 산출물 지면 폴더를 ZIP 파일로 일괄 압축")
@@ -92,7 +102,7 @@ def main():
         merged_list = find_and_merge_continued_articles(settings.dataset_output_dir)
         print(f"[완료] 총 {len(merged_list)}건의 지면 간 연계 기사가 병합되었습니다.")
         for item in merged_list:
-            print(f" - [{item['from_page']}면 ➔ {item['to_page']}면] {item['headline']} -> {item['file_path']}")
+            print(f" - [{item['from_page']}면 -> {item['to_page']}면] {item['headline']} -> {item['file_path']}")
 
     elif args.command == "zip-all":
         subdirs = [p for p in settings.dataset_output_dir.glob("*") if p.is_dir() and p.name != "merged_stories"]
