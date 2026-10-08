@@ -157,7 +157,10 @@ def denormalize_box(
     padding_ratio: float = 0.0,
 ) -> Tuple[int, int, int, int]:
     """0~1000 정규화된 박스 좌표를 이미지 픽셀 좌표 (left, top, right, bottom)로 변환합니다."""
-    ymin, xmin, ymax, xmax = box.ymin, box.xmin, box.ymax, box.xmax
+    ymin = min(box.ymin, box.ymax)
+    ymax = max(box.ymin, box.ymax)
+    xmin = min(box.xmin, box.xmax)
+    xmax = max(box.xmin, box.xmax)
 
     left = (xmin / 1000.0) * img_width
     top = (ymin / 1000.0) * img_height
@@ -382,20 +385,23 @@ def save_page_assets(
             safe_type = sanitize_filename(asset.asset_type)
             unique_name = f"{global_prefix}_{asset.id}_{safe_type}"
 
-            if asset.shape_type == "irregular" and asset.polygon:
-                cropped = crop_polygon_rgba(image, asset.polygon, padding_ratio=padding_ratio)
+            cropped = None
+            if asset.shape_type == "irregular" and asset.polygon and len(asset.polygon) >= 3:
+                try:
+                    cropped = crop_polygon_rgba(image, asset.polygon, padding_ratio=padding_ratio)
+                    # 전역 고유 파일명, 표준 파일명, 루트 호환 파일명 저장
+                    global_img_path = visual_dir / f"{unique_name}.png"
+                    sub_img_path = visual_dir / f"{asset.id}_{safe_type}.png"
+                    root_img_path = output_dir / f"{asset.id}.png"
 
-                # 전역 고유 파일명, 표준 파일명, 루트 호환 파일명 저장
-                global_img_path = visual_dir / f"{unique_name}.png"
-                sub_img_path = visual_dir / f"{asset.id}_{safe_type}.png"
-                root_img_path = output_dir / f"{asset.id}.png"
+                    cropped.save(global_img_path, format="PNG")
+                    cropped.save(sub_img_path, format="PNG")
+                    cropped.save(root_img_path, format="PNG")
+                    saved_files.extend([global_img_path.name, sub_img_path.name, root_img_path.name])
+                except Exception:
+                    cropped = None
 
-                cropped.save(global_img_path, format="PNG")
-                cropped.save(sub_img_path, format="PNG")
-                cropped.save(root_img_path, format="PNG")
-                saved_files.extend([global_img_path.name, sub_img_path.name, root_img_path.name])
-
-            elif asset.box:
+            if cropped is None and asset.box:
                 cropped = crop_rectangle(image, asset.box, padding_ratio=padding_ratio)
 
                 global_img_path = visual_dir / f"{unique_name}.jpg"

@@ -23,6 +23,13 @@ def test_box_and_point():
     assert box_from_list.ymin == 50
     assert box_from_list.xmax == 300
 
+    # 역전된 좌표 자동 정렬 테스트
+    inverted_box = Box(ymin=500, xmin=600, ymax=100, xmax=200)
+    assert inverted_box.ymin == 100
+    assert inverted_box.ymax == 500
+    assert inverted_box.xmin == 200
+    assert inverted_box.xmax == 600
+
 
 def test_article_with_l_shape_segments():
     # L자형 기사: 2개의 세그먼트로 구성

@@ -24,6 +24,15 @@ class Box(BaseModel):
             raise ValueError(f"Box는 [ymin, xmin, ymax, xmax] 4개 좌표가 필요합니다. 입력: {coords}")
         return cls(ymin=float(coords[0]), xmin=float(coords[1]), ymax=float(coords[2]), xmax=float(coords[3]))
 
+    @model_validator(mode="after")
+    def sort_coordinates(self) -> Box:
+        """좌표 역전(ymin > ymax 또는 xmin > xmax) 발생 시 자동 교정"""
+        if self.ymin > self.ymax:
+            self.ymin, self.ymax = self.ymax, self.ymin
+        if self.xmin > self.xmax:
+            self.xmin, self.xmax = self.xmax, self.xmin
+        return self
+
     def to_list(self) -> List[float]:
         return [self.ymin, self.xmin, self.ymax, self.xmax]
 

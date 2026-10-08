@@ -239,6 +239,7 @@ class GeminiVisionEngine:
             response_mime_type="application/json",
             response_schema=PageLayoutResult,
             temperature=0.1,  # 레이아웃 분석 및 좌표 추출 정확도를 위한 낮은 온도
+            max_output_tokens=65536,
         )
 
         response = None
@@ -312,6 +313,7 @@ class GeminiVisionEngine:
             response_mime_type="application/json",
             response_schema=PageLayoutResult,
             temperature=0.1,
+            max_output_tokens=65536,
         )
 
         response = None
