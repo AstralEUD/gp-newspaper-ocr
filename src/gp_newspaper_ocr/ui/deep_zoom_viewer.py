@@ -1,9 +1,8 @@
-from __future__ import annotations
-
+import json
 import base64
 from io import BytesIO
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, Union, Dict, Any
 from PIL import Image
 import streamlit as st
 import streamlit.components.v1 as components
@@ -58,9 +57,11 @@ def render_deep_zoom_viewer(
     overlay_image: Optional[Union[Path, str, Image.Image]] = None,
     height: int = 680,
     initial_zoom: float = 1.0,
+    focus_box: Optional[Dict[str, float]] = None,
 ) -> None:
     """
     국립경국대학교 신문 활자 검수를 위한 1x~10x (100%~1000%) 인터랙티브 딥 줌 (Deep Zoom) 뷰어 컴포넌트.
+    - 텍스트-이미지 양방향 하이라이트 (focus_box: {'ymin':..., 'xmin':..., 'ymax':..., 'xmax':...}) 자동 줌인 및 스포트라이트
     - 마우스 휠 정밀 줌 (커서 중심 100%~1000%)
     - 마우스 드래그 자유 Pan (이동)
     - 프리셋 줌 버튼 (100% 전체, 250% 표준, 500% 상세, 1000% 10배 초미세 활자, ↺ 원위치)
@@ -75,6 +76,7 @@ def render_deep_zoom_viewer(
 
     overlay_b64 = _image_to_base64_data_uri(overlay_image) if overlay_image else ""
     has_overlay = bool(overlay_b64)
+    focus_box_json = json.dumps(focus_box) if focus_box else "null"
 
     html_code = f"""
 <!DOCTYPE html>
@@ -202,6 +204,25 @@ def render_deep_zoom_viewer(
     -webkit-backface-visibility: hidden;
   }}
 
+  /* 텍스트-이미지 양방향 하이라이트 박스 */
+  .focus-highlight-box {{
+    position: absolute;
+    border: 3.5px solid #38bdf8;
+    background: rgba(56, 189, 248, 0.22);
+    box-shadow: 0 0 25px rgba(56, 189, 248, 0.85), inset 0 0 15px rgba(56, 189, 248, 0.35);
+    border-radius: 4px;
+    pointer-events: none;
+    z-index: 25;
+    animation: pulse-border 2s infinite ease-in-out;
+    display: none;
+  }}
+
+  @keyframes pulse-border {{
+    0% {{ border-color: #38bdf8; box-shadow: 0 0 15px rgba(56,189,248,0.7); }}
+    50% {{ border-color: #f59e0b; box-shadow: 0 0 28px rgba(245,158,11,0.9); background: rgba(245,158,11,0.22); }}
+    100% {{ border-color: #38bdf8; box-shadow: 0 0 15px rgba(56,189,248,0.7); }}
+  }}
+
   /* 하단 안내 툴팁 바 */
   .footer-guide {{
     position: absolute;
@@ -287,6 +308,7 @@ def render_deep_zoom_viewer(
   <div class="viewport-container" id="viewport">
     <div class="zoom-stage" id="stage">
       <img id="mainImage" class="zoom-image" src="{orig_b64}" alt="Newspaper Page">
+      <div id="focusBox" class="focus-highlight-box"></div>
     </div>
 
     <!-- 미니맵 -->
@@ -305,11 +327,13 @@ def render_deep_zoom_viewer(
 <script>
   const origSrc = "{orig_b64}";
   const overlaySrc = "{overlay_b64}";
+  const focusBoxData = {focus_box_json};
   let currentLayer = "orig";
 
   const viewport = document.getElementById("viewport");
   const stage = document.getElementById("stage");
   const mainImage = document.getElementById("mainImage");
+  const focusBoxEl = document.getElementById("focusBox");
   const miniImage = document.getElementById("miniImage");
   const miniRect = document.getElementById("miniRect");
   const zoomBadge = document.getElementById("zoomBadge");
@@ -330,8 +354,43 @@ def render_deep_zoom_viewer(
   mainImage.onload = () => {{
     imgNaturalW = mainImage.naturalWidth || 1000;
     imgNaturalH = mainImage.naturalHeight || 1400;
-    resetView();
+    if (focusBoxData && focusBoxData.ymin !== undefined) {{
+      applyFocusBox(focusBoxData);
+    }} else {{
+      resetView();
+    }}
   }};
+
+  function applyFocusBox(box) {{
+    const topPx = (box.ymin / 1000.0) * imgNaturalH;
+    const leftPx = (box.xmin / 1000.0) * imgNaturalW;
+    const widthPx = Math.max(10, ((box.xmax - box.xmin) / 1000.0) * imgNaturalW);
+    const heightPx = Math.max(10, ((box.ymax - box.ymin) / 1000.0) * imgNaturalH);
+
+    focusBoxEl.style.top = topPx + "px";
+    focusBoxEl.style.left = leftPx + "px";
+    focusBoxEl.style.width = widthPx + "px";
+    focusBoxEl.style.height = heightPx + "px";
+    focusBoxEl.style.display = "block";
+
+    const vW = viewport.clientWidth;
+    const vH = viewport.clientHeight;
+    fitScale = Math.min((vW - 40) / imgNaturalW, (vH - 40) / imgNaturalH);
+    if (fitScale <= 0) fitScale = 0.5;
+
+    // 기사 영역이 화면에 잘 보이도록 2.0x ~ 6.0x 수준으로 적응형 줌 계산
+    const targetScale = Math.min((vW * 0.75) / widthPx, (vH * 0.75) / heightPx);
+    zoomFactor = Math.max(1.8, Math.min(5.5, targetScale / fitScale));
+
+    const totalScale = fitScale * zoomFactor;
+    const boxCenterXPx = leftPx + widthPx / 2;
+    const boxCenterYPx = topPx + heightPx / 2;
+
+    panX = (vW / 2) - (boxCenterXPx * totalScale);
+    panY = (vH / 2) - (boxCenterYPx * totalScale);
+
+    applyTransform();
+  }}
 
   function switchLayer(layer) {{
     currentLayer = layer;

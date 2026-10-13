@@ -140,7 +140,7 @@ class ArticleSearchEngine:
                 sql = """
                     SELECT 
                         article_id, issue_date, issue_number, page_num, masthead,
-                        category, headline, subtitle, byline, output_dir,
+                        category, headline, subtitle, byline, body_text, output_dir,
                         snippet(articles_fts, -1, '<mark class="bg-amber-200 text-slate-900 font-semibold px-1 rounded">', '</mark>', '...', 25) AS highlight_snippet,
                         bm25(articles_fts) AS rank
                     FROM articles_fts
@@ -197,7 +197,7 @@ class ArticleSearchEngine:
                 rows = conn.execute(fallback_sql, fallback_params).fetchall()
                 for r in rows:
                     d = dict(r)
-                    b_text = d.pop("body_text", "")
+                    b_text = d.get("body_text", "")
                     source_for_snippet = b_text
                     if tokens[0].lower() not in b_text.lower() and tokens[0].lower() in d.get("headline", "").lower():
                         source_for_snippet = f"[{d.get('headline')}] {b_text}"
@@ -205,6 +205,116 @@ class ArticleSearchEngine:
                     results.append(d)
 
         return results
+
+    def get_article_details(
+        self,
+        article_id: str,
+        output_dir: Optional[Union[str, Path]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        기사 ID와 산출물 디렉토리를 바탕으로 기사의 전문, 첨부 사진, 지면 레이아웃 정보를 정밀 조회합니다.
+        """
+        article_row = None
+        with self._get_connection() as conn:
+            if output_dir:
+                row = conn.execute(
+                    """
+                    SELECT article_id, issue_date, issue_number, page_num, masthead,
+                           category, headline, subtitle, byline, body_text, output_dir
+                    FROM articles_fts
+                    WHERE article_id = ? AND output_dir = ?
+                    LIMIT 1
+                    """,
+                    (article_id, str(Path(output_dir).resolve())),
+                ).fetchone()
+                if row:
+                    article_row = dict(row)
+
+            if not article_row:
+                row = conn.execute(
+                    """
+                    SELECT article_id, issue_date, issue_number, page_num, masthead,
+                           category, headline, subtitle, byline, body_text, output_dir
+                    FROM articles_fts
+                    WHERE article_id = ?
+                    LIMIT 1
+                    """,
+                    (article_id,),
+                ).fetchone()
+                if row:
+                    article_row = dict(row)
+
+        if not article_row:
+            return None
+
+        out_path = Path(article_row.get("output_dir") or "")
+        meta_file = out_path / "page_meta.json"
+
+        attached_images: List[Dict[str, Any]] = []
+        page_overlay_path: Optional[str] = None
+        all_articles_summary: List[Dict[str, Any]] = []
+
+        if meta_file.exists():
+            try:
+                with open(meta_file, "r", encoding="utf-8") as f:
+                    page_meta = json.load(f)
+
+                # 같은 지면의 모든 기사 표제 목록
+                for a in page_meta.get("articles", []):
+                    all_articles_summary.append({
+                        "id": a.get("id"),
+                        "headline": a.get("headline", ""),
+                        "category": a.get("category", ""),
+                    })
+
+                # 해당 기사의 attached_image_ids 찾기
+                target_art = next((a for a in page_meta.get("articles", []) if a.get("id") == article_id), None)
+                target_img_ids = set()
+                if target_art:
+                    target_img_ids = set(target_art.get("attached_image_ids", []))
+
+                # 시각 자산 폴더에서 사진 파일 매칭
+                visual_dir = out_path / "visual_assets"
+                for va in page_meta.get("visual_assets", []):
+                    va_id = va.get("id", "")
+                    va_type = va.get("asset_type", "photo")
+                    va_caption = va.get("caption", "")
+
+                    is_attached = va_id in target_img_ids or len(page_meta.get("articles", [])) == 1
+
+                    img_file = None
+                    if visual_dir.is_dir():
+                        candidates = list(visual_dir.glob(f"*{va_id}*.*"))
+                        if candidates:
+                            img_file = candidates[0]
+
+                    if not img_file:
+                        candidates_root = list(out_path.glob(f"*{va_id}*.*"))
+                        if candidates_root:
+                            img_file = candidates_root[0]
+
+                    if img_file and img_file.exists():
+                        attached_images.append({
+                            "id": va_id,
+                            "type": va_type,
+                            "caption": va_caption,
+                            "path": str(img_file),
+                            "is_directly_attached": is_attached,
+                        })
+
+                # 디버그 오버레이 이미지
+                dbg_p = out_path / "debug_overlay.jpg"
+                if dbg_p.exists():
+                    page_overlay_path = str(dbg_p)
+            except Exception as e:
+                logger.debug(f"Failed to load page_meta for article {article_id}: {e}")
+
+        return {
+            **article_row,
+            "attached_images": attached_images,
+            "page_overlay_path": page_overlay_path,
+            "all_articles": all_articles_summary,
+        }
 
     def index_all_output_pages(self, dataset_dir: Path) -> int:
         """output_dataset 디렉토리의 모든 page_meta.json을 읽어 전체 색인을 재구축합니다."""

@@ -116,3 +116,18 @@ def test_annotate_hanja_full_and_correction():
     assert "發達(발달)" in annotated
     assert "發達(발달)(발달)" not in annotated
 
+
+def test_annotate_hanja_preserves_suffixes_and_comments():
+    # 1. 괄호 안에 접미사(예: '학생들')가 있는 경우 잘리지 않고 보존되어야 함
+    sample_suffix = "이번 행사는 學生(학생들)의 자발적 참여로 이루어졌다."
+    res_suffix = annotate_hanja_with_hangul(sample_suffix)
+    assert "學生(학생)" in res_suffix
+    assert "(학생들)" in res_suffix
+
+    # 2. 괄호 안에 독음과 무관한 설명(예: '참석', '전원')이 있는 경우 주석이 보존되어야 함
+    sample_comment = "本會(참석) 위원장"
+    res_comment = annotate_hanja_with_hangul(sample_comment)
+    assert "本會(본회)" in res_comment
+    assert "(참석)" in res_comment
+
+

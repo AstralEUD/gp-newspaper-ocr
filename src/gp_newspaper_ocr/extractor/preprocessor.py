@@ -155,3 +155,32 @@ def preprocess_newspaper_page(
     if apply_contrast:
         result = enhance_scan_contrast(result)
     return result
+
+
+def preprocess_for_ocr_and_archive(
+    image: Image.Image,
+    apply_deskew: bool = True,
+    apply_contrast: bool = True,
+    apply_bleed_filter: bool = True,
+) -> Tuple[Image.Image, Image.Image, float]:
+    """
+    VLM 인식용 보정 이미지와 고품질 아카이브 원본 크롭용 베이스 이미지를 분리 생성합니다.
+
+    - vlm_image: 수평 보정 + 비침 필터 + 대비 향상 (Gemini VLM의 OCR 및 레이아웃 정밀 인식 전용)
+    - archive_image: 수평 보정만 적용된 순수 원본 이미지 (사진/삽화/광고 크롭 시 인위적 대비/색조 왜곡 없는 보존 원본)
+    - applied_angle: 적용된 회전 각도 (도 단위)
+    """
+    applied_angle = 0.0
+    if apply_deskew:
+        archive_base, applied_angle = deskew_newspaper_page(image)
+    else:
+        archive_base = image
+
+    vlm_image = archive_base
+    if apply_bleed_filter:
+        vlm_image = attenuate_bleed_through(vlm_image)
+    if apply_contrast:
+        vlm_image = enhance_scan_contrast(vlm_image)
+
+    return vlm_image, archive_base, applied_angle
+

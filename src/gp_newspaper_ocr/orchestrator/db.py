@@ -51,8 +51,12 @@ def parse_path_hints(file_path: Path) -> PathHints:
                 hints.issue_date = f"{y}-{int(mo):02d}-{int(d):02d}"
                 break
 
-    # 면수: '3면' 우선, 없으면 '_p03' / 'p3' 형식
-    m = re.search(r"(\d+)\s*면", p.stem) or re.search(r"(?:^|[_\-\s])[pP](\d{1,3})$", p.stem)
+    # 면수: '3면' 우선, 없으면 '_p03' / 'p3' 형식, 또는 파일명이 순수 숫자/범위인 경우(예: '1.PDF', '2.PDF', '3-1.PDF', '6,7.PDF')
+    m = (
+        re.search(r"(\d+)\s*면", p.stem)
+        or re.search(r"(?:^|[_\-\s])[pP](\d{1,3})$", p.stem)
+        or re.match(r"^(\d{1,3})(?:[,\-_~].*)?$", p.stem)
+    )
     if m:
         hints.page_num = int(m.group(1))
 
@@ -173,6 +177,43 @@ class CheckpointDatabase:
 
                 norm_p = str(p.resolve()).lower()
                 tid = make_task_id(p)
+                hints = parse_path_hints(p)
+
+                # 다중 페이지 PDF 감지 (2페이지 이상이고 파일명 자체에 특정 면수가 지정되지 않은 문서)
+                is_multi_page = False
+                pdf_page_count = 1
+                if p.suffix.lower() == ".pdf" and hints.page_num is None:
+                    try:
+                        import pypdfium2 as pdfium
+                        doc = pdfium.PdfDocument(str(p))
+                        try:
+                            pdf_page_count = len(doc)
+                            if pdf_page_count > 1:
+                                is_multi_page = True
+                        finally:
+                            doc.close()
+                    except Exception:
+                        pass
+
+                if is_multi_page:
+                    f_hash = compute_fast_file_hash(p)
+                    for page_i in range(1, pdf_page_count + 1):
+                        sub_tid = f"{tid}_p{page_i:02d}"
+                        if sub_tid in existing_tids:
+                            continue
+                        cursor = conn.execute(
+                            """
+                            INSERT OR IGNORE INTO page_tasks
+                            (task_id, file_path, file_hash, issue_date, page_num, status, retry_count, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+                            """,
+                            (sub_tid, str(p.resolve()), f"{f_hash}_p{page_i:02d}" if f_hash else None, hints.issue_date, page_i, now, now),
+                        )
+                        if cursor.rowcount > 0:
+                            inserted_count += 1
+                            existing_tids.add(sub_tid)
+                    continue
+
                 if norm_p in existing_paths or tid in existing_tids:
                     continue
 
@@ -181,7 +222,6 @@ class CheckpointDatabase:
                     # 동일한 내용(해시)의 파일이 이미 존재하므로 중복 등록 방지
                     continue
 
-                hints = parse_path_hints(p)
                 cursor = conn.execute(
                     """
                     INSERT OR IGNORE INTO page_tasks
@@ -203,6 +243,77 @@ class CheckpointDatabase:
             self.deduplicate_tasks()
 
         return inserted_count
+
+    def expand_multipage_pdf_tasks(self) -> Dict[str, int]:
+        """
+        기존 DB에 면수(page_num) 없이 통째로 등록된 다중 페이지 PDF 작업들을
+        각 지면별 태스크(_p01, _p02, ...)로 자동 분할 및 갱신합니다.
+        단일 페이지 PDF 작업의 경우 파일명 힌트 또는 1면으로 면수를 보정합니다.
+        """
+        import pypdfium2 as pdfium
+        from gp_newspaper_ocr.orchestrator.scanner import compute_fast_file_hash
+
+        now = _now()
+        expanded_tasks = 0
+        updated_singles = 0
+
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT task_id, file_path, status, issue_date, file_hash FROM page_tasks WHERE page_num IS NULL"
+            ).fetchall()
+
+            for r in rows:
+                tid = r["task_id"]
+                fp_str = r["file_path"]
+                status = r["status"]
+                iss_date = r["issue_date"]
+                f_hash = r["file_hash"]
+
+                if not fp_str or not fp_str.lower().endswith(".pdf"):
+                    continue
+
+                p = Path(fp_str)
+                if not p.exists():
+                    continue
+
+                hints = parse_path_hints(p)
+
+                try:
+                    doc = pdfium.PdfDocument(str(p))
+                    n_pages = len(doc)
+                    doc.close()
+                except Exception:
+                    continue
+
+                if n_pages > 1:
+                    if not f_hash:
+                        f_hash = compute_fast_file_hash(p)
+
+                    # 기존 미분할 단일 태스크 삭제
+                    conn.execute("DELETE FROM page_tasks WHERE task_id = ?", (tid,))
+
+                    for page_i in range(1, n_pages + 1):
+                        sub_tid = f"{tid}_p{page_i:02d}"
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO page_tasks
+                            (task_id, file_path, file_hash, issue_date, page_num, status, retry_count, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+                            """,
+                            (sub_tid, str(p.resolve()), f"{f_hash}_p{page_i:02d}" if f_hash else None, iss_date or hints.issue_date, page_i, status, now, now),
+                        )
+                        expanded_tasks += 1
+                elif n_pages == 1:
+                    target_page = hints.page_num or 1
+                    conn.execute(
+                        "UPDATE page_tasks SET page_num = ?, updated_at = ? WHERE task_id = ?",
+                        (target_page, now, tid),
+                    )
+                    updated_singles += 1
+
+            conn.commit()
+
+        return {"expanded_tasks": expanded_tasks, "updated_singles": updated_singles}
 
     def ensure_task(self, file_path: Path) -> str:
         """파일을 (없으면) 등록하고 task_id를 반환합니다."""

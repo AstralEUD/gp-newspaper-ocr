@@ -80,3 +80,13 @@ def test_fts5_article_search(tmp_path: Path):
     assert len(results_2char) >= 1
     assert "선거" in results_2char[0]["headline"]
     assert "<mark" in results_2char[0]["highlight_snippet"]
+    assert "입후보자 등록" in results_2char[0]["body_text"]
+
+    # 8. get_article_details 메서드 검증
+    details = engine.get_article_details("art_01", output_dir=out_dir)
+    assert details is not None
+    assert details["headline"] == "6월 민주항쟁 기념 특별 학술제"
+    assert "학술 심포지엄" in details["body_text"]
+    assert details["issue_date"] == "1987-06-10"
+    assert details["page_num"] == 1
+

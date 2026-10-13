@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from pathlib import Path
 from typing import Optional, Callable, List, Dict, Any
 from PIL import Image
@@ -29,7 +30,6 @@ class BatchOrchestrator:
         enable_ai_verification: bool = True,
         log_callback: Optional[Callable[[str], None]] = None,
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
-        **kwargs: Any,
     ):
         self.db = db
         self.engine = engine or GeminiVisionEngine()
@@ -86,24 +86,48 @@ class BatchOrchestrator:
 
                 attempt += 1
                 try:
-                    # 1. 이미지 로드 및 전처리 (수평 보정, 비침 감쇠, 대비 개선)
+                    # 1. 이미지 로드 및 전처리 분리 (VLM용 가독성 최적화 vs 아카이브 자산 크롭용 순수 원본)
+                    embedded_images = None
+                    probe = None
+                    pdf_idx = 0
+
                     if file_path.suffix.lower() == ".pdf":
                         import pypdfium2 as pdfium
-                        doc = pdfium.PdfDocument(str(file_path))
-                        try:
-                            pdf_idx = (task.page_num - 1) if (task.page_num and 1 <= task.page_num <= len(doc)) else 0
-                            image = doc[pdf_idx].render(scale=3.0).to_pil()
-                        finally:
-                            doc.close()
+                        from gp_newspaper_ocr.importer.pdf_importer import probe_pdf_page
+
+                        with pdfium.PdfDocument(str(file_path)) as _pdoc:
+                            doc_len = len(_pdoc)
+
+                        if doc_len == 1:
+                            pdf_idx = 0
+                        else:
+                            p_match = re.search(r"_p(\d+)$", task.task_id)
+                            if p_match and 1 <= int(p_match.group(1)) <= doc_len:
+                                pdf_idx = int(p_match.group(1)) - 1
+                            elif task.page_num and 1 <= task.page_num <= doc_len:
+                                pdf_idx = task.page_num - 1
+                            else:
+                                pdf_idx = 0
+
+                        probe, raw_image = probe_pdf_page(file_path, page_idx=pdf_idx, scale=3.0)
+                        embedded_images = probe.embedded_images
+                        if probe.has_digital_text:
+                            self.log(f"[{task.task_id}] PDF 디지털 텍스트 레이어 감지됨 ({probe.char_count}자)")
+                        if probe.is_scanned_page:
+                            self.log(f"[{task.task_id}] 스캔 아카이브 PDF 감지: 원본 고해상도 스캔 스트림 직접 추출 적용")
+                        elif embedded_images:
+                            self.log(f"[{task.task_id}] PDF 내부 원본 임베드 이미지 {len(embedded_images)}건 자동 감지")
                     else:
                         with Image.open(file_path) as img:
-                            image = img.convert("RGB")
+                            raw_image = img.convert("RGB")
 
-                    from gp_newspaper_ocr.extractor.preprocessor import preprocess_newspaper_page
-                    image = preprocess_newspaper_page(image)
+                    from gp_newspaper_ocr.extractor.preprocessor import preprocess_for_ocr_and_archive
+                    # image_vlm: 수평 보정 + 비침 감쇠 + 대비 향상 (Gemini 인식 최적화)
+                    # image_archive: 수평 보정만 적용된 순수 원본 (사진/자산 크롭 시 색조/대비 왜곡 방지)
+                    image_vlm, image_archive, applied_angle = preprocess_for_ocr_and_archive(raw_image)
 
                     # 2. Gemini VLM 호출
-                    page_result = await self.engine.analyze_page_async(image)
+                    page_result = await self.engine.analyze_page_async(image_vlm)
                     raw_page_result = page_result.model_copy(deep=True)
 
                     u = getattr(page_result, "_usage", None) or getattr(self.engine, "last_usage", None)
@@ -116,6 +140,28 @@ class BatchOrchestrator:
                             output_tokens=u.get("output_tokens", 0),
                             total_tokens=u.get("total_tokens", 0),
                         )
+
+                    # 2-0. PDF 디지털 텍스트 레이어가 존재하는 경우 기사 영역 교차 검증
+                    if probe and probe.has_digital_text and file_path.suffix.lower() == ".pdf":
+                        try:
+                            import pypdfium2 as pdfium
+                            from gp_newspaper_ocr.importer.pdf_importer import extract_pdf_box_text
+                            with pdfium.PdfDocument(str(file_path)) as doc:
+                                pdf_page = doc[pdf_idx]
+                                for art in page_result.articles:
+                                    if art.layout_segments:
+                                        b_texts = []
+                                        for seg in art.layout_segments:
+                                            if seg.box:
+                                                txt = extract_pdf_box_text(pdf_page, seg.box)
+                                                if txt:
+                                                    b_texts.append(txt)
+                                        if b_texts:
+                                            dig_full = "\n".join(b_texts).strip()
+                                            if len(dig_full) > 20 and len(art.body_text or "") < 10:
+                                                art.body_text = dig_full
+                        except Exception as d_err:
+                            self.log(f"[{task.task_id}] PDF 디지털 텍스트 교차 추출 건너뜀: {d_err}")
 
                     # 2-1. AI 사후 검증 및 오탈자/오독 자동 교열
                     needs_reinspection = False
@@ -161,23 +207,61 @@ class BatchOrchestrator:
                     from gp_newspaper_ocr.extractor.hanja_utils import annotate_page_hanja
                     page_result = annotate_page_hanja(page_result)
 
-                    # 3. 산출물 디렉토리 결정
+                    # 3. 산출물 디렉토리 결정 및 메타데이터 보정
+                    if task.page_num:
+                        page_result.page_num = task.page_num
+                    if not page_result.issue_date and task.issue_date:
+                        page_result.issue_date = task.issue_date
+
                     folder_name = task.task_id
                     if page_result.issue_date and page_result.page_num:
                         date_str = page_result.issue_date.replace(".", "-").replace("/", "-")
                         folder_name = f"{date_str}_p{page_result.page_num:02d}"
+                    elif task.issue_date and page_result.page_num:
+                        date_str = task.issue_date.replace(".", "-").replace("/", "-")
+                        folder_name = f"{date_str}_p{page_result.page_num:02d}"
+                    else:
+                        folder_name = task.task_id
 
                     out_dir = settings.dataset_output_dir / folder_name
 
-                    # 4. 자산 분리 크롭 및 파일 저장 (1차 원문 및 교열 보고서 보존)
-                    saved_info = save_page_assets(
-                        image=image,
-                        page_result=page_result,
-                        output_dir=out_dir,
-                        padding_ratio=self.padding_ratio,
-                        raw_page_result=raw_page_result,
-                        verification_summary=verification_summary,
-                    )
+                    try:
+                        saved_info = save_page_assets(
+                            image=image_archive,
+                            page_result=page_result,
+                            output_dir=out_dir,
+                            padding_ratio=self.padding_ratio,
+                            raw_page_result=raw_page_result,
+                            verification_summary=verification_summary,
+                            embedded_images=embedded_images,
+                        )
+                    except TypeError as t_err:
+                        if "embedded_images" in str(t_err):
+                            try:
+                                import importlib
+                                import gp_newspaper_ocr.extractor.image_utils as _iu_reload
+                                importlib.reload(_iu_reload)
+                                saved_info = _iu_reload.save_page_assets(
+                                    image=image_archive,
+                                    page_result=page_result,
+                                    output_dir=out_dir,
+                                    padding_ratio=self.padding_ratio,
+                                    raw_page_result=raw_page_result,
+                                    verification_summary=verification_summary,
+                                    embedded_images=embedded_images,
+                                )
+                            except Exception:
+                                # 메모리에 구버전 함수가 캐시되어 있는 경우 embedded_images 제외 호출 폴백
+                                saved_info = save_page_assets(
+                                    image=image_archive,
+                                    page_result=page_result,
+                                    output_dir=out_dir,
+                                    padding_ratio=self.padding_ratio,
+                                    raw_page_result=raw_page_result,
+                                    verification_summary=verification_summary,
+                                )
+                        else:
+                            raise
 
                     # 5. DB 상태 완료 업데이트 (재점검 필요 시 needs_review)
                     final_status = "needs_review" if needs_reinspection else "completed"

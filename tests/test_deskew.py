@@ -50,3 +50,16 @@ def test_preprocess_newspaper_page_pipeline():
     processed = preprocess_newspaper_page(page, apply_deskew=True, apply_contrast=True, apply_bleed_filter=True)
     assert processed.size == page.size
     assert isinstance(processed, Image.Image)
+
+
+def test_preprocess_for_ocr_and_archive():
+    from gp_newspaper_ocr.extractor.preprocessor import preprocess_for_ocr_and_archive
+    page = create_synthetic_newspaper_page(skew_deg=-1.2)
+    vlm_img, archive_img, angle = preprocess_for_ocr_and_archive(page, apply_deskew=True)
+    assert abs(angle - 1.2) <= 0.2
+    assert vlm_img.size == page.size
+    assert archive_img.size == page.size
+    # vlm_img has contrast and bleed filter applied, so it should differ from pure deskewed archive_img
+    import numpy as np
+    assert not np.array_equal(np.array(vlm_img), np.array(archive_img))
+

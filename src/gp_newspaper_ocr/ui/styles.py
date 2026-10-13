@@ -531,6 +531,82 @@ div[data-testid="stMetricValue"] {
     border-radius: 4px;
     font-weight: 600;
 }
+.search-result-card.active {
+    border-color: #0284c7;
+    background: #f0f9ff;
+    box-shadow: 0 4px 14px rgba(2, 132, 199, 0.12);
+}
+
+/* 기사 상세 뷰어 */
+.article-detail-container {
+    background: #ffffff;
+    border: 1px solid var(--border-default);
+    border-radius: 12px;
+    padding: 24px 28px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.04);
+}
+.article-detail-masthead {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 2px solid #18181b;
+    padding-bottom: 10px;
+    margin-bottom: 16px;
+    font-size: 0.88rem;
+    color: #52525b;
+}
+.article-detail-title {
+    font-family: 'Pretendard', -apple-system, sans-serif;
+    font-size: 1.55rem;
+    font-weight: 800;
+    line-height: 1.35;
+    color: #09090b;
+    margin-bottom: 8px;
+    letter-spacing: -0.02em;
+}
+.article-detail-subtitle {
+    font-size: 1.05rem;
+    font-weight: 600;
+    color: #4b5563;
+    line-height: 1.45;
+    margin-bottom: 14px;
+    padding-bottom: 12px;
+    border-bottom: 1px dashed var(--border-default);
+}
+.article-detail-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 0.82rem;
+    color: #71717a;
+    margin-bottom: 20px;
+}
+.article-detail-body {
+    font-size: 0.98rem;
+    line-height: 1.85;
+    color: #1f2937;
+    letter-spacing: -0.01em;
+    white-space: pre-line;
+    word-break: keep-all;
+    background: #fafafa;
+    border-radius: 8px;
+    padding: 18px 20px;
+    border: 1px solid #f4f4f5;
+}
+.article-photo-card {
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    padding: 10px;
+    margin-bottom: 14px;
+    text-align: center;
+}
+.article-photo-caption {
+    font-size: 0.82rem;
+    color: #64748b;
+    margin-top: 8px;
+    font-style: italic;
+}
 
 /* AI 교열 및 오독 검증 카드 */
 .verification-card {

@@ -5,6 +5,7 @@ import sys
 import re
 import json
 import asyncio
+import zipfile
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Union
 from PIL import Image
@@ -15,22 +16,25 @@ _src_dir = str(Path(__file__).resolve().parent.parent.parent)
 if _src_dir not in sys.path:
     sys.path.insert(0, _src_dir)
 
+# 장기 실행 Streamlit 프로세스에서 코드 변경 시 메모리 내 캐시 모듈 자동 갱신 (Pydantic 스키마 제외)
 import importlib
-import gp_newspaper_ocr.orchestrator.db as _db_mod
-import gp_newspaper_ocr.orchestrator.scanner as _scanner_mod
-import gp_newspaper_ocr.orchestrator.batch_runner as _batch_mod
-import gp_newspaper_ocr.engine.gemini_client as _engine_mod
-import gp_newspaper_ocr.engine.verifier as _verifier_mod
-import gp_newspaper_ocr.models.schemas as _schemas_mod
-import gp_newspaper_ocr.extractor.hanja_utils as _hanja_mod
-
-importlib.reload(_schemas_mod)
-importlib.reload(_db_mod)
-importlib.reload(_scanner_mod)
-importlib.reload(_batch_mod)
-importlib.reload(_engine_mod)
-importlib.reload(_verifier_mod)
-importlib.reload(_hanja_mod)
+for _mod_name in [
+    "gp_newspaper_ocr.extractor.image_utils",
+    "gp_newspaper_ocr.extractor.preprocessor",
+    "gp_newspaper_ocr.extractor.hanja_utils",
+    "gp_newspaper_ocr.extractor",
+    "gp_newspaper_ocr.importer.pdf_importer",
+    "gp_newspaper_ocr.importer",
+    "gp_newspaper_ocr.orchestrator.batch_runner",
+    "gp_newspaper_ocr.orchestrator",
+    "gp_newspaper_ocr.search.search_engine",
+    "gp_newspaper_ocr.search",
+]:
+    if _mod_name in sys.modules:
+        try:
+            importlib.reload(sys.modules[_mod_name])
+        except Exception:
+            pass
 
 from gp_newspaper_ocr.models.schemas import PageLayoutResult, Article
 from gp_newspaper_ocr.config import settings
@@ -68,6 +72,7 @@ from gp_newspaper_ocr.exporter.cms_exporter import (
     match_article_images,
 )
 from gp_newspaper_ocr.exporter.catalog import generate_archive_catalog
+from gp_newspaper_ocr.exporter.static_site_generator import generate_static_archive_website
 from gp_newspaper_ocr.search.search_engine import ArticleSearchEngine
 from gp_newspaper_ocr.engine.verifier import AITextVerifier, OCRCorrectionItem, ArticleVerificationReport
 from gp_newspaper_ocr.ui.styles import SHADCN_CSS
@@ -133,28 +138,32 @@ db = get_db()
 search_engine = get_search_engine()
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def _scan_dir_cached(target_dir_str: str) -> FolderScanSummary:
+    return scan_and_analyze_directory(Path(target_dir_str), db=db)
+
+
 def get_cached_scan(target_dir: Path, force_refresh: bool = False) -> FolderScanSummary:
-    """data/input 디렉토리 파일 스캔 결과를 세션에 캐싱하여 고속 화면 전환을 보장합니다."""
+    """data/input 디렉토리 파일 스캔 결과를 세션 및 전역 캐싱하여 고속 화면 전환을 보장합니다."""
     key = f"scan_res_{target_dir.resolve()}"
-    if force_refresh or key not in st.session_state:
-        summary = scan_and_analyze_directory(target_dir, db=db)
-        st.session_state[key] = summary
+    if force_refresh:
+        st.session_state.pop(key, None)
+        _scan_dir_cached.clear()
+    if key not in st.session_state:
+        st.session_state[key] = _scan_dir_cached(str(target_dir.resolve()))
     return st.session_state[key]
 
 
 def load_page_image_safe(file_path: Union[str, Path], page_num: Optional[int] = None) -> Image.Image:
-    """PDF 또는 이미지 지면 파일을 안전하게 PIL Image로 로드합니다."""
+    """PDF 또는 이미지 지면 파일을 안전하게 PIL Image로 로드합니다 (스캔본 PDF 시 무손실 원본 비트맵 우선 추출)."""
     p = Path(file_path)
     if not p.exists():
         return Image.new("RGB", (1200, 1600), (255, 255, 255))
     if p.suffix.lower() == ".pdf":
-        import pypdfium2 as pdfium
-        doc = pdfium.PdfDocument(str(p))
-        try:
-            target_idx = (page_num - 1) if (page_num and 1 <= page_num <= len(doc)) else 0
-            return doc[target_idx].render(scale=3.0).to_pil()
-        finally:
-            doc.close()
+        from gp_newspaper_ocr.importer.pdf_importer import probe_pdf_page
+        target_idx = (page_num - 1) if (page_num and page_num >= 1) else 0
+        _, img = probe_pdf_page(p, page_idx=target_idx, scale=3.0)
+        return img
     with Image.open(p) as img:
         return img.convert("RGB")
 
@@ -183,11 +192,17 @@ with st.sidebar:
     st.markdown("---")
     curr_model = st.session_state.get("custom_model", settings.default_model)
     curr_verifier_model = st.session_state.get("custom_verifier_model", settings.verifier_model)
+    if "custom_workers" not in st.session_state:
+        st.session_state["custom_workers"] = settings.max_concurrent_workers
+    else:
+        settings.max_concurrent_workers = st.session_state["custom_workers"]
+    curr_workers = st.session_state["custom_workers"]
     has_key = bool(settings.gemini_api_key)
 
     st.markdown("**🤖 AI 모델 이원화(Tiered) 엔진**")
     st.markdown(f"- 📰 **OCR 비전**: `{curr_model}`")
     st.markdown(f"- 🛡️ **가드레일**: `{curr_verifier_model}`")
+    st.markdown(f"- ⚡ **병렬 워커**: `{curr_workers}개 스레드`")
     if curr_model.startswith("mock") or curr_verifier_model.startswith("mock"):
         st.markdown('<span class="shadcn-badge badge-secondary">🧪 모의 시뮬레이션 모드</span>', unsafe_allow_html=True)
     elif has_key:
@@ -273,7 +288,12 @@ with st.sidebar:
                 index=ver_idx,
             )
 
-            workers = st.slider("배치 동시 작업자 수", min_value=1, max_value=10, value=settings.max_concurrent_workers)
+            workers = st.slider(
+                "배치 동시 작업자 수",
+                min_value=1,
+                max_value=10,
+                value=st.session_state.get("custom_workers", settings.max_concurrent_workers),
+            )
             pad_ratio = st.slider("바운딩 박스 안전 여백 %", min_value=0.0, max_value=0.05, value=settings.padding_ratio, step=0.005)
             retries = st.number_input("최대 재시도 횟수", min_value=1, max_value=5, value=settings.max_retries)
 
@@ -287,6 +307,7 @@ with st.sidebar:
                 settings.max_retries = int(retries)
                 st.session_state["custom_model"] = model_choice
                 st.session_state["custom_verifier_model"] = verifier_choice
+                st.session_state["custom_workers"] = workers
 
                 env_file = Path(".env")
                 env_content = (
@@ -370,7 +391,7 @@ st.markdown(
                 <span class="shadcn-badge badge-outline">🛡️ 숫자·통계 가드레일 활성</span>
             </div>
             <div style="font-size:0.8rem; color:#71717a;">
-                비동기 병렬 워커: <b>{settings.max_concurrent_workers}개</b> &nbsp;|&nbsp; 지면 수평/비침 보정: <b>On</b>
+                비동기 병렬 워커: <b>{curr_workers}개</b> &nbsp;|&nbsp; 지면 수평/비침 보정: <b>On</b>
             </div>
         </div>
         <div class="ai-kpi-grid">
@@ -758,10 +779,24 @@ with tab_batch:
     st.markdown("---")
     st.markdown("##### 🚀 배치 작업 실행 및 제어")
 
-    b_act1, b_act2, b_act3, b_act4 = st.columns([1, 1.5, 1, 1])
+    b_act1, b_act_w, b_act2, b_act3, b_act4 = st.columns([1, 1.2, 1.8, 1, 1])
 
     with b_act1:
         batch_n = st.selectbox("배치 처리 수량", options=[5, 10, 25, 50, 100, 200], index=0)
+
+    with b_act_w:
+        init_workers = st.session_state.get("custom_workers", settings.max_concurrent_workers)
+        active_workers = st.slider(
+            "⚡ 동시 워커 수",
+            min_value=1,
+            max_value=10,
+            value=init_workers,
+            key="tab2_workers_slider",
+            help="비동기로 병렬 처리할 작업자(스레드) 수입니다. API 동시 호출 및 이미지 크롭/OCR 속도를 제어합니다.",
+        )
+        if active_workers != st.session_state.get("custom_workers"):
+            st.session_state["custom_workers"] = active_workers
+            settings.max_concurrent_workers = active_workers
 
     # 실시간 진행 상황 및 로그 표시용 컨테이너
     progress_placeholder = st.empty()
@@ -769,7 +804,8 @@ with tab_batch:
     console_placeholder = st.empty()
 
     with b_act2:
-        if st.button(f"▶️ AI 배치 시작하기 ({batch_n}건)", type="primary", width='stretch', key="btn_run_batch_main"):
+        btn_label = f"▶️ AI 배치 시작하기 ({batch_n}건 / 워커 {active_workers}개)"
+        if st.button(btn_label, type="primary", width='stretch', key="btn_run_batch_main"):
             is_mock = not bool(settings.gemini_api_key)
             engine = GeminiVisionEngine(
                 api_key="MOCK" if is_mock else settings.gemini_api_key,
@@ -802,27 +838,16 @@ with tab_batch:
                 )
                 status_text_placeholder.info(f"🔄 **실시간 작업 진행 중:** {step_desc}")
 
-            try:
-                orchestrator = BatchOrchestrator(
-                    db=db,
-                    engine=engine,
-                    max_workers=settings.max_concurrent_workers,
-                    enable_ai_verification=True,
-                    log_callback=_on_log,
-                    progress_callback=_on_progress,
-                )
-            except TypeError:
-                orchestrator = BatchOrchestrator(
-                    db=db,
-                    engine=engine,
-                    max_workers=settings.max_concurrent_workers,
-                    enable_ai_verification=True,
-                    log_callback=_on_log,
-                )
-                if hasattr(orchestrator, "progress_callback"):
-                    orchestrator.progress_callback = _on_progress
+            orchestrator = BatchOrchestrator(
+                db=db,
+                engine=engine,
+                max_workers=active_workers,
+                enable_ai_verification=True,
+                log_callback=_on_log,
+                progress_callback=_on_progress,
+            )
 
-            _on_log(f"워커 {settings.max_concurrent_workers}개로 {batch_n}개 지면 처리 루프를 가동합니다.")
+            _on_log(f"⚡ 병렬 워커 {active_workers}개로 {batch_n}개 지면 처리 루프를 가동합니다.")
             batch_res = asyncio.run(orchestrator.run_batch(limit=batch_n, auto_dedup=True, auto_merge_continuity=True))
 
             progress_placeholder.progress(1.0, text=f"✅ 배치 완료: 총 {batch_res.get('total', 0)}건 중 {batch_res.get('success', 0)}건 성공")
@@ -990,6 +1015,27 @@ with tab_qa:
         st.markdown("---")
         q_l, q_r = st.columns([1, 1])
 
+        meta_d = {}
+        if meta_p.exists():
+            with open(meta_p, "r", encoding="utf-8") as f:
+                meta_d = json.load(f)
+
+        arts = meta_d.get("articles", [])
+        v_assets = meta_d.get("visual_assets", [])
+
+        # 선택된 기사 인덱스 추적 및 포커스 영역(focus_box) 계산 (텍스트-이미지 양방향 하이라이트)
+        sel_art_key = f"qa_sel_art_{chosen_id}"
+        cur_sel_idx = st.session_state.get(sel_art_key, 0)
+        if cur_sel_idx >= len(arts):
+            cur_sel_idx = 0
+
+        target_focus_box = None
+        if arts and cur_sel_idx < len(arts):
+            cur_art = arts[cur_sel_idx]
+            segs = cur_art.get("layout_segments", [])
+            if segs and "box" in segs[0]:
+                target_focus_box = segs[0]["box"]
+
         # 좌측: 10배 인터랙티브 딥 줌 (Deep Zoom / Pan & Zoom) 뷰어
         with q_l:
             st.markdown("##### 🔬 10배 인터랙티브 딥 줌 (Deep Zoom) 원본·오버레이 검수")
@@ -999,6 +1045,7 @@ with tab_qa:
                     original_image=curr_t.file_path,
                     overlay_image=overlay_p if overlay_p.exists() else None,
                     height=630,
+                    focus_box=target_focus_box,
                 )
             with v_tab2:
                 mode = st.radio("표시 모드:", ["레이아웃 오버레이 (Overlay)", "스캔 원본 (Original)"], horizontal=True, key=f"std_mode_{chosen_id}")
@@ -1010,186 +1057,189 @@ with tab_qa:
         # 우측: 기사 메타데이터 에디터 & AI 교열
         with q_r:
             st.markdown("##### 📝 기사 메타데이터 검수 및 AI 교열 에디터")
-            if meta_p.exists():
-                with open(meta_p, "r", encoding="utf-8") as f:
-                    meta_d = json.load(f)
+            if arts:
+                art_opts = [f"[{a.get('id')}] {a.get('headline', '')[:25]}" for a in arts]
+                sel_art_idx = st.selectbox(
+                    "기사 선택 (선택 시 좌측 지면 자동 줌인 포커스)",
+                    range(len(arts)),
+                    index=cur_sel_idx,
+                    format_func=lambda i: art_opts[i],
+                    key=f"sb_art_sel_{chosen_id}",
+                )
+                if sel_art_idx != cur_sel_idx:
+                    st.session_state[sel_art_key] = sel_art_idx
+                    st.rerun()
 
-                arts = meta_d.get("articles", [])
-                v_assets = meta_d.get("visual_assets", [])
+                target_art_d = arts[sel_art_idx]
 
-                if arts:
-                    art_opts = [f"[{a.get('id')}] {a.get('headline', '')[:25]}" for a in arts]
-                    sel_art_idx = st.selectbox("기사 선택", range(len(arts)), format_func=lambda i: art_opts[i])
-                    target_art_d = arts[sel_art_idx]
+                st.markdown(
+                    f"""
+                    <div style="margin-bottom:12px;">
+                        <span class="article-meta-chip">🏷️ 제호: {meta_d.get('masthead', '국립경국대신문')}</span>
+                        <span class="article-meta-chip">📅 발행일: {meta_d.get('issue_date', '미상')}</span>
+                        <span class="article-meta-chip">📰 호수: {meta_d.get('issue_number', '미상')}</span>
+                        <span class="article-meta-chip">📄 면수: {meta_d.get('page_num', '1')}면</span>
+                        <span class="article-meta-chip">📂 분류: {target_art_d.get('category', '일반')}</span>
+                        <span class="article-meta-chip">✍️ 기자: {target_art_d.get('byline', '미상')}</span>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
 
-                    st.markdown(
-                        f"""
-                        <div style="margin-bottom:12px;">
-                            <span class="article-meta-chip">🏷️ 제호: {meta_d.get('masthead', '국립경국대신문')}</span>
-                            <span class="article-meta-chip">📅 발행일: {meta_d.get('issue_date', '미상')}</span>
-                            <span class="article-meta-chip">📰 호수: {meta_d.get('issue_number', '미상')}</span>
-                            <span class="article-meta-chip">📄 면수: {meta_d.get('page_num', '1')}면</span>
-                            <span class="article-meta-chip">📂 분류: {target_art_d.get('category', '일반')}</span>
-                            <span class="article-meta-chip">✍️ 기자: {target_art_d.get('byline', '미상')}</span>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
+                new_hl = st.text_input("기사 표제(Headline)", value=target_art_d.get("headline", ""))
+                new_sub = st.text_input("기사 부제(Subtitle)", value=target_art_d.get("subtitle", "") or "")
+                new_byl = st.text_input("담당 기자(Byline)", value=target_art_d.get("byline", "") or "")
+                new_body = st.text_area("기사 본문 텍스트", value=target_art_d.get("body_text", ""), height=240)
+
+                c_sv, c_tx, c_md = st.columns(3)
+                with c_sv:
+                    if st.button("💾 수정사항 저장하기", type="primary", width='stretch'):
+                        target_art_d["headline"] = annotate_hanja_with_hangul(new_hl)
+                        target_art_d["subtitle"] = annotate_hanja_with_hangul(new_sub)
+                        target_art_d["byline"] = new_byl
+                        target_art_d["body_text"] = annotate_hanja_with_hangul(new_body)
+                        meta_d["articles"][sel_art_idx] = target_art_d
+
+                        with open(meta_p, "w", encoding="utf-8") as f:
+                            json.dump(meta_d, f, ensure_ascii=False, indent=2)
+
+                        up_page = PageLayoutResult.model_validate(meta_d)
+                        save_page_assets(load_page_image_safe(curr_t.file_path, curr_t.page_num), up_page, out_dir)
+                        search_engine.index_page_articles(up_page, out_dir)
+                        st.success("수정 사항(한자 독음 자동 병기 포함)이 검색 색인에 안전하게 저장되었어요!")
+
+                with c_tx:
+                    up_page = PageLayoutResult.model_validate(meta_d)
+                    up_art = Article.model_validate(target_art_d)
+                    st.download_button(
+                        label="📄 TXT 받기",
+                        data=format_article_txt(up_art, up_page),
+                        file_name=f"{target_art_d.get('id')}_{new_hl[:15]}.txt",
+                        width='stretch',
                     )
 
-                    new_hl = st.text_input("기사 표제(Headline)", value=target_art_d.get("headline", ""))
-                    new_sub = st.text_input("기사 부제(Subtitle)", value=target_art_d.get("subtitle", "") or "")
-                    new_byl = st.text_input("담당 기자(Byline)", value=target_art_d.get("byline", "") or "")
-                    new_body = st.text_area("기사 본문 텍스트", value=target_art_d.get("body_text", ""), height=240)
+                with c_md:
+                    st.download_button(
+                        label="📑 MD 받기",
+                        data=format_article_md(up_art, up_page),
+                        file_name=f"{target_art_d.get('id')}_{new_hl[:15]}.md",
+                        width='stretch',
+                    )
 
-                    c_sv, c_tx, c_md = st.columns(3)
-                    with c_sv:
-                        if st.button("💾 수정사항 저장하기", type="primary", width='stretch'):
-                            target_art_d["headline"] = annotate_hanja_with_hangul(new_hl)
-                            target_art_d["subtitle"] = annotate_hanja_with_hangul(new_sub)
-                            target_art_d["byline"] = new_byl
-                            target_art_d["body_text"] = annotate_hanja_with_hangul(new_body)
+                # AI 오탈자/오독 자동 교열 및 한자 독음 병기
+                st.markdown("---")
+                st.markdown(f"##### 🤖 AI 텍스트 검증 및 오독 교열 (경량 고속 엔진: `{curr_verifier_model}`) & 🈳 한자 독음 병기")
+
+                v_col1, v_col2, v_col3 = st.columns(3)
+                with v_col1:
+                    if st.button("🔍 현재 기사 AI 오독 검증하기", width='stretch', key=f"btn_qa_verify_{sel_art_idx}"):
+                        with st.spinner(f"{curr_verifier_model}로 문맥과 역사적 고유명사, 활자 오독을 정밀 검증 중이에요..."):
+                            try:
+                                v_engine = AITextVerifier(
+                                    api_key=settings.gemini_api_key,
+                                    model_name=curr_verifier_model,
+                                )
+                                target_art_obj = Article.model_validate(target_art_d)
+                                ctx = f"{meta_d.get('masthead', '')} {meta_d.get('issue_date', '')} {meta_d.get('page_num', '')}면"
+                                v_rep = v_engine.verify_article(target_art_obj, page_context=ctx)
+                                st.session_state[f"qa_verify_rep_{chosen_id}_{target_art_d.get('id')}"] = v_rep
+                                st.rerun()
+                            except Exception as ve:
+                                st.error(f"검증에 실패했어요: {ve}")
+
+                with v_col2:
+                    if st.button("⚡ 지면 전체 AI 교열 & 저장하기", width='stretch', key="btn_qa_verify_all"):
+                        with st.spinner(f"{curr_verifier_model}로 지면의 모든 기사에 대해 AI 교열을 수행 중이에요..."):
+                            try:
+                                v_engine = AITextVerifier(
+                                    api_key=settings.gemini_api_key,
+                                    model_name=curr_verifier_model,
+                                )
+                                page_obj = PageLayoutResult.model_validate(meta_d)
+                                up_page_obj, v_summary = v_engine.verify_page_articles(page_obj)
+                                up_page_obj = annotate_page_hanja(up_page_obj)
+
+                                with open(meta_p, "w", encoding="utf-8") as f:
+                                    f.write(up_page_obj.model_dump_json(indent=2))
+                                save_page_assets(load_page_image_safe(curr_t.file_path, curr_t.page_num), up_page_obj, out_dir)
+                                search_engine.index_page_articles(up_page_obj, out_dir)
+                                st.success(f"일괄 교열이 완료되었어요! 총 {v_summary.total_articles}개 기사 중 {v_summary.corrected_articles_count}개 기사에서 {v_summary.total_corrections}건이 수정되었어요.")
+                                st.rerun()
+                            except Exception as ve:
+                                st.error(f"일괄 검증에 실패했어요: {ve}")
+
+                with v_col3:
+                    if st.button("🈳 지면 한자 독음 일괄 병기하기", width='stretch', key=f"btn_qa_hanja_{chosen_id}"):
+                        try:
+                            page_obj = PageLayoutResult.model_validate(meta_d)
+                            annotated_page = annotate_page_hanja(page_obj)
+                            with open(meta_p, "w", encoding="utf-8") as f:
+                                f.write(annotated_page.model_dump_json(indent=2))
+                            save_page_assets(load_page_image_safe(curr_t.file_path, curr_t.page_num), annotated_page, out_dir)
+                            search_engine.index_page_articles(annotated_page, out_dir)
+                            st.success("지면 내 모든 기사의 한자에 한글 독음이 텍스트 자체에 안전하게 병기되었어요!")
+                            st.rerun()
+                        except Exception as he:
+                            st.error(f"한자 병기 처리에 실패했어요: {he}")
+
+                rep_key = f"qa_verify_rep_{chosen_id}_{target_art_d.get('id')}"
+                if rep_key in st.session_state:
+                    report: ArticleVerificationReport = st.session_state[rep_key]
+                    if report.has_corrections:
+                        diff_rows_html = "".join([
+                            f'<div class="verification-diff-row">'
+                            f'<span class="diff-orig">{c.original_snippet}</span> '
+                            f'<span class="diff-arrow">➔</span> '
+                            f'<span class="diff-corr">{c.corrected_snippet}</span> '
+                            f'<span class="diff-reason">({c.reason})</span>'
+                            f'</div>'
+                            for c in report.corrections
+                        ])
+                        st.markdown(
+                            f"""
+                            <div class="verification-card has-error">
+                                <div style="font-weight:700; color:#b45309; margin-bottom:8px;">
+                                    ⚠️ AI가 {report.corrections_count}건의 OCR 활자 오독 및 오탈자를 감지했어요 (신뢰도: {report.confidence_score*100:.0f}%)
+                                </div>
+                                {diff_rows_html}
+                            </div>
+                            """,
+                            unsafe_allow_html=True,
+                        )
+
+                        if report.needs_reinspection:
+                            st.warning(f"⚠️ 원문 텍스트 심각한 훼손 의심: {report.reinspection_reason or '재점검 권장'}")
+
+                        if st.button("✨ 위 AI 교정본을 본문에 바로 적용하기", type="primary", width='stretch', key=f"btn_apply_v_{target_art_d.get('id')}"):
+                            target_art_d["headline"] = report.verified_headline
+                            if report.verified_subtitle:
+                                target_art_d["subtitle"] = report.verified_subtitle
+                            target_art_d["body_text"] = report.verified_body_text
                             meta_d["articles"][sel_art_idx] = target_art_d
 
                             with open(meta_p, "w", encoding="utf-8") as f:
                                 json.dump(meta_d, f, ensure_ascii=False, indent=2)
 
                             up_page = PageLayoutResult.model_validate(meta_d)
-                            save_page_assets(load_page_image_safe(curr_t.file_path, curr_t.page_num), up_page, out_dir)
+                            save_page_assets(Image.open(curr_t.file_path), up_page, out_dir)
                             search_engine.index_page_articles(up_page, out_dir)
-                            st.success("수정 사항(한자 독음 자동 병기 포함)이 검색 색인에 안전하게 저장되었어요!")
-
-                    with c_tx:
-                        up_page = PageLayoutResult.model_validate(meta_d)
-                        up_art = Article.model_validate(target_art_d)
-                        st.download_button(
-                            label="📄 TXT 받기",
-                            data=format_article_txt(up_art, up_page),
-                            file_name=f"{target_art_d.get('id')}_{new_hl[:15]}.txt",
-                            width='stretch',
+                            del st.session_state[rep_key]
+                            st.success("교정본이 본문에 안전하게 적용되어 저장 및 검색 색인에 반영되었어요!")
+                            st.rerun()
+                    else:
+                        st.markdown(
+                            f"""
+                            <div class="verification-card">
+                                <span class="shadcn-badge badge-success">✓ 오독/오탈자 없음</span>
+                                <span style="font-size:0.88rem; color:#18181b;">해당 기사의 본문 및 제목이 문맥상 자연스럽고 결함이 없어요. (신뢰도: {report.confidence_score*100:.0f}%)</span>
+                            </div>
+                            """,
+                            unsafe_allow_html=True,
                         )
-
-                    with c_md:
-                        st.download_button(
-                            label="📑 MD 받기",
-                            data=format_article_md(up_art, up_page),
-                            file_name=f"{target_art_d.get('id')}_{new_hl[:15]}.md",
-                            width='stretch',
-                        )
-
-                    # AI 오탈자/오독 자동 교열 및 한자 독음 병기
-                    st.markdown("---")
-                    st.markdown(f"##### 🤖 AI 텍스트 검증 및 오독 교열 (경량 고속 엔진: `{curr_verifier_model}`) & 🈳 한자 독음 병기")
-
-                    v_col1, v_col2, v_col3 = st.columns(3)
-                    with v_col1:
-                        if st.button("🔍 현재 기사 AI 오독 검증하기", width='stretch', key=f"btn_qa_verify_{sel_art_idx}"):
-                            with st.spinner(f"{curr_verifier_model}로 문맥과 역사적 고유명사, 활자 오독을 정밀 검증 중이에요..."):
-                                try:
-                                    v_engine = AITextVerifier(
-                                        api_key=settings.gemini_api_key,
-                                        model_name=curr_verifier_model,
-                                    )
-                                    target_art_obj = Article.model_validate(target_art_d)
-                                    ctx = f"{meta_d.get('masthead', '')} {meta_d.get('issue_date', '')} {meta_d.get('page_num', '')}면"
-                                    v_rep = v_engine.verify_article(target_art_obj, page_context=ctx)
-                                    st.session_state[f"qa_verify_rep_{chosen_id}_{target_art_d.get('id')}"] = v_rep
-                                    st.rerun()
-                                except Exception as ve:
-                                    st.error(f"검증에 실패했어요: {ve}")
-
-                    with v_col2:
-                        if st.button("⚡ 지면 전체 AI 교열 & 저장하기", width='stretch', key="btn_qa_verify_all"):
-                            with st.spinner(f"{curr_verifier_model}로 지면의 모든 기사에 대해 AI 교열을 수행 중이에요..."):
-                                try:
-                                    v_engine = AITextVerifier(
-                                        api_key=settings.gemini_api_key,
-                                        model_name=curr_verifier_model,
-                                    )
-                                    page_obj = PageLayoutResult.model_validate(meta_d)
-                                    up_page_obj, v_summary = v_engine.verify_page_articles(page_obj)
-                                    up_page_obj = annotate_page_hanja(up_page_obj)
-
-                                    with open(meta_p, "w", encoding="utf-8") as f:
-                                        f.write(up_page_obj.model_dump_json(indent=2))
-                                    save_page_assets(load_page_image_safe(curr_t.file_path, curr_t.page_num), up_page_obj, out_dir)
-                                    search_engine.index_page_articles(up_page_obj, out_dir)
-                                    st.success(f"일괄 교열이 완료되었어요! 총 {v_summary.total_articles}개 기사 중 {v_summary.corrected_articles_count}개 기사에서 {v_summary.total_corrections}건이 수정되었어요.")
-                                    st.rerun()
-                                except Exception as ve:
-                                    st.error(f"일괄 검증에 실패했어요: {ve}")
-
-                    with v_col3:
-                        if st.button("🈳 지면 한자 독음 일괄 병기하기", width='stretch', key=f"btn_qa_hanja_{chosen_id}"):
-                            try:
-                                page_obj = PageLayoutResult.model_validate(meta_d)
-                                annotated_page = annotate_page_hanja(page_obj)
-                                with open(meta_p, "w", encoding="utf-8") as f:
-                                    f.write(annotated_page.model_dump_json(indent=2))
-                                save_page_assets(load_page_image_safe(curr_t.file_path, curr_t.page_num), annotated_page, out_dir)
-                                search_engine.index_page_articles(annotated_page, out_dir)
-                                st.success("지면 내 모든 기사의 한자에 한글 독음이 텍스트 자체에 안전하게 병기되었어요!")
-                                st.rerun()
-                            except Exception as he:
-                                st.error(f"한자 병기 처리에 실패했어요: {he}")
-
-                    rep_key = f"qa_verify_rep_{chosen_id}_{target_art_d.get('id')}"
-                    if rep_key in st.session_state:
-                        report: ArticleVerificationReport = st.session_state[rep_key]
-                        if report.has_corrections:
-                            diff_rows_html = "".join([
-                                f'<div class="verification-diff-row">'
-                                f'<span class="diff-orig">{c.original_snippet}</span> '
-                                f'<span class="diff-arrow">➔</span> '
-                                f'<span class="diff-corr">{c.corrected_snippet}</span> '
-                                f'<span class="diff-reason">({c.reason})</span>'
-                                f'</div>'
-                                for c in report.corrections
-                            ])
-                            st.markdown(
-                                f"""
-                                <div class="verification-card has-error">
-                                    <div style="font-weight:700; color:#b45309; margin-bottom:8px;">
-                                        ⚠️ AI가 {report.corrections_count}건의 OCR 활자 오독 및 오탈자를 감지했어요 (신뢰도: {report.confidence_score*100:.0f}%)
-                                    </div>
-                                    {diff_rows_html}
-                                </div>
-                                """,
-                                unsafe_allow_html=True,
-                            )
-
-                            if report.needs_reinspection:
-                                st.warning(f"⚠️ 원문 텍스트 심각한 훼손 의심: {report.reinspection_reason or '재점검 권장'}")
-
-                            if st.button("✨ 위 AI 교정본을 본문에 바로 적용하기", type="primary", width='stretch', key=f"btn_apply_v_{target_art_d.get('id')}"):
-                                target_art_d["headline"] = report.verified_headline
-                                if report.verified_subtitle:
-                                    target_art_d["subtitle"] = report.verified_subtitle
-                                target_art_d["body_text"] = report.verified_body_text
-                                meta_d["articles"][sel_art_idx] = target_art_d
-
-                                with open(meta_p, "w", encoding="utf-8") as f:
-                                    json.dump(meta_d, f, ensure_ascii=False, indent=2)
-
-                                up_page = PageLayoutResult.model_validate(meta_d)
-                                save_page_assets(Image.open(curr_t.file_path), up_page, out_dir)
-                                search_engine.index_page_articles(up_page, out_dir)
-                                del st.session_state[rep_key]
-                                st.success("교정본이 본문에 안전하게 적용되어 저장 및 검색 색인에 반영되었어요!")
-                                st.rerun()
-                        else:
-                            st.markdown(
-                                f"""
-                                <div class="verification-card">
-                                    <span class="shadcn-badge badge-success">✓ 오독/오탈자 없음</span>
-                                    <span style="font-size:0.88rem; color:#18181b;">해당 기사의 본문 및 제목이 문맥상 자연스럽고 결함이 없어요. (신뢰도: {report.confidence_score*100:.0f}%)</span>
-                                </div>
-                                """,
-                                unsafe_allow_html=True,
-                            )
 
                 if v_assets:
                     st.markdown("---")
-                    st.markdown("##### 🎨 분리된 시각 자산 (사진 / 비정형 누끼 PNG)")
+                    st.markdown("##### 🎨 분리된 시각 자산 및 ✂️ 레이아웃 수동 보정 (Bounding-Box Editor)")
                     v_g_cols = st.columns(min(3, len(v_assets)))
                     for v_i, v_it in enumerate(v_assets):
                         with v_g_cols[v_i % len(v_g_cols)]:
@@ -1212,6 +1262,49 @@ with tab_qa:
                                 if v_it.get("caption"):
                                     st.caption(f"**캡션:** {v_it.get('caption')}")
 
+                    # ✂️ 시각 자산(사진/삽화) 영역 수동 미세 조정 & 재크롭 에디터
+                    with st.expander("✂️ 시각 자산(사진/삽화) 영역 수동 보정 & 즉각 재크롭 (Manual Bounding-Box Re-crop)"):
+                        st.markdown(
+                            "<div style='font-size:0.83rem; color:#475569; margin-bottom:12px;'>"
+                            "사진에 캡션 글자가 포함되었거나 테두리가 어색하게 잘린 경우, 0~1000 정규화 좌표를 미세 조정한 뒤 "
+                            "<b>[선택 자산 즉각 재크롭]</b>을 누르면 원본 지면에서 깨끗하게 다시 잘라내어 저장합니다."
+                            "</div>",
+                            unsafe_allow_html=True,
+                        )
+                        v_names = [f"[{v.get('id')}] {v.get('asset_type')} (캡션: {str(v.get('caption') or '없음')[:15]})" for v in v_assets]
+                        sel_v_idx = st.selectbox("보정할 시각 자산 선택:", range(len(v_assets)), format_func=lambda i: v_names[i], key=f"sel_v_box_{chosen_id}")
+                        target_v = v_assets[sel_v_idx]
+                        cur_box = target_v.get("box") or {"ymin": 100.0, "xmin": 100.0, "ymax": 300.0, "xmax": 300.0}
+
+                        b_c1, b_c2, b_c3, b_c4 = st.columns(4)
+                        new_ymin = b_c1.number_input("상단 ymin (0~1000)", min_value=0.0, max_value=1000.0, value=float(cur_box.get("ymin", 0.0)), step=5.0, key=f"v_ymin_{target_v.get('id')}")
+                        new_xmin = b_c2.number_input("좌측 xmin (0~1000)", min_value=0.0, max_value=1000.0, value=float(cur_box.get("xmin", 0.0)), step=5.0, key=f"v_xmin_{target_v.get('id')}")
+                        new_ymax = b_c3.number_input("하단 ymax (0~1000)", min_value=0.0, max_value=1000.0, value=float(cur_box.get("ymax", 1000.0)), step=5.0, key=f"v_ymax_{target_v.get('id')}")
+                        new_xmax = b_c4.number_input("우측 xmax (0~1000)", min_value=0.0, max_value=1000.0, value=float(cur_box.get("xmax", 1000.0)), step=5.0, key=f"v_xmax_{target_v.get('id')}")
+
+                        if st.button("✂️ 선택 시각 자산 즉각 재크롭 및 저장하기", type="primary", width="stretch", key=f"btn_recrop_{target_v.get('id')}"):
+                            try:
+                                target_v["box"] = {
+                                    "ymin": new_ymin,
+                                    "xmin": new_xmin,
+                                    "ymax": new_ymax,
+                                    "xmax": new_xmax,
+                                }
+                                meta_d["visual_assets"][sel_v_idx] = target_v
+                                with open(meta_p, "w", encoding="utf-8") as f:
+                                    json.dump(meta_d, f, ensure_ascii=False, indent=2)
+
+                                up_page = PageLayoutResult.model_validate(meta_d)
+                                page_img = load_page_image_safe(curr_t.file_path, curr_t.page_num)
+                                save_page_assets(page_img, up_page, out_dir, padding_ratio=0.0)
+                                # 오버레이 다시 렌더링
+                                overlay_img = render_layout_overlay(page_img, up_page)
+                                overlay_img.save(overlay_p, format="JPEG", quality=90)
+                                st.success(f"시각 자산 '{target_v.get('id')}'의 좌표가 업데이트되고 텍스트 침범 없이 깨끗하게 재크롭되었습니다!")
+                                st.rerun()
+                            except Exception as re_err:
+                                st.error(f"재크롭 실패: {re_err}")
+
 
 # =============================================================================
 # TAB 4: 아카이브 탐색 & CMS 배포 (Search & Distribution)
@@ -1226,9 +1319,10 @@ with tab_dist:
         unsafe_allow_html=True,
     )
 
-    dist_sub1, dist_sub2, dist_sub3, dist_sub4 = st.tabs([
+    dist_sub1, dist_sub2, dist_sub3, dist_sub4, dist_sub5 = st.tabs([
         "🔎 기사 전문 검색",
         "🌐 CMS 웹 기사 배포",
+        "🚀 정적 웹 아카이브 사이트 빌드",
         "📋 호수 완결성 감사",
         "🔗 지면 간 연계 기사",
     ])
@@ -1248,7 +1342,6 @@ with tab_dist:
 
         if search_q:
             results = search_engine.search(search_q, category=search_cat, year=search_yr)
-            st.markdown(f"**검색 결과: {len(results)}건**")
 
             if not results:
                 st.markdown(
@@ -1261,24 +1354,166 @@ with tab_dist:
                     unsafe_allow_html=True,
                 )
             else:
-                for r in results:
-                    st.markdown(
-                        f"""
-                        <div class="search-result-card">
-                            <div class="search-result-title">{r['headline']}</div>
-                            <div class="search-result-meta">
-                                <span class="shadcn-badge badge-outline">{r['masthead']} {r['issue_number']}</span>
-                                <span class="shadcn-badge badge-secondary">{r['issue_date']} ({r['page_num']}면)</span>
-                                <span class="shadcn-badge badge-sky">{r['category']}</span>
-                                <span>✍️ {r['byline'] or '기자 미상'}</span>
+                # 기본 선택 기사 설정 (첫 번째 검색 결과)
+                current_art_id = st.session_state.get("selected_search_art_id")
+                current_art_dir = st.session_state.get("selected_search_art_dir")
+
+                matching_current = any(
+                    r["article_id"] == current_art_id and r.get("output_dir") == current_art_dir
+                    for r in results
+                )
+                if not matching_current and results:
+                    st.session_state["selected_search_art_id"] = results[0]["article_id"]
+                    st.session_state["selected_search_art_dir"] = results[0].get("output_dir")
+                    current_art_id = results[0]["article_id"]
+                    current_art_dir = results[0].get("output_dir")
+
+                # 2열 반응형 레이아웃: 좌측 검색 목록 / 우측 기사 상세 뷰어
+                res_col_list, res_col_detail = st.columns([5, 6], gap="large")
+
+                # 1. 좌측: 검색 결과 목록
+                with res_col_list:
+                    st.markdown(f"**검색 결과: 총 {len(results)}건** (기사 클릭 시 우측에 전문 표시)")
+                    for idx, r in enumerate(results):
+                        is_selected = (
+                            r["article_id"] == st.session_state.get("selected_search_art_id")
+                            and r.get("output_dir") == st.session_state.get("selected_search_art_dir")
+                        )
+                        active_cls = " active" if is_selected else ""
+
+                        st.markdown(
+                            f"""
+                            <div class="search-result-card{active_cls}">
+                                <div class="search-result-title">{r['headline']}</div>
+                                <div class="search-result-meta">
+                                    <span class="shadcn-badge badge-outline">{r['masthead']} {r['issue_number']}</span>
+                                    <span class="shadcn-badge badge-secondary">{r['issue_date']} ({r['page_num']}면)</span>
+                                    <span class="shadcn-badge badge-sky">{r['category']}</span>
+                                    <span>✍️ {r['byline'] or '기자 미상'}</span>
+                                </div>
+                                <div class="search-result-snippet">
+                                    {r['highlight_snippet']}
+                                </div>
                             </div>
-                            <div class="search-result-snippet">
-                                {r['highlight_snippet']}
+                            """,
+                            unsafe_allow_html=True,
+                        )
+
+                        btn_type = "primary" if is_selected else "secondary"
+                        btn_label = "📖 현재 선택된 기사" if is_selected else "👉 기사 전문 및 사진 보기"
+                        if st.button(
+                            btn_label,
+                            key=f"btn_search_art_{idx}_{r['article_id']}",
+                            width="stretch",
+                            type=btn_type,
+                        ):
+                            st.session_state["selected_search_art_id"] = r["article_id"]
+                            st.session_state["selected_search_art_dir"] = r.get("output_dir")
+                            st.rerun()
+
+                        st.markdown("<div style='height: 4px;'></div>", unsafe_allow_html=True)
+
+                # 2. 우측: 클릭된 기사 상세 뷰어
+                with res_col_detail:
+                    sel_id = st.session_state.get("selected_search_art_id")
+                    sel_dir = st.session_state.get("selected_search_art_dir")
+
+                    if sel_id:
+                        detail = search_engine.get_article_details(sel_id, output_dir=sel_dir)
+                    else:
+                        detail = None
+
+                    if detail:
+                        st.markdown("##### 📰 기사 전문 및 원본 뷰어")
+                        st.markdown(
+                            f"""
+                            <div class="article-detail-container">
+                                <div class="article-detail-masthead">
+                                    <span>📰 <b>{detail.get('masthead', '대학신문')}</b> {detail.get('issue_number', '')}</span>
+                                    <span>📅 {detail.get('issue_date', '')} | 📄 {detail.get('page_num', 1)}면 | <span class="shadcn-badge badge-sky">{detail.get('category', '보도')}</span></span>
+                                </div>
+                                <div class="article-detail-title">{detail.get('headline', '')}</div>
+                                {f'<div class="article-detail-subtitle">{detail.get("subtitle")}</div>' if detail.get("subtitle") else ''}
+                                <div class="article-detail-meta">
+                                    <span>✍️ <b>기자/필자:</b> {detail.get('byline') or '기자 미상'}</span>
+                                    <span>📂 <b>지면 폴더:</b> {Path(detail.get('output_dir', '')).name}</span>
+                                </div>
                             </div>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
-                    )
+                            """,
+                            unsafe_allow_html=True,
+                        )
+
+                        # 첨부 사진 및 시각 자산
+                        attached_imgs = detail.get("attached_images", [])
+                        if attached_imgs:
+                            st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
+                            st.markdown("###### 📷 첨부 사진 및 시각 자산")
+                            photo_cols = st.columns(min(len(attached_imgs), 2))
+                            for p_idx, p_info in enumerate(attached_imgs):
+                                with photo_cols[p_idx % len(photo_cols)]:
+                                    p_path = Path(p_info["path"])
+                                    if p_path.exists():
+                                        caption_txt = p_info.get("caption") or f"자산 {p_info['id']} ({p_info['type']})"
+                                        st.image(str(p_path), caption=caption_txt, width="stretch")
+
+                        # 기사 본문 전문
+                        st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
+                        st.markdown("###### 📝 기사 본문 전문")
+                        body_txt = detail.get("body_text", "")
+                        if body_txt:
+                            st.markdown(
+                                f'<div class="article-detail-body">{body_txt}</div>',
+                                unsafe_allow_html=True,
+                            )
+                        else:
+                            st.info("기사 본문 텍스트가 비어 있습니다.")
+
+                        # 액션 툴바: 텍스트 복사 및 지면 검수 탭 이동
+                        st.markdown("<div style='height: 14px;'></div>", unsafe_allow_html=True)
+                        act_c1, act_c2 = st.columns(2)
+                        with act_c1:
+                            if st.button("🔍 [지면 검수] 탭에서 원본 지면 확인", key=f"btn_jump_qa_{detail.get('article_id')}", width="stretch"):
+                                out_p_name = Path(detail.get("output_dir", "")).name
+                                if out_p_name:
+                                    st.session_state["review_folder_selector"] = out_p_name
+                                    st.success(f"'{out_p_name}' 지면이 선택되었습니다. 상단 [🔍 3. 아카이브 검수] 탭에서 전체 지면을 확인하세요.")
+
+                        with act_c2:
+                            art_export_text = (
+                                f"[{detail.get('masthead')}] {detail.get('issue_date')} ({detail.get('page_num')}면)\n"
+                                f"제목: {detail.get('headline')}\n"
+                                f"부제: {detail.get('subtitle', '')}\n"
+                                f"기자: {detail.get('byline', '')}\n\n"
+                                f"{detail.get('body_text', '')}"
+                            )
+                            st.download_button(
+                                "📥 기사 텍스트 다운로드 (.txt)",
+                                data=art_export_text,
+                                file_name=f"{detail.get('issue_date')}_{detail.get('article_id')}.txt",
+                                mime="text/plain",
+                                width="stretch",
+                                key=f"dl_txt_{detail.get('article_id')}",
+                            )
+
+                        # 지면 전체 레이아웃 (Overlay)
+                        if detail.get("page_overlay_path") and Path(detail["page_overlay_path"]).exists():
+                            with st.expander("🗺️ 지면 전체 레이아웃 확인 (Debug Overlay)"):
+                                st.image(
+                                    detail["page_overlay_path"],
+                                    caption=f"{detail.get('issue_date')} {detail.get('page_num')}면 레이아웃",
+                                    width="stretch",
+                                )
+                    else:
+                        st.markdown(
+                            """
+                            <div style="text-align:center; padding: 60px 24px; color:#71717a; border: 2px dashed #e4e4e7; border-radius: 12px;">
+                                <div style="font-size:28px; margin-bottom:8px;">📰</div>
+                                <div style="font-weight:600; color:#18181b; font-size:15px; margin-bottom:4px;">기사를 선택해 주세요</div>
+                                <div style="font-size:13px; color:#71717a;">왼쪽 검색 결과에서 기사를 클릭하면 본문 전문과 첨부 사진이 여기에 표시됩니다.</div>
+                            </div>
+                            """,
+                            unsafe_allow_html=True,
+                        )
         else:
             st.markdown(
                 """
@@ -1387,8 +1622,61 @@ with tab_dist:
                                 width='stretch',
                             )
 
-    # 서브탭 3: 호수 완결성 감사
+    # 서브탭 3: 정적 웹 아카이브 사이트 빌드
     with dist_sub3:
+        st.markdown("##### 🚀 독립형 정적 웹 아카이브 사이트 (Static Web Archive) 원클릭 빌드")
+        st.markdown(
+            "<div style='font-size:0.88rem; color:#475569; margin-bottom:14px;'>"
+            "DB 서버나 백엔드 없이도 학교 홈페이지 서브도메인, GitHub Pages, 대학 도서관 웹서버에 즉시 호스팅 가능한 "
+            "<b>모던 반응형 단일 HTML 웹 아카이브 컬렉션</b>을 한 번의 클릭으로 빌드합니다. "
+            "실시간 키워드 검색, 기사 모달 뷰어, 첨부 사진 갤러리가 모두 포함됩니다."
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
+        static_out_dir = settings.dataset_output_dir / "static_web_archive"
+        s_c1, s_c2 = st.columns([2, 1])
+        with s_c1:
+            site_name = st.text_input("웹 아카이브 사이트 명칭", value="국립경국대학교 신문사 디지털 아카이브")
+        with s_c2:
+            st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+            build_btn = st.button("🔨 정적 아카이브 사이트 지금 빌드하기", type="primary", width="stretch", key="btn_build_static_site")
+
+        if build_btn:
+            with st.spinner("전체 기사와 고화질 사진을 통합하여 모던 정적 웹사이트를 생성 중..."):
+                try:
+                    res_dir = generate_static_archive_website(settings.dataset_output_dir, export_target_dir=static_out_dir, site_title=site_name)
+                    st.success(f"정적 웹사이트가 성공적으로 빌드되었습니다! 생성 위치: `{res_dir}`")
+                except Exception as b_err:
+                    st.error(f"정적 웹사이트 빌드 중 오류 발생: {b_err}")
+
+        if (static_out_dir / "index.html").exists():
+            st.markdown("---")
+            st.markdown("###### 🌐 빌드된 정적 웹 아카이브 미리보기 및 패키징")
+            st.caption(f"HTML 파일 위치: `{static_out_dir / 'index.html'}`")
+            
+            p_c1, p_c2 = st.columns(2)
+            with p_c1:
+                # 사이트 전체를 ZIP으로 압축하여 다운로드
+                static_zip = settings.dataset_output_dir / "static_web_archive.zip"
+                with zipfile.ZipFile(static_zip, "w", zipfile.ZIP_DEFLATED) as sz:
+                    for f_item in static_out_dir.rglob("*"):
+                        if f_item.is_file():
+                            sz.write(f_item, arcname=str(f_item.relative_to(static_out_dir)))
+                with open(static_zip, "rb") as zf:
+                    st.download_button(
+                        label="📦 웹 호스팅용 전체 정적 웹사이트 ZIP 다운로드",
+                        data=zf.read(),
+                        file_name="newspaper_static_web_archive.zip",
+                        mime="application/zip",
+                        width="stretch",
+                        key="btn_dl_static_zip",
+                    )
+            with p_c2:
+                st.info("💡 다운로드한 ZIP 파일을 압축 해제한 뒤 `index.html`을 더블클릭하면 오프라인 브라우저에서도 즉시 열람할 수 있습니다.")
+
+    # 서브탭 4: 호수 완결성 감사
+    with dist_sub4:
         st.markdown("##### 📋 호수별 지면 완결성 감사 (Audit & Missing Pages Detection)")
         st.caption("전체 산출물 지면을 전수 조사하여 호수별 빠진 면(예: 1~8면 중 5면 누락) 및 날짜/호수 불일치를 실시간 진단합니다.")
 
@@ -1422,8 +1710,8 @@ with tab_dist:
                     if r.has_date_mismatch:
                         st.warning(f"⚠️ **지면 간 날짜 불일치:** `{r.date_mismatches}`")
 
-    # 서브탭 4: 지면 간 연계 기사 병합 및 검수 확인
-    with dist_sub4:
+    # 서브탭 5: 지면 간 연계 기사 병합 및 검수 확인
+    with dist_sub5:
         st.markdown("##### 🔗 지면 간 연속 기사 자동 탐색 및 검수 확인 (Cross-page Story Merger & Verifier)")
         st.caption(
             "배치 작업 완료 시 자동으로 1면에서 다음 면으로 이어지는 기사('3면에 계속')를 정밀 감지하여 통합 완성본으로 결합합니다. "

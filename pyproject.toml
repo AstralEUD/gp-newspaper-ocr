@@ -20,6 +20,14 @@ dependencies = [
     "hanja>=0.15.0",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+    "pytest-cov>=4.0.0",
+    "reportlab>=4.0.0",
+    "anyio>=4.0.0",
+]
+
 [project.scripts]
 newspaper-ocr = "gp_newspaper_ocr.cli:main"
 

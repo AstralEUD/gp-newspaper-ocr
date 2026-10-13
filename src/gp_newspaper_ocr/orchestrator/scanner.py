@@ -98,6 +98,9 @@ def scan_and_analyze_directory(
     # DB에 등록된 모든 파일 및 task_id 조회
     db_task_map: Dict[str, Any] = {}
     db_path_map: Dict[str, Any] = {}
+    seen_hashes: Dict[str, Path] = {}
+    seen_task_ids: Dict[str, Path] = {}
+
     if db:
         tasks = db.get_all_tasks(limit=10000)
         for t in tasks:
@@ -105,6 +108,8 @@ def scan_and_analyze_directory(
             try:
                 norm_p = str(Path(t.file_path).resolve()).lower()
                 db_path_map[norm_p] = t
+                if t.file_hash:
+                    seen_hashes[t.file_hash] = Path(t.file_path)
             except Exception:
                 pass
 
@@ -118,9 +123,6 @@ def scan_and_analyze_directory(
         total_files_count=len(found_paths),
     )
 
-    seen_hashes: Dict[str, Path] = {}
-    seen_task_ids: Dict[str, Path] = {}
-
     for p in found_paths:
         ext = p.suffix.lower()
         size_bytes = p.stat().st_size
@@ -130,6 +132,39 @@ def scan_and_analyze_directory(
         is_pdf = (ext == ".pdf")
         if is_pdf:
             summary.pdf_files_count += 1
+
+        tid = make_task_id(p)
+        hints = parse_path_hints(p)
+        norm_curr_p = str(p.resolve()).lower()
+
+        # 이미 DB에 등록된 파일인 경우 초고속 패스 (무거운 PDF 파싱 및 파일 전체 해싱 스킵)
+        if norm_curr_p in db_path_map or tid in db_task_map:
+            summary.registered_files_count += 1
+            ex_t = db_path_map.get(norm_curr_p) or db_task_map.get(tid)
+            f_h = getattr(ex_t, "file_hash", "") or ""
+            if not f_h:
+                f_h = compute_fast_file_hash(p)
+            if f_h:
+                seen_hashes[f_h] = p
+            seen_task_ids[tid] = p
+            if len(summary.registered_files) < 100:
+                summary.registered_files.append(
+                    ScannedFileInfo(
+                        file_path=str(p.resolve()),
+                        file_name=p.name,
+                        parent_folder=p.parent.name,
+                        task_id=tid,
+                        extension=ext,
+                        file_size_bytes=size_bytes,
+                        file_size_mb=size_mb,
+                        file_hash=f_h,
+                        is_pdf=is_pdf,
+                        pdf_page_count=None,
+                        hints=hints,
+                        status="registered",
+                    )
+                )
+            continue
 
         pdf_pages = None
         if is_pdf:
@@ -143,11 +178,7 @@ def scan_and_analyze_directory(
             except Exception:
                 pass
 
-        tid = make_task_id(p)
-        hints = parse_path_hints(p)
         f_hash = compute_fast_file_hash(p)
-
-        norm_curr_p = str(p.resolve()).lower()
 
         # 중복 여부 판정
         is_dup = False

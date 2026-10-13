@@ -451,13 +451,21 @@ def annotate_hanja_with_hangul(text: str) -> str:
 
         if existing_hangul:
             clean_exist = existing_hangul.replace(" ", "")
-            # 독음 괄호인지 판별: 음절 길이가 한자 길이와 부합할 때만 독음 괄호로 간주
-            if len(clean_exist) <= len(hanja_block) + 1:
-                # 이미 정확히 병기되어 있거나 잘못된 독음(예: 原理(원이))인 경우 표준 독음으로 완전 병기/교정
+            # 1. 이미 정확한 표준 독음이 병기되어 있는 경우 (예: 發達(발달)) -> 표준 병기 반환
+            if clean_exist == hangul_reading:
                 return f"{hanja_block}({hangul_reading})"
-            else:
-                # 독음이 아닌 별도의 괄호 설명 문장인 경우 구문 보존
-                return f"{hanja_block}({hangul_reading}) ({existing_hangul})"
+
+            # 2. 음절 수가 동일하고 1글자 이하 차이나는 OCR 오인식 독음인 경우 (예: 原理(원이) -> 원리)
+            #    단, 글자가 전혀 겹치지 않는 별도 단어/주석(예: 學生(참석))은 오독이 아닌 별도 주석으로 분류
+            if len(clean_exist) == len(hangul_reading):
+                matching_chars = sum(c1 == c2 for c1, c2 in zip(clean_exist, hangul_reading))
+                is_reading_typo = (len(hangul_reading) >= 2 and matching_chars >= len(hangul_reading) - 1)
+                if is_reading_typo:
+                    return f"{hanja_block}({hangul_reading})"
+
+            # 3. 독음 괄호가 아닌 별도의 접미사/설명/주석인 경우 (예: 學生(학생들), 學生 (참석))
+            #    독음을 병기하되 기존 괄호 내용을 온전히 보존
+            return f"{hanja_block}({hangul_reading}) ({existing_hangul})"
 
         return f"{hanja_block}({hangul_reading})"
 

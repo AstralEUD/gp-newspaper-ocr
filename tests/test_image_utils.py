@@ -151,3 +151,107 @@ def test_render_overlay_and_save_page_assets(tmp_path: Path):
 
     assert res["article_count"] == 1
     assert res["visual_asset_count"] == 2
+
+
+def test_save_page_assets_with_embedded_image_matching(tmp_path: Path):
+    from gp_newspaper_ocr.importer.pdf_importer import EmbeddedPDFImage
+
+    img = create_dummy_newspaper_image(1000, 1400)
+
+    # 400x250 원본 해상도의 내장 이미지 모의 생성
+    native_photo = Image.new("RGB", (400, 250), color=(50, 150, 250))
+    emb = EmbeddedPDFImage(
+        index=0,
+        box=Box(ymin=200.0, xmin=300.0, ymax=450.0, xmax=700.0),
+        size=(400, 250),
+        area_ratio=0.1,
+        is_full_page=False,
+        image=native_photo,
+    )
+
+    page_result = PageLayoutResult(
+        issue_date="1988-03-01",
+        page_num=2,
+        articles=[],
+        visual_assets=[
+            ImageAsset(
+                id="img_native",
+                asset_type="photo",
+                shape_type="rectangle",
+                box=Box(ymin=202.0, xmin=298.0, ymax=448.0, xmax=701.0),  # 약간의 VLM 오차
+                caption="원본 추출 테스트 사진",
+            )
+        ],
+    )
+
+    out_dir = tmp_path / "1988-03-01_p02"
+    save_page_assets(
+        image=img,
+        page_result=page_result,
+        output_dir=out_dir,
+        embedded_images=[emb],
+    )
+
+    saved_photo = out_dir / "visual_assets" / "img_native_photo.jpg"
+    assert saved_photo.exists()
+
+    with Image.open(saved_photo) as saved_img:
+        # 렌더링 지면 크롭이 아닌 PDF 원본 이미지의 400x250 해상도로 직접 저장되었는지 검증
+        assert saved_img.size == (400, 250)
+
+
+def test_save_page_assets_raw_bytes_and_failed_assets(tmp_path: Path):
+    from gp_newspaper_ocr.importer.pdf_importer import EmbeddedPDFImage
+
+    img = create_dummy_newspaper_image(800, 1000)
+    # JPEG 매직 바이트가 포함된 더미 raw_bytes
+    fake_jpeg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 50 + b"\xff\xd9"
+    emb = EmbeddedPDFImage(
+        index=0,
+        box=Box(ymin=100.0, xmin=100.0, ymax=300.0, xmax=400.0),
+        size=(300, 200),
+        area_ratio=0.1,
+        is_full_page=False,
+        image=Image.new("RGB", (300, 200)),
+        raw_bytes=fake_jpeg_bytes,
+        raw_format="JPEG",
+    )
+
+    page_result = PageLayoutResult(
+        issue_date="1989-01-01",
+        page_num=1,
+        articles=[],
+        visual_assets=[
+            ImageAsset(
+                id="img_raw",
+                asset_type="photo",
+                shape_type="rectangle",
+                box=Box(ymin=100.0, xmin=100.0, ymax=300.0, xmax=400.0),
+            ),
+            ImageAsset(
+                id="img_no_box",
+                asset_type="photo",
+                shape_type="rectangle",
+                box=None,
+            ),
+        ],
+    )
+
+    out_dir = tmp_path / "1989-01-01_p01"
+    res = save_page_assets(
+        image=img,
+        page_result=page_result,
+        output_dir=out_dir,
+        embedded_images=[emb],
+    )
+
+    # 1. raw_bytes가 직접 저장되었는지 검증 (재인코딩 없이 동일 바이트)
+    saved_raw = out_dir / "visual_assets" / "img_raw_photo.jpg"
+    assert saved_raw.exists()
+    assert saved_raw.read_bytes() == fake_jpeg_bytes
+
+    # 2. 좌표가 없는 자산이 failed_assets에 추적되었는지 검증
+    assert len(res["failed_assets"]) == 1
+    assert res["failed_assets"][0]["asset_id"] == "img_no_box"
+
+

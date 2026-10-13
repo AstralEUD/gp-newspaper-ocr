@@ -1,11 +1,32 @@
-from __future__ import annotations
-
+import os
+import shutil
 import re
 import json
 import zipfile
 from pathlib import Path
 from typing import List, Tuple, Dict, Any, Optional
+import logging
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+logger = logging.getLogger(__name__)
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    """
+    하드링크(os.link)를 우선 생성하여 디스크 중복 점유(3배 낭비)를 방지하고
+    하드링크가 불가한 파일시스템 환경에서는 파일 복사로 안전하게 폴백합니다.
+    """
+    if dst.exists():
+        return
+    try:
+        os.link(src, dst)
+    except Exception:
+        try:
+            shutil.copyfile(src, dst)
+        except Exception as e:
+            logger.debug(f"Failed to link or copy {src} to {dst}: {e}")
+
 
 from gp_newspaper_ocr.models.schemas import (
     Point,
@@ -202,15 +223,94 @@ def denormalize_polygon(
     return pts
 
 
+def trim_visual_asset_borders(img: Image.Image) -> Image.Image:
+    """
+    크롭된 시각 자산(사진/삽화)의 외곽에 묻어있는 신문 캡션 텍스트(▲ ▷ 등),
+    본문 세로쓰기 활자 부스러기, 또는 불필요한 신문지 바탕 여백을 컴퓨터 비전 기반으로 정밀 자동 정제합니다.
+    """
+    arr = np.array(img.convert("L"))
+    h, w = arr.shape
+    if h < 50 or w < 50:
+        return img
+
+    top_cut = 0
+    bottom_cut = h
+    left_cut = 0
+    right_cut = w
+
+    dark_rows = np.array([(arr[r, :] < 135).mean() for r in range(h)])
+    mean_rows = np.array([arr[r, :].mean() for r in range(h)])
+    std_rows = np.array([arr[r, :].std() for r in range(h)])
+
+    # [1] 하단 텍스트(캡션) 및 신문 여백 밴드 감지 (하단 40% 탐색)
+    search_limit_b = int(h * 0.55)
+    bottom_is_text_or_margin = (mean_rows[-10:].mean() > 175.0) or (dark_rows[-10:].mean() < 0.12)
+    if bottom_is_text_or_margin:
+        for r in range(h - 1, search_limit_b, -1):
+            if (dark_rows[r] > 0.22 and mean_rows[r] < 165.0) or (std_rows[r] > 35.0 and mean_rows[r] < 165.0):
+                bottom_cut = min(h, r + 2)
+                break
+
+    # [2] 상단 텍스트 침범 감지 (상단 35% 탐색)
+    search_limit_t = int(h * 0.35)
+    top_is_text_or_margin = (mean_rows[:10].mean() > 175.0) or (dark_rows[:10].mean() < 0.12)
+    if top_is_text_or_margin:
+        for r in range(0, search_limit_t):
+            if (dark_rows[r] > 0.22 and mean_rows[r] < 165.0) or (std_rows[r] > 35.0 and mean_rows[r] < 165.0):
+                top_cut = max(0, r - 2)
+                break
+
+    # [3] 좌측 세로쓰기 본문 글자 침범 감지 (좌측 25% 탐색)
+    search_limit_l = int(w * 0.25)
+    dark_cols = np.array([(arr[:, c] < 135).mean() for c in range(w)])
+    std_cols = np.array([arr[:, c].std() for c in range(w)])
+
+    blank_run = 0
+    blank_end = None
+    for c in range(0, search_limit_l):
+        if dark_cols[c] < 0.005 and std_cols[c] < 5.0:
+            blank_run += 1
+            if blank_run >= 10:
+                blank_end = c
+        else:
+            if blank_end is not None:
+                left_cut = c
+                break
+            blank_run = 0
+
+    # [4] 우측 세로쓰기 본문 글자 침범 감지 (우측 25% 탐색)
+    search_limit_r = int(w * 0.75)
+    blank_r_run = 0
+    blank_r_start = None
+    for c in range(w - 1, search_limit_r, -1):
+        if dark_cols[c] < 0.005 and std_cols[c] < 5.0:
+            blank_r_run += 1
+            if blank_r_run >= 10:
+                blank_r_start = c
+        else:
+            if blank_r_start is not None:
+                right_cut = c
+                break
+            blank_r_run = 0
+
+    if (bottom_cut - top_cut) >= int(h * 0.40) and (right_cut - left_cut) >= int(w * 0.40):
+        return img.crop((left_cut, top_cut, right_cut, bottom_cut))
+    return img
+
+
 def crop_rectangle(
     image: Image.Image,
     box: Box,
     padding_ratio: float = 0.0,
+    auto_trim_text: bool = False,
 ) -> Image.Image:
-    """직사각형 영역을 잘라내어 반환합니다."""
+    """직사각형 영역을 잘라내어 반환합니다. auto_trim_text=True 시 캡션/활자 침범을 자동 제거합니다."""
     w, h = image.size
     box_px = denormalize_box(box, w, h, padding_ratio=padding_ratio)
-    return image.crop(box_px)
+    cropped = image.crop(box_px)
+    if auto_trim_text:
+        return trim_visual_asset_borders(cropped)
+    return cropped
 
 
 def crop_polygon_rgba(
@@ -304,17 +404,41 @@ def render_layout_overlay(
     return overlay_img
 
 
+def calculate_box_iou(box1: Box, box2: Box) -> float:
+    """두 정규화된 0~1000 Box [ymin, xmin, ymax, xmax] 간의 IoU (Intersection over Union)를 계산합니다."""
+    inter_ymin = max(box1.ymin, box2.ymin)
+    inter_xmin = max(box1.xmin, box2.xmin)
+    inter_ymax = min(box1.ymax, box2.ymax)
+    inter_xmax = min(box1.xmax, box2.xmax)
+
+    inter_w = max(0.0, inter_xmax - inter_xmin)
+    inter_h = max(0.0, inter_ymax - inter_ymin)
+    inter_area = inter_w * inter_h
+
+    area1 = max(0.0, box1.xmax - box1.xmin) * max(0.0, box1.ymax - box1.ymin)
+    area2 = max(0.0, box2.xmax - box2.xmin) * max(0.0, box2.ymax - box2.ymin)
+    union_area = area1 + area2 - inter_area
+
+    if union_area <= 0.0:
+        return 0.0
+    return inter_area / union_area
+
+
 def save_page_assets(
     image: Image.Image,
     page_result: PageLayoutResult,
     output_dir: Path,
-    padding_ratio: float = 0.01,
+    padding_ratio: float = 0.0,
     raw_page_result: Optional[PageLayoutResult] = None,
     verification_summary: Optional[Any] = None,
+    embedded_images: Optional[List[Any]] = None,
+    **kwargs: Any,
 ) -> Dict[str, Any]:
     """
     신문 지면 분석 결과를 정밀한 하위 폴더 구조(articles, visual_assets, standalone)와
     표준화된 아카이브 텍스트 포맷으로 분리 저장합니다.
+    PDF 내장 원본 이미지(embedded_images)가 전달된 경우 해당 영역과 지능형 IoU 매칭을 통해
+    재래스터화/크롭 열화 없는 100% 원본 해상도 이미지를 직접 추출하여 저장합니다.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     articles_dir = output_dir / "articles"
@@ -383,40 +507,94 @@ def save_page_assets(
     p_num = f"p{page_result.page_num:02d}" if page_result.page_num else "p01"
     global_prefix = f"{clean_date}_{p_num}"
 
+    failed_assets: List[Dict[str, Any]] = []
+
     for idx, asset in enumerate(page_result.visual_assets, start=1):
         try:
             safe_type = sanitize_filename(asset.asset_type)
             unique_name = f"{global_prefix}_{asset.id}_{safe_type}"
 
             cropped = None
-            if asset.shape_type == "irregular" and asset.polygon and len(asset.polygon) >= 3:
+            is_native_extracted = False
+            matched_emb = None
+
+            # (1) PDF 내장 원본 이미지와의 지능형 매칭 (IoU >= 0.65)
+            if embedded_images and asset.box:
+                best_emb = None
+                best_iou = 0.0
+                for emb in embedded_images:
+                    emb_box = getattr(emb, "box", None)
+                    if emb_box:
+                        iou = calculate_box_iou(asset.box, emb_box)
+                        if iou > best_iou:
+                            best_iou = iou
+                            best_emb = emb
+
+                if best_emb is not None and best_iou >= 0.65:
+                    emb_img = getattr(best_emb, "image", None)
+                    if emb_img is not None:
+                        cropped = emb_img.copy()
+                        is_native_extracted = True
+                        matched_emb = best_emb
+                        logger.info(
+                            f"[ImageAsset] 자산 '{asset.id}'에 대해 PDF 원본 임베드 이미지(IoU={best_iou:.2f}, 해상도={cropped.size}) 직접 추출 적용"
+                        )
+
+            # (2) 비정형 누끼 다각형 크롭 (원본 매칭되지 않은 경우)
+            if cropped is None and asset.shape_type == "irregular" and asset.polygon and len(asset.polygon) >= 3:
                 try:
                     cropped = crop_polygon_rgba(image, asset.polygon, padding_ratio=padding_ratio)
-                    # 전역 고유 파일명, 표준 파일명, 루트 호환 파일명 저장
                     global_img_path = visual_dir / f"{unique_name}.png"
                     sub_img_path = visual_dir / f"{asset.id}_{safe_type}.png"
                     root_img_path = output_dir / f"{asset.id}.png"
 
-                    cropped.save(global_img_path, format="PNG")
                     cropped.save(sub_img_path, format="PNG")
-                    cropped.save(root_img_path, format="PNG")
+                    _link_or_copy(sub_img_path, global_img_path)
+                    _link_or_copy(sub_img_path, root_img_path)
                     saved_files.extend([global_img_path.name, sub_img_path.name, root_img_path.name])
-                except Exception:
+                except Exception as p_err:
+                    logger.warning(f"[ImageAsset] 다각형 누끼 크롭 실패 (자산 '{asset.id}'): {p_err}")
+                    failed_assets.append({"asset_id": asset.id, "reason": f"Polygon crop failed: {p_err}"})
                     cropped = None
 
-            if cropped is None and asset.box:
-                cropped = crop_rectangle(image, asset.box, padding_ratio=padding_ratio)
+            # (3) 직사각형 바운딩 박스 크롭 또는 원본 이미지 저장
+            if cropped is not None:
+                ext = "png" if (cropped.mode == "RGBA" or (is_native_extracted and getattr(matched_emb, "raw_format", None) == "PNG")) else "jpg"
+                fmt = "PNG" if ext == "png" else "JPEG"
+
+                global_img_path = visual_dir / f"{unique_name}.{ext}"
+                sub_img_path = visual_dir / f"{asset.id}_{safe_type}.{ext}"
+                root_img_path = output_dir / f"{asset.id}.{ext}"
+
+                # 원본 스트림 바이트가 있으면 무손실 직접 저장
+                if is_native_extracted and matched_emb and getattr(matched_emb, "raw_bytes", None) and fmt == "JPEG":
+                    sub_img_path.write_bytes(matched_emb.raw_bytes)
+                else:
+                    save_img = cropped if fmt == "PNG" else cropped.convert("RGB")
+                    save_kwargs = {"quality": 95} if fmt == "JPEG" else {}
+                    save_img.save(sub_img_path, format=fmt, **save_kwargs)
+
+                _link_or_copy(sub_img_path, global_img_path)
+                _link_or_copy(sub_img_path, root_img_path)
+                saved_files.extend([global_img_path.name, sub_img_path.name, root_img_path.name])
+
+            elif asset.box:
+                cropped = crop_rectangle(image, asset.box, padding_ratio=padding_ratio, auto_trim_text=True)
 
                 global_img_path = visual_dir / f"{unique_name}.jpg"
                 sub_img_path = visual_dir / f"{asset.id}_{safe_type}.jpg"
                 root_img_path = output_dir / f"{asset.id}.jpg"
 
-                cropped.convert("RGB").save(global_img_path, format="JPEG", quality=95)
                 cropped.convert("RGB").save(sub_img_path, format="JPEG", quality=95)
-                cropped.convert("RGB").save(root_img_path, format="JPEG", quality=95)
+                _link_or_copy(sub_img_path, global_img_path)
+                _link_or_copy(sub_img_path, root_img_path)
                 saved_files.extend([global_img_path.name, sub_img_path.name, root_img_path.name])
-        except Exception:
-            pass
+            else:
+                logger.warning(f"[ImageAsset] 자산 '{asset.id}'의 좌표(box/polygon)가 없어 저장을 건너뜁니다.")
+                failed_assets.append({"asset_id": asset.id, "reason": "No coordinates (box or polygon)"})
+        except Exception as a_err:
+            logger.warning(f"[ImageAsset] 시각 자산 '{asset.id}' 저장 중 예외 발생: {a_err}", exc_info=True)
+            failed_assets.append({"asset_id": asset.id, "reason": str(a_err)})
 
     # 5. 독립 요소(광고/공고 등) 크롭 저장
     for idx, std in enumerate(page_result.standalone_contents, start=1):
@@ -429,10 +607,10 @@ def save_page_assets(
                 root_ad_path = output_dir / f"{std.id}.jpg"
 
                 cropped.convert("RGB").save(sub_ad_path, format="JPEG", quality=90)
-                cropped.convert("RGB").save(root_ad_path, format="JPEG", quality=90)
+                _link_or_copy(sub_ad_path, root_ad_path)
                 saved_files.extend([sub_ad_path.name, root_ad_path.name])
-            except Exception:
-                pass
+            except Exception as std_err:
+                logger.warning(f"[Standalone] 독립 요소 '{std.id}' 저장 실패: {std_err}")
 
     # 6. CMS 웹 뉴스 업로드용 JSON 페이로드 자동 생성 (기사-사진 기하학적 매칭 포함)
     try:
@@ -440,8 +618,8 @@ def save_page_assets(
         cms_payloads = export_page_cms_articles(page_result, output_dir)
         for cp in cms_payloads:
             saved_files.append(f"{cp.newspaper_meta.get('original_article_id')}_cms.json")
-    except Exception:
-        pass
+    except Exception as cms_err:
+        logger.warning(f"[CMS Export] CMS 페이로드 생성 실패: {cms_err}")
 
     # 7. 디버그 오버레이 시각화 이미지 생성
     try:
@@ -449,8 +627,8 @@ def save_page_assets(
         overlay_path = output_dir / "debug_overlay.jpg"
         overlay.save(overlay_path, format="JPEG", quality=90)
         saved_files.append(overlay_path.name)
-    except Exception:
-        pass
+    except Exception as ov_err:
+        logger.warning(f"[Overlay] 디버그 오버레이 생성 실패: {ov_err}")
 
     return {
         "output_dir": str(output_dir),
@@ -458,6 +636,7 @@ def save_page_assets(
         "visual_dir": str(visual_dir),
         "standalone_dir": str(standalone_dir),
         "saved_files": saved_files,
+        "failed_assets": failed_assets,
         "article_count": len(page_result.articles),
         "visual_asset_count": len(page_result.visual_assets),
         "standalone_count": len(page_result.standalone_contents),
