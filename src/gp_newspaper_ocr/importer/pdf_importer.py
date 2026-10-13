@@ -169,6 +169,8 @@ def probe_pdf_page(
                         continue
 
                     # 2-B. 원본 DCTDecode(JPEG) 바이트 무손실 직접 추출 시도
+                    # 주의: PDF 인쇄용 CMYK/YCCK 인코딩된 JPEG는 일반 뷰어나 웹 브라우저에서 색상이 반전되어 표시되므로,
+                    # sRGB/RGB 또는 L(그레이스케일)인 경우에만 raw_bytes를 직접 사용하고, CMYK인 경우 PDFium이 정확히 색 보정한 RGB 비트맵을 사용합니다.
                     raw_bytes = None
                     raw_format = None
                     try:
@@ -178,8 +180,10 @@ def probe_pdf_page(
                             obj.extract(buf)
                             val = buf.getvalue()
                             if val and val.startswith(b"\xff\xd8"):  # JPEG magic bytes
-                                raw_bytes = val
-                                raw_format = "JPEG"
+                                with Image.open(io.BytesIO(val)) as check_im:
+                                    if check_im.mode in ("RGB", "L"):
+                                        raw_bytes = val
+                                        raw_format = "JPEG"
                     except Exception:
                         pass
 

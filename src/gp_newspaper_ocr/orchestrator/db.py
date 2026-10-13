@@ -60,11 +60,16 @@ def parse_path_hints(file_path: Path) -> PathHints:
     if m:
         hints.page_num = int(m.group(1))
 
-    # 호수: '(201호)' 또는 '제201호'
+    # 호수: '(201호)', '제201호', 또는 폴더명이 순수 숫자인 경우 (예: '445')
     for part in [p.stem] + [anc.name for anc in p.parents][:3]:
         m = re.search(r"(\d+)\s*호", part)
         if m:
             hints.issue_number = int(m.group(1))
+            break
+        # 폴더명이 순수 3~4자리 숫자인 경우 호수로 인식
+        m_pure = re.match(r"^(\d{1,4})$", part.strip())
+        if m_pure:
+            hints.issue_number = int(m_pure.group(1))
             break
 
     return hints
