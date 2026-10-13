@@ -596,6 +596,52 @@ def save_page_assets(
             logger.warning(f"[ImageAsset] 시각 자산 '{asset.id}' 저장 중 예외 발생: {a_err}", exc_info=True)
             failed_assets.append({"asset_id": asset.id, "reason": str(a_err)})
 
+    # 4-1. [누락 방지 안전망] PDF 내장 이미지 중 VLM이 박스를 놓친 독립 사진(크기 60px 이상, 비전면) 자동 구조화 보존
+    if embedded_images:
+        used_indices = {getattr(best_emb, "index", -1) for best_emb in [getattr(a, "_matched_emb", None) for a in page_result.visual_assets] if best_emb is not None}
+        for emb in embedded_images:
+            if getattr(emb, "is_full_page", False):
+                continue
+            emb_idx = getattr(emb, "index", -1)
+            # 이미 매칭된 임베드 이미지는 건너뜀
+            if emb_idx in used_indices:
+                continue
+            emb_box = getattr(emb, "box", None)
+            if not emb_box:
+                continue
+
+            # 이미 매칭된 VLM visual_asset과의 IoU가 0.4 이상인 경우 중복 추출 방지
+            is_already_covered = False
+            for v in page_result.visual_assets:
+                if v.box and calculate_box_iou(v.box, emb_box) >= 0.40:
+                    is_already_covered = True
+                    break
+            if is_already_covered:
+                continue
+
+            # 독립된 미추출 유효 사진(가로/세로 60px 이상)인 경우 자동 복원
+            emb_img = getattr(emb, "image", None)
+            if emb_img and emb_img.width >= 60 and emb_img.height >= 60:
+                recovered_id = f"img_auto_emb_{emb_idx}"
+                unique_name = f"{global_prefix}_{recovered_id}_photo"
+                logger.info(
+                    f"[ImageAsset] VLM이 놓친 PDF 내장 고유 사진 자동 복원: {recovered_id} (크기={emb_img.size})"
+                )
+
+                sub_img_path = visual_dir / f"{recovered_id}_photo.jpg"
+                global_img_path = visual_dir / f"{unique_name}.jpg"
+                root_img_path = output_dir / f"{recovered_id}.jpg"
+
+                emb_raw = getattr(emb, "raw_bytes", None)
+                if emb_raw and getattr(emb, "raw_format", None) == "JPEG":
+                    sub_img_path.write_bytes(emb_raw)
+                else:
+                    emb_img.convert("RGB").save(sub_img_path, format="JPEG", quality=95)
+
+                _link_or_copy(sub_img_path, global_img_path)
+                _link_or_copy(sub_img_path, root_img_path)
+                saved_files.extend([global_img_path.name, sub_img_path.name, root_img_path.name])
+
     # 5. 독립 요소(광고/공고 등) 크롭 저장
     for idx, std in enumerate(page_result.standalone_contents, start=1):
         if std.box:
