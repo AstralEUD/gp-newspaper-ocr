@@ -39,6 +39,45 @@ class PDFPageProbeResult:
     embedded_images: List[EmbeddedPDFImage]
 
 
+def is_clean_extracted_text(text: str) -> bool:
+    """
+    PDF 텍스트 레이어에서 추출된 문자열이 깨진 CID/PUA 폰트 인코딩 없이
+    실제 판독 가능한 정상 텍스트인지 검증합니다.
+    """
+    if not text:
+        return False
+    stripped = text.strip()
+    if len(stripped) < 20:
+        return False
+
+    non_ws = [c for c in stripped if not c.isspace()]
+    if not non_ws:
+        return False
+
+    total = len(non_ws)
+    corrupt_count = 0
+    readable_count = 0
+    for ch in non_ws:
+        cp = ord(ch)
+        if ch == "\ufffd" or (0xE000 <= cp <= 0xF8FF) or (cp < 32):
+            corrupt_count += 1
+        elif (
+            ("\uac00" <= ch <= "\ud7af")
+            or ("\u1100" <= ch <= "\u11ff")
+            or ("\u3130" <= ch <= "\u318f")
+            or ("\u3400" <= ch <= "\u4dbf")
+            or ("\u4e00" <= ch <= "\u9fff")
+            or ("\uf900" <= ch <= "\ufaff")
+            or ch.isalnum()
+            or ch in ".,!?;:'\"()[]{}%-~·…/「」『』<>〈〉《》"
+        ):
+            readable_count += 1
+
+    if (corrupt_count / total) >= 0.05:
+        return False
+    return (readable_count / total) >= 0.55
+
+
 def extract_pdf_box_text(
     page: pdfium.PdfPage,
     box: Box,
@@ -169,23 +208,24 @@ def probe_pdf_page(
                         continue
 
                     # 2-B. 원본 DCTDecode(JPEG) 바이트 무손실 직접 추출 시도
-                    # 주의: PDF 인쇄용 CMYK/YCCK 인코딩된 JPEG는 일반 뷰어나 웹 브라우저에서 색상이 반전되어 표시되므로,
-                    # sRGB/RGB 또는 L(그레이스케일)인 경우에만 raw_bytes를 직접 사용하고, CMYK인 경우 PDFium이 정확히 색 보정한 RGB 비트맵을 사용합니다.
+                    # 주의: 복합 변환 행렬(회전·반전 등 needs_render=True) 또는 CMYK/YCCK 인코딩 JPEG는
+                    # 뷰어 왜곡·색반전이 발생하므로, 무변환(not needs_render) sRGB/L JPEG인 경우에만 raw_bytes를 사용합니다.
                     raw_bytes = None
                     raw_format = None
-                    try:
-                        filters = obj.get_filters()
-                        if "DCTDecode" in filters:
-                            buf = io.BytesIO()
-                            obj.extract(buf)
-                            val = buf.getvalue()
-                            if val and val.startswith(b"\xff\xd8"):  # JPEG magic bytes
-                                with Image.open(io.BytesIO(val)) as check_im:
-                                    if check_im.mode in ("RGB", "L"):
-                                        raw_bytes = val
-                                        raw_format = "JPEG"
-                    except Exception:
-                        pass
+                    if not needs_render:
+                        try:
+                            filters = obj.get_filters()
+                            if "DCTDecode" in filters:
+                                buf = io.BytesIO()
+                                obj.extract(buf)
+                                val = buf.getvalue()
+                                if val and val.startswith(b"\xff\xd8"):  # JPEG magic bytes
+                                    with Image.open(io.BytesIO(val)) as check_im:
+                                        if check_im.mode in ("RGB", "L"):
+                                            raw_bytes = val
+                                            raw_format = "JPEG"
+                        except Exception:
+                            pass
 
                     l, b, r, t = obj.get_bounds()
                     obj_w = max(0.0, r - l)

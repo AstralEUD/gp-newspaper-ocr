@@ -8,28 +8,12 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 
-def _image_to_base64_data_uri(
-    image_input: Union[Path, str, Image.Image],
+def _encode_pil_to_data_uri(
+    pil_img: Image.Image,
     max_dimension: int = 3200,
     quality: int = 90,
 ) -> str:
-    """
-    이미지 경로 또는 PIL Image를 브라우저 렌더링에 적합한 Base64 Data URI 문자열로 변환합니다.
-    초고해상도 스캔본은 최대 3200px 수준으로 리사이즈하여 브라우저 메모리 부하를 줄이면서
-    8pt 미세 활자도 10배 확대 시 깨짐 없이 선명하게 표시되도록 합니다.
-    """
-    if isinstance(image_input, (str, Path)):
-        p = Path(image_input)
-        if not p.exists():
-            return ""
-        with Image.open(p) as img:
-            pil_img = img.copy()
-    elif isinstance(image_input, Image.Image):
-        pil_img = image_input
-    else:
-        return ""
-
-    # RGB 모드 보장
+    """PIL Image를 브라우저 렌더링용 JPEG Base64 Data URI 문자열로 인코딩합니다."""
     if pil_img.mode in ("RGBA", "P"):
         rgb_img = Image.new("RGB", pil_img.size, (255, 255, 255))
         if pil_img.mode == "RGBA":
@@ -50,6 +34,49 @@ def _image_to_base64_data_uri(
     pil_img.save(buf, format="JPEG", quality=quality, optimize=True)
     encoded = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{encoded}"
+
+
+@st.cache_data(max_entries=16, show_spinner=False)
+def _cached_file_to_data_uri(
+    resolved_path: str,
+    mtime_ns: int,
+    file_size: int,
+    max_dimension: int = 3200,
+    quality: int = 90,
+) -> str:
+    """파일 경로·수정시각·크기 기준 Base64 Data URI 캐시로 Streamlit rerun 시 재인코딩 병목을 방지합니다."""
+    p = Path(resolved_path)
+    if not p.exists():
+        return ""
+    with Image.open(p) as img:
+        return _encode_pil_to_data_uri(img.copy(), max_dimension=max_dimension, quality=quality)
+
+
+def _image_to_base64_data_uri(
+    image_input: Union[Path, str, Image.Image],
+    max_dimension: int = 3200,
+    quality: int = 90,
+) -> str:
+    """
+    이미지 경로 또는 PIL Image를 브라우저 렌더링에 적합한 Base64 Data URI 문자열로 변환합니다.
+    초고해상도 스캔본은 최대 3200px 수준으로 리사이즈하여 브라우저 메모리 부하를 줄이면서
+    8pt 미세 활자도 10배 확대 시 깨짐 없이 선명하게 표시되도록 합니다.
+    """
+    if isinstance(image_input, (str, Path)):
+        p = Path(image_input)
+        if not p.exists():
+            return ""
+        st_info = p.stat()
+        return _cached_file_to_data_uri(
+            str(p.resolve()),
+            st_info.st_mtime_ns,
+            st_info.st_size,
+            max_dimension=max_dimension,
+            quality=quality,
+        )
+    if isinstance(image_input, Image.Image):
+        return _encode_pil_to_data_uri(image_input, max_dimension=max_dimension, quality=quality)
+    return ""
 
 
 def render_deep_zoom_viewer(
@@ -279,7 +306,7 @@ def render_deep_zoom_viewer(
   <div class="toolbar">
     <div class="toolbar-left">
       <span style="font-size:12px; font-weight:700; color:#cbd5e1; margin-right:4px;">🔍 딥 줌 (10x)</span>
-      <button class="btn {'active' if not has_overlay else 'active'}" id="btnOrig" onclick="switchLayer('orig')">
+      <button class="btn active" id="btnOrig" onclick="switchLayer('orig')">
         🖼️ 스캔 원본
       </button>
       {"<button class='btn' id='btnOverlay' onclick='switchLayer(\"overlay\")'>📐 AI 오버레이</button>" if has_overlay else ""}
@@ -307,13 +334,13 @@ def render_deep_zoom_viewer(
   <!-- 뷰포트 -->
   <div class="viewport-container" id="viewport">
     <div class="zoom-stage" id="stage">
-      <img id="mainImage" class="zoom-image" src="{orig_b64}" alt="Newspaper Page">
+      <img id="mainImage" class="zoom-image" alt="Newspaper Page">
       <div id="focusBox" class="focus-highlight-box"></div>
     </div>
 
     <!-- 미니맵 -->
     <div class="minimap" id="minimap">
-      <img id="miniImage" src="{orig_b64}" alt="Minimap">
+      <img id="miniImage" alt="Minimap">
       <div class="minimap-rect" id="miniRect"></div>
     </div>
 
@@ -351,15 +378,26 @@ def render_deep_zoom_viewer(
   let dragStartX = 0;
   let dragStartY = 0;
 
+  let isInitialized = false;
+
   mainImage.onload = () => {{
     imgNaturalW = mainImage.naturalWidth || 1000;
     imgNaturalH = mainImage.naturalHeight || 1400;
-    if (focusBoxData && focusBoxData.ymin !== undefined) {{
-      applyFocusBox(focusBoxData);
+    if (!isInitialized) {{
+      isInitialized = true;
+      if (focusBoxData && focusBoxData.ymin !== undefined) {{
+        applyFocusBox(focusBoxData);
+      }} else {{
+        resetView();
+      }}
     }} else {{
-      resetView();
+      // 레이어 전환(원본 <-> 오버레이) 시 현재 줌/팬 상태를 그대로 유지
+      applyTransform();
     }}
   }};
+
+  mainImage.src = origSrc;
+  if (miniImage) miniImage.src = origSrc;
 
   function applyFocusBox(box) {{
     const topPx = (box.ymin / 1000.0) * imgNaturalH;

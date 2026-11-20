@@ -131,9 +131,12 @@ def test_schema_robust_guardrails():
     assert clamped_pt.x == 0.0
     assert clamped_pt.y == 1000.0
 
-    # 2. '1면', '3면' 문자열 형식 면수 자동 파싱
-    page = PageLayoutResult(page_num="1면", issue_date="1994-10-18")
+    # 2. '1면', '3면' 문자열 형식 면수 및 한국어 날짜 표기 자동 정규화
+    page = PageLayoutResult(page_num="1면", issue_date="1979년 7월 24일")
     assert page.page_num == 1
+    assert page.issue_date == "1979-07-24"
+    assert PageLayoutResult(issue_date="1979. 5. 28.").issue_date == "1979-05-28"
+    assert PageLayoutResult(issue_date="미상").issue_date == "미상"
 
     cont = ContinuationInfo(direction="3면에 계속", target_page="제3면")
     assert cont.direction == "to_page"

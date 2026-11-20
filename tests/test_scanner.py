@@ -57,7 +57,7 @@ def test_db_deduplicate_tasks(tmp_path: Path):
     db.set_task_status(t1_id, status="completed", issue_date="1994-10-18", page_num=1)
 
     # 중복 pending 등록 시뮬레이션 (동일 issue_date, page_num)
-    with db._get_connection() as conn:
+    with db._connection() as conn:
         conn.execute(
             "INSERT INTO page_tasks (task_id, file_path, issue_date, page_num, status, created_at, updated_at) "
             "VALUES ('dup_page_01', 'dup/path.jpg', '1994-10-18', 1, 'pending', '2026-01-01', '2026-01-01')"
@@ -76,13 +76,14 @@ def test_db_deduplicate_tasks(tmp_path: Path):
 
 
 @pytest.mark.anyio
-async def test_auto_dedup_and_batch_orchestrator(tmp_path: Path):
+async def test_auto_dedup_and_batch_orchestrator(tmp_path: Path, monkeypatch):
     from gp_newspaper_ocr.orchestrator.batch_runner import BatchOrchestrator
     from gp_newspaper_ocr.engine.gemini_client import GeminiVisionEngine
     from gp_newspaper_ocr.config import settings
 
-    settings.dataset_output_dir = tmp_path / "output"
-    settings.dataset_output_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = tmp_path / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "dataset_output_dir", out_dir)
 
     db_file = tmp_path / "auto_test.sqlite"
     db = CheckpointDatabase(db_file)
@@ -143,4 +144,70 @@ def test_scanned_file_info_hints_compatibility():
         hints={"issue_date": "1979-05-28", "page_num": 2},
     )
     assert item2.hints["page_num"] == 2
+
+
+def test_scanner_and_db_multipage_pdf_duplicate_detection(tmp_path: Path):
+    from reportlab.pdfgen import canvas
+
+    input_dir = tmp_path / "input"
+    folder_a = input_dir / "1990.05.01(100호)"
+    folder_b = input_dir / "copy_1990"
+    folder_a.mkdir(parents=True)
+    folder_b.mkdir(parents=True)
+
+    pdf_a = folder_a / "전체.pdf"
+    pdf_b = folder_b / "복사본.pdf"
+
+    c = canvas.Canvas(str(pdf_a))
+    c.drawString(72, 720, "Page 1")
+    c.showPage()
+    c.drawString(72, 720, "Page 2")
+    c.showPage()
+    c.save()
+    pdf_b.write_bytes(pdf_a.read_bytes())
+
+    db = CheckpointDatabase(tmp_path / "pdf_dup.sqlite")
+    reg_a = db.register_files([pdf_a])
+    assert reg_a == 2  # 2페이지 다중 분할 등록
+
+    # 동일 내용의 다중 페이지 PDF 복사본 재등록 시 중복 차단
+    reg_b = db.register_files([pdf_b])
+    assert reg_b == 0
+
+    # scanner에서도 _p01 접미사가 제거된 베이스 해시로 duplicate 판정
+    summary = scan_and_analyze_directory(input_dir, db=db)
+    assert any(d.file_name == "복사본.pdf" for d in summary.duplicate_files)
+    assert summary.new_files_count == 0
+
+
+def test_scanner_and_db_ignore_appledouble_and_macosx_junk(tmp_path: Path):
+    in_dir = tmp_path / "archive"
+    issue_dir = in_dir / "1995.03.01(401호)"
+    macosx_dir = in_dir / "__MACOSX" / "1995.03.01(401호)"
+    hidden_dir = in_dir / ".git"
+    issue_dir.mkdir(parents=True)
+    macosx_dir.mkdir(parents=True)
+    hidden_dir.mkdir(parents=True)
+
+    valid_img = issue_dir / "1면.tif"
+    appledouble = issue_dir / "._1면.tif"
+    macosx_img = macosx_dir / "1면.tif"
+    hidden_img = hidden_dir / "test.jpg"
+
+    Image.new("RGB", (40, 40), (255, 255, 255)).save(valid_img, format="TIFF")
+    appledouble.write_bytes(b"\x00\x05\x16\x07AppleDouble")
+    macosx_img.write_bytes(valid_img.read_bytes())
+    hidden_img.write_bytes(b"not-an-image")
+
+    db = CheckpointDatabase(tmp_path / "ignore_test.sqlite")
+    summary = scan_and_analyze_directory(in_dir, db=db)
+    assert summary.total_files_count == 1
+    assert summary.new_files_count == 1
+    assert [f.file_name for f in summary.new_files] == ["1면.tif"]
+
+    # DB 직접 등록 시에도 ._*, __MACOSX, 점 폴더는 자동 제외되어야 함
+    registered = db.register_files([valid_img, appledouble, macosx_img, hidden_img])
+    assert registered == 1
+    assert db.get_stats()["total"] == 1
+
 

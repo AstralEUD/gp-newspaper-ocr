@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from functools import lru_cache
 import re
+import unicodedata
 from typing import Dict, Optional
 
 try:
@@ -10,6 +12,77 @@ except ImportError:
     HANJA_LIB_AVAILABLE = False
 
 from gp_newspaper_ocr.models.schemas import PageLayoutResult, Article
+
+# CJK 통합 한자 + 확장 A + 호환 한자(U+F900~U+FAFF)
+_HANJA_CLASS = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_HANJA_ANNOTATION_PATTERN = re.compile(
+    rf"([{_HANJA_CLASS}]+)(?:\s*[\(\（]\s*([가-힣\s]+)\s*[\)\）])?"
+)
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+_HANGUL_JAMO_SPAN_RE = re.compile(r"[\uac00-\ud7a3\u1100-\u11ff]+")
+_TRAILING_SPACE_NL_RE = re.compile(r"[ \t]+\n")
+_MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+
+
+def normalize_ocr_text(text: str) -> str:
+    """
+    OCR 텍스트의 비표시 제어문자, 전각/비분리 공백, NFD 분리 한글 자모를 정제합니다.
+    (CJK 호환 한자 원형은 보존하기 위해 한글 자모 포함 구간만 선택적 NFC 정규화)
+    """
+    if not text:
+        return ""
+    cleaned = _ZERO_WIDTH_RE.sub("", text)
+    cleaned = cleaned.replace("\u00a0", " ").replace("\u3000", " ")
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+
+    if any("\u1100" <= ch <= "\u11ff" for ch in cleaned):
+        cleaned = _HANGUL_JAMO_SPAN_RE.sub(
+            lambda m: unicodedata.normalize("NFC", m.group(0)),
+            cleaned,
+        )
+
+    cleaned = _TRAILING_SPACE_NL_RE.sub("\n", cleaned)
+    cleaned = _MULTI_NEWLINE_RE.sub("\n\n", cleaned)
+    return cleaned.strip()
+
+
+def normalize_page_ocr_text(page_result: PageLayoutResult) -> PageLayoutResult:
+    """지면 전체(제호, 기사, 시각자산 캡션, 독립요소)의 OCR 텍스트를 일괄 정규화합니다."""
+    if page_result.masthead:
+        page_result.masthead = normalize_ocr_text(page_result.masthead)
+    if page_result.issue_number:
+        page_result.issue_number = normalize_ocr_text(page_result.issue_number)
+
+    for art in page_result.articles:
+        art.headline = normalize_ocr_text(art.headline) or "(제목 없음)"
+        if art.subtitle:
+            art.subtitle = normalize_ocr_text(art.subtitle)
+        if art.byline:
+            art.byline = normalize_ocr_text(art.byline)
+        if art.body_text:
+            art.body_text = normalize_ocr_text(art.body_text)
+
+    for va in page_result.visual_assets:
+        if va.caption:
+            va.caption = normalize_ocr_text(va.caption)
+        if va.context_text:
+            va.context_text = normalize_ocr_text(va.context_text)
+
+    for sc in page_result.standalone_contents:
+        if sc.title:
+            sc.title = normalize_ocr_text(sc.title)
+        if sc.body_text:
+            sc.body_text = normalize_ocr_text(sc.body_text)
+
+    return page_result
+
+
+def _is_hanja_char(ch: str) -> bool:
+    return (
+        ("\u3400" <= ch <= "\u4dbf")
+        or ("\u4e00" <= ch <= "\u9fff")
+        or ("\uf900" <= ch <= "\ufaff")
+    )
 
 # 대학 및 신문 기사에서 빈번하게 등장하는 대표적 한자 어휘 사전
 COMMON_HANJA_WORDS: Dict[str, str] = {
@@ -323,6 +396,62 @@ COMMON_HANJA_WORDS: Dict[str, str] = {
     "小講堂": "소강당",
     "談話": "담화",
     "談話文": "담화문",
+    "專講": "전강",
+    "專任講師": "전임강사",
+    "助敎授": "조교수",
+    "副敎授": "부교수",
+    "學報社": "학보사",
+    "本大學": "본대학",
+    "校旗": "교기",
+    "奉迎式": "봉영식",
+    "明倫": "명륜",
+    "靑寫眞": "청사진",
+    # 음운 변동 (不 + ㄷ/ㅈ, 六月/十月) 및 대학·인명 고유명사
+    "不足": "부족",
+    "不條理": "부조리",
+    "不實": "부실",
+    "不當": "부당",
+    "不振": "부진",
+    "不渡": "부도",
+    "不道德": "부도덕",
+    "不適切": "부적절",
+    "不注意": "부주의",
+    "不自然": "부자연",
+    "不正確": "부정확",
+    "不正直": "부정직",
+    "不調和": "부조화",
+    "不動産": "부동산",
+    "不作用": "부작용",
+    "不適合": "부적합",
+    "不正": "부정",
+    "不在": "부재",
+    "不自由": "부자유",
+    "不透明": "불투명",
+    "不拘": "불구",
+    "不可": "불가",
+    "不滿": "불만",
+    "不安": "불안",
+    "不便": "불편",
+    "不法": "불법",
+    "不信": "불신",
+    "不平": "불평",
+    "六月": "유월",
+    "十月": "시월",
+    "六二五": "육이오",
+    "安東大學報": "안동대학보",
+    "安東大學": "안동대학",
+    "安東大學校": "안동대학교",
+    "慶國大學報": "경국대학보",
+    "金學守": "김학수",
+    "金學長": "김학장",
+    "金總長": "김총장",
+    "金敎授": "김교수",
+    "金博士": "김박사",
+    "金武然": "김무연",
+    "金美貞": "김미정",
+    "金大中": "김대중",
+    "金泳三": "김영삼",
+    "金鍾泌": "김종필",
 }
 
 # 기본 단일 한자 음운 매핑 (단어 사전에 없는 개별 한자 음운 변환용)
@@ -340,7 +469,7 @@ COMMON_HANJA_CHARS: Dict[str, str] = {
     "選": "선", "擧": "거", "投": "투", "票": "표", "當": "당", "辭": "사",
     "任": "임", "就": "취", "退": "퇴", "代": "대", "幹": "간", "者": "자",
     "編": "편", "輯": "집", "說": "설", "社": "사", "企": "기", "劃": "획",
-    "報": "보", "道": "도", "文": "문", "化": "화", "政": "정", "治": "치",
+    "報": "보", "道": "도", "化": "화", "政": "정", "治": "치",
     "經": "경", "濟": "제", "環": "환", "境": "경", "施": "시", "設": "설",
     "空": "공", "間": "간", "寄": "기", "宿": "숙", "舍": "사", "食": "식",
     "堂": "당", "福": "복", "祉": "지", "改": "개", "善": "선", "推": "추",
@@ -356,47 +485,88 @@ COMMON_HANJA_CHARS: Dict[str, str] = {
     "績": "적", "評": "평", "價": "가", "講": "강", "義": "의", "受": "수",
     "申": "신", "請": "청", "變": "변", "更": "경", "時": "시", "養": "양",
     "目": "목", "履": "이", "修": "수", "點": "점", "數": "수", "基": "기",
-    "準": "준", "規": "규", "施": "시", "公": "공", "告": "고", "募": "모",
+    "規": "규", "公": "공", "告": "고", "募": "모",
     "集": "집", "拔": "발", "競": "경", "爭": "쟁", "率": "율", "合": "합",
-    "格": "격", "不": "불", "定": "정", "調": "조", "整": "정", "增": "증",
-    "減": "감", "設": "설", "廢": "폐", "止": "지", "統": "통", "離": "리",
-    "移": "이", "轉": "전", "築": "축", "修": "수", "工": "공", "完": "완",
+    "格": "격", "不": "불", "調": "조", "整": "정", "增": "증",
+    "減": "감", "廢": "폐", "止": "지", "離": "리",
+    "移": "이", "轉": "전", "築": "축", "工": "공", "完": "완",
     "了": "료", "着": "착", "竣": "준", "閉": "폐", "利": "리", "用": "용",
     "使": "사", "制": "제", "限": "한", "縮": "축", "小": "소", "强": "강",
     "緩": "완", "要": "요", "求": "구", "主": "주", "張": "장", "聲": "성",
     "明": "명", "立": "립", "場": "장", "拒": "거", "否": "부", "容": "용",
     "妥": "타", "決": "결", "裂": "렬", "斷": "단", "再": "재", "延": "연",
     "期": "기", "取": "취", "消": "소", "臨": "임", "特": "특", "別": "별",
-    "主": "주", "要": "요", "各": "각", "種": "종", "多": "다", "樣": "양",
+    "各": "각", "種": "종", "多": "다", "樣": "양",
     "共": "공", "單": "단", "獨": "독", "約": "약", "力": "력", "補": "보",
     "助": "조", "造": "조", "運": "운", "營": "영", "管": "관", "督": "독",
-    "査": "사", "確": "확", "認": "인", "檢": "검", "討": "토", "展": "전",
-    "示": "시", "賞": "상", "定": "정", "彰": "창", "式": "식", "典": "전",
-    "訪": "방", "問": "문", "招": "초", "請": "청", "演": "연", "室": "실",
-    "運": "운", "動": "동", "本": "본", "中": "중", "央": "앙", "支": "지",
+    "査": "사", "確": "확", "認": "인", "檢": "검",
+    "示": "시", "賞": "상", "彰": "창", "式": "식", "典": "전",
+    "訪": "방", "招": "초", "演": "연", "室": "실",
+    "動": "동", "本": "본", "中": "중", "央": "앙",
     "慶": "경", "北": "북", "安": "안", "東": "동", "邱": "구", "韓": "한",
     "府": "부", "財": "재", "市": "시", "廳": "청", "道": "도", "年": "년",
-    "月": "월", "日": "일", "時": "시", "分": "분", "秒": "초", "號": "호",
+    "月": "월", "日": "일", "分": "분", "秒": "초", "號": "호",
     "面": "면", "版": "판", "篇": "편", "章": "장", "節": "절", "條": "조",
-    "項": "항", "目": "목", "段": "단", "第": "제", "次": "차", "回": "회",
-    "人": "인", "民": "민", "國": "국", "家": "가", "世": "세", "界": "계",
+    "項": "항", "段": "단", "第": "제", "次": "차", "回": "회",
+    "人": "인", "民": "민", "家": "가", "世": "세", "界": "계",
 }
 
+_SURNAME_KIM_TITLES = (
+    "學長", "總長", "敎授", "博士", "處長", "部長", "課長", "院長", "局長",
+    "委員長", "會長", "議員", "記者", "先生", "氏", "君", "孃",
+)
+_NON_SURNAME_GOLD_PREFIXES = (
+    "金融", "金額", "金利", "金庫", "金錢", "金屬", "金剛", "金星", "金冠",
+    "金鑛", "金品", "金塊", "金貨", "金字", "金本", "金銀", "金石", "金言",
+    "金箔", "金婚", "金曜",
+)
 
+
+def _apply_korean_hanja_phonology(norm_word: str, hangul: str) -> str:
+    """한국어 한자 음운 규칙(不+ㄷ/ㅈ→부) 및 성씨(金+인명/직함→김)를 보정합니다."""
+    if not norm_word or not hangul or len(norm_word) != len(hangul):
+        return hangul
+
+    chars = list(hangul)
+    # 1. '不' 뒤에 초성 'ㄷ'(index=3) 또는 'ㅈ'(index=12)이 오면 '불' -> '부'
+    for i in range(len(norm_word) - 1):
+        if norm_word[i] == "不" and chars[i] == "불":
+            nxt = chars[i + 1]
+            if "가" <= nxt <= "힣":
+                cho_idx = (ord(nxt) - 0xAC00) // 588
+                if cho_idx in (3, 12):
+                    chars[i] = "부"
+
+    # 2. '金' 성씨 결합 규칙 (단독 1글자 '金'은 '금' 유지)
+    if norm_word.startswith("金") and len(norm_word) >= 2 and chars[0] == "금":
+        if not norm_word.startswith(_NON_SURNAME_GOLD_PREFIXES):
+            has_title = any(norm_word.endswith(t) for t in _SURNAME_KIM_TITLES)
+            if len(norm_word) == 3 or has_title:
+                chars[0] = "김"
+
+    return "".join(chars)
+
+
+@lru_cache(maxsize=4096)
 def convert_hanja_word_to_hangul(hanja_word: str) -> str:
-    """단일 한자 단어 또는 어절을 한글 독음으로 변환합니다."""
+    """단일 한자 단어 또는 어절을 한글 독음으로 변환합니다 (CJK 호환 한자 NFKC·음운 규칙 지원)."""
     if not hanja_word:
         return ""
 
-    # 1. 복합 어휘 사전에 등록되어 있는지 우선 확인
+    norm_word = unicodedata.normalize("NFKC", hanja_word)
+
+    # 1. 복합 어휘 사전에 등록되어 있는지 우선 확인 (원본 및 NFKC 정규화본 모두 확인)
     if hanja_word in COMMON_HANJA_WORDS:
         return COMMON_HANJA_WORDS[hanja_word]
+    if norm_word in COMMON_HANJA_WORDS:
+        return COMMON_HANJA_WORDS[norm_word]
 
     # 2. 대용량 한국어 한자 라이브러리(KS X 1001 및 Unihan 전역 한자) 활용 완전 변환
     if HANJA_LIB_AVAILABLE:
-        converted = hanja.translate(hanja_word, "substitution")
-        if not any('\u4e00' <= ch <= '\u9fff' for ch in converted):
-            return converted
+        for candidate in (hanja_word, norm_word):
+            converted = hanja.translate(candidate, "substitution")
+            if not any(_is_hanja_char(ch) for ch in converted):
+                return _apply_korean_hanja_phonology(norm_word, converted)
 
     # 3. 폴백: 복합 어휘 사전 및 내장 글자 사전 기반 탐욕적(Greedy) 전방 일치 변환
     result = []
@@ -407,20 +577,87 @@ def convert_hanja_word_to_hangul(hanja_word: str) -> str:
         # 긴 단어 우선 매칭 (최대 길이 8부터 2까지)
         for length in range(min(8, n - i), 1, -1):
             sub = hanja_word[i : i + length]
+            sub_norm = unicodedata.normalize("NFKC", sub)
             if sub in COMMON_HANJA_WORDS:
                 result.append(COMMON_HANJA_WORDS[sub])
                 i += length
                 matched = True
                 break
+            if sub_norm in COMMON_HANJA_WORDS:
+                result.append(COMMON_HANJA_WORDS[sub_norm])
+                i += length
+                matched = True
+                break
         if not matched:
             ch = hanja_word[i]
+            ch_norm = unicodedata.normalize("NFKC", ch)
             if HANJA_LIB_AVAILABLE:
-                result.append(hanja.translate(ch, "substitution"))
+                tr = hanja.translate(ch, "substitution")
+                if _is_hanja_char(tr):
+                    tr = hanja.translate(ch_norm, "substitution")
+                if not _is_hanja_char(tr):
+                    result.append(tr)
+                else:
+                    result.append(COMMON_HANJA_CHARS.get(ch, COMMON_HANJA_CHARS.get(ch_norm, ch)))
             else:
-                result.append(COMMON_HANJA_CHARS.get(ch, ch))
+                result.append(COMMON_HANJA_CHARS.get(ch, COMMON_HANJA_CHARS.get(ch_norm, ch)))
             i += 1
 
-    return "".join(result)
+    return _apply_korean_hanja_phonology(norm_word, "".join(result))
+
+
+# 문맥·성씨·관용 독음으로 복수 음가가 유효한 한자 (AI 교열/수동 검수 독음 보존용)
+_VALID_ALTERNATE_CHAR_READINGS: Dict[str, set[str]] = {
+    "金": {"금", "김"}, "金": {"금", "김"},
+    "年": {"년", "연"}, "六": {"육", "유", "륙"}, "十": {"십", "시"},
+    "不": {"불", "부"}, "車": {"차", "거"}, "樂": {"악", "락", "낙", "요"},
+    "說": {"설", "세", "열"}, "度": {"도", "탁"}, "率": {"율", "률", "솔"},
+    "殺": {"살", "쇄"}, "易": {"역", "이"}, "行": {"행", "항"},
+    "更": {"경", "갱"}, "復": {"복", "부"}, "省": {"성", "생"},
+    "見": {"견", "현"}, "降": {"강", "항"}, "切": {"절", "체"},
+    "龜": {"귀", "구", "균"}, "句": {"구", "귀"}, "惡": {"악", "오"},
+    "便": {"편", "변"}, "數": {"수", "삭", "촉"}, "讀": {"독", "두"},
+    "洞": {"동", "통"}, "北": {"북", "배"}, "暴": {"폭", "포"},
+    "參": {"참", "삼"}, "茶": {"다", "차"}, "宅": {"택", "댁"},
+    "李": {"이", "리"}, "李": {"이", "리"}, "羅": {"나", "라"}, "羅": {"나", "라"},
+    "柳": {"유", "류"}, "柳": {"유", "류"}, "林": {"임", "림"}, "林": {"임", "림"},
+    "盧": {"노", "로"}, "盧": {"노", "로"}, "梁": {"양", "량"}, "梁": {"양", "량"},
+    "呂": {"여", "려"}, "呂": {"여", "려"}, "廉": {"염", "렴"}, "廉": {"염", "렴"},
+    "劉": {"유", "류"}, "劉": {"유", "류"}, "陸": {"육", "륙"}, "陸": {"육", "륙"},
+    "龍": {"용", "룡"}, "龍": {"용", "룡"},
+}
+
+
+def _is_dueum_variant(c1: str, c2: str) -> bool:
+    """두 한글 음절이 두음법칙(초성 ㄹ↔ㄴ↔ㅇ, 중성·종성 동일) 변이인지 판별합니다."""
+    if not (c1 and c2 and "가" <= c1 <= "힣" and "가" <= c2 <= "힣"):
+        return False
+    o1 = ord(c1) - 0xAC00
+    o2 = ord(c2) - 0xAC00
+    cho1, rem1 = divmod(o1, 588)
+    cho2, rem2 = divmod(o2, 588)
+    if rem1 != rem2:
+        return False
+    # 초성 인덱스: ㄴ=2, ㄹ=5, ㅇ=11
+    return {cho1, cho2} <= {2, 5, 11}
+
+
+def _is_valid_contextual_reading(hanja_block: str, existing: str, standard: str) -> bool:
+    """기존 병기 독음이 성씨·관용·어두 두음법칙 범위 내에서 유효한 문맥 독음인지 확인합니다."""
+    if len(existing) != len(hanja_block) or len(standard) != len(hanja_block):
+        return False
+    for idx, (h_ch, ex_ch, std_ch) in enumerate(zip(hanja_block, existing, standard)):
+        if ex_ch == std_ch:
+            continue
+        h_norm = unicodedata.normalize("NFKC", h_ch)
+        alt_set = _VALID_ALTERNATE_CHAR_READINGS.get(h_ch) or _VALID_ALTERNATE_CHAR_READINGS.get(h_norm)
+        if alt_set and ex_ch in alt_set:
+            continue
+        # 어두(첫 음절 또는 단독 1자 접미사)에서의 두음법칙 변이 허용 (예: 年(년) vs 연)
+        if idx == 0 and _is_dueum_variant(ex_ch, std_ch):
+            continue
+        return False
+    return True
 
 
 def annotate_hanja_with_hangul(text: str) -> str:
@@ -430,15 +667,13 @@ def annotate_hanja_with_hangul(text: str) -> str:
         -> '대한 測定方法(측정방법)등의 하나이며 心理檢査(심리검사)의 原理(원리)인 知能檢査(지능검사)의 發達(발달)'
 
     - 이미 괄호로 한글이 정확히 병기되어 있는 경우(예: '發達(발달)')는 중복 병기하지 않습니다.
-    - 기존에 잘못되거나 불완전한 독음이 병기된 경우(예: '原理(원이)')는 정확한 표준 독음('原理(원리)')으로 자동 교정합니다.
+    - 성씨/관용/두음법칙 등 문맥상 유효한 기존 독음(예: '金大中(김대중)', '1988年(년)', '十月(시월)')은 보존합니다.
+    - 기존에 잘못되거나 불완전한 OCR 오인식 독음이 병기된 경우(예: '原理(원이)')는 표준 독음('原理(원리)')으로 교정합니다.
     - 한자 뒤의 괄호가 독음이 아닌 별도 문장/주석인 경우(예: '學生 (전원 참석)')는 괄호 구문을 보존합니다.
     - 미등록 희귀 한자 등으로 일부 글자가 한글로 변환되지 못하고 한자가 잔존하는 경우 원문을 보존합니다.
     """
     if not text:
         return ""
-
-    # 한자 블록과 뒤따르는 한글 괄호 감지
-    pattern = re.compile(r"([\u4e00-\u9fff]+)(?:\s*[\(\（]\s*([가-힣\s]+)\s*[\)\）])?")
 
     def _replace_match(match: re.Match) -> str:
         hanja_block = match.group(1)
@@ -446,7 +681,7 @@ def annotate_hanja_with_hangul(text: str) -> str:
 
         hangul_reading = convert_hanja_word_to_hangul(hanja_block)
         # 만약 한글로 전혀 변환되지 않았거나, 변환 결과에 여전히 한자가 남아있는 불완전 변환인 경우 원문 유지
-        if hangul_reading == hanja_block or any('\u4e00' <= ch <= '\u9fff' for ch in hangul_reading):
+        if hangul_reading == hanja_block or any(_is_hanja_char(ch) for ch in hangul_reading):
             return match.group(0)
 
         if existing_hangul:
@@ -454,6 +689,10 @@ def annotate_hanja_with_hangul(text: str) -> str:
             # 1. 이미 정확한 표준 독음이 병기되어 있는 경우 (예: 發達(발달)) -> 표준 병기 반환
             if clean_exist == hangul_reading:
                 return f"{hanja_block}({hangul_reading})"
+
+            # 1-B. 성씨·관용·어두 두음법칙 등 문맥상 유효한 독음(예: 金大中(김대중), 1988年(년), 十月(시월)) 보존
+            if _is_valid_contextual_reading(hanja_block, clean_exist, hangul_reading):
+                return f"{hanja_block}({clean_exist})"
 
             # 2. 음절 수가 동일하고 1글자 이하 차이나는 OCR 오인식 독음인 경우 (예: 原理(원이) -> 원리)
             #    단, 글자가 전혀 겹치지 않는 별도 단어/주석(예: 學生(참석))은 오독이 아닌 별도 주석으로 분류
@@ -469,7 +708,7 @@ def annotate_hanja_with_hangul(text: str) -> str:
 
         return f"{hanja_block}({hangul_reading})"
 
-    return pattern.sub(_replace_match, text)
+    return _HANJA_ANNOTATION_PATTERN.sub(_replace_match, text)
 
 
 def annotate_article_hanja(article: Article) -> Article:

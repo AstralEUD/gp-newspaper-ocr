@@ -2,13 +2,61 @@ from __future__ import annotations
 
 import os
 import json
-import base64
+import html
 import shutil
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 import logging
 
+from gp_newspaper_ocr.extractor.image_utils import sanitize_filename
+
 logger = logging.getLogger(__name__)
+
+
+def _find_visual_asset_file(
+    p_folder: Path,
+    clean_date: str,
+    p_num: str,
+    v_id: str,
+    v_type: str,
+) -> Optional[Path]:
+    """시각 자산 ID에 대응하는 실제 이미지 파일을 글로벌 접두사·레거시·PDF 내장 자산 순으로 탐색합니다."""
+    safe_type = sanitize_filename(v_type)
+    visual_dir = p_folder / "visual_assets"
+
+    cand_files = [
+        visual_dir / f"{clean_date}_{p_num}_{v_id}_{safe_type}.png",
+        visual_dir / f"{clean_date}_{p_num}_{v_id}_{safe_type}.jpg",
+        visual_dir / f"{v_id}_{safe_type}.png",
+        visual_dir / f"{v_id}_{safe_type}.jpg",
+        visual_dir / f"{v_id}_{v_type}.png",
+        visual_dir / f"{v_id}_{v_type}.jpg",
+    ]
+    for cand in cand_files:
+        if cand.exists() and cand.is_file():
+            return cand
+
+    if visual_dir.is_dir():
+        for ext in (".png", ".jpg", ".jpeg", ".webp"):
+            matches = sorted(
+                p for p in visual_dir.iterdir()
+                if p.is_file()
+                and p.suffix.lower() == ext
+                and (
+                    p.stem == v_id
+                    or p.stem.startswith(f"{v_id}_")
+                    or f"_{v_id}_" in p.stem
+                    or p.stem.endswith(f"_{v_id}")
+                )
+            )
+            if matches:
+                return matches[0]
+
+    for root_cand in (p_folder / f"{v_id}.png", p_folder / f"{v_id}.jpg"):
+        if root_cand.exists() and root_cand.is_file():
+            return root_cand
+
+    return None
 
 
 def generate_static_archive_website(
@@ -56,6 +104,12 @@ def generate_static_archive_website(
             overlay_rel = ""
             if overlay_file.exists():
                 dest_overlay = target_page_dir / "preview.jpg"
+                if dest_overlay.exists():
+                    try:
+                        if not dest_overlay.samefile(overlay_file):
+                            dest_overlay.unlink()
+                    except Exception:
+                        dest_overlay.unlink(missing_ok=True)
                 if not dest_overlay.exists():
                     try:
                         os.link(overlay_file, dest_overlay)
@@ -64,36 +118,37 @@ def generate_static_archive_website(
                 overlay_rel = f"pages/{p_folder.name}/preview.jpg"
 
             # 기사 및 첨부 사진 목록 가공
+            clean_date = (meta.get("issue_date") or "unknown_date").replace(".", "-").replace("/", "-")
+            raw_pnum = meta.get("page_num") or 1
+            p_num_tag = f"p{int(raw_pnum):02d}"
+
             processed_articles = []
             for art in meta.get("articles", []):
                 attached_images = []
                 for v_id in art.get("attached_image_ids", []):
-                    # 해당 asset 검색
                     found_v = next((v for v in meta.get("visual_assets", []) if v.get("id") == v_id), None)
                     v_type = found_v.get("asset_type", "photo") if found_v else "photo"
-                    
-                    # 파일 복사
-                    cand_files = [
-                        p_folder / "visual_assets" / f"{v_id}_{v_type}.jpg",
-                        p_folder / "visual_assets" / f"{v_id}_{v_type}.png",
-                        p_folder / f"{v_id}.jpg",
-                        p_folder / f"{v_id}.png",
-                    ]
-                    for cand in cand_files:
-                        if cand.exists():
-                            dest_img = target_page_dir / cand.name
-                            if not dest_img.exists():
-                                try:
-                                    os.link(cand, dest_img)
-                                except Exception:
-                                    shutil.copyfile(cand, dest_img)
-                            attached_images.append({
-                                "id": v_id,
-                                "type": v_type,
-                                "caption": found_v.get("caption", "") if found_v else "",
-                                "url": f"pages/{p_folder.name}/{cand.name}",
-                            })
-                            break
+
+                    cand = _find_visual_asset_file(p_folder, clean_date, p_num_tag, str(v_id), str(v_type))
+                    if cand is not None:
+                        dest_img = target_page_dir / cand.name
+                        if dest_img.exists():
+                            try:
+                                if not dest_img.samefile(cand):
+                                    dest_img.unlink()
+                            except Exception:
+                                dest_img.unlink(missing_ok=True)
+                        if not dest_img.exists():
+                            try:
+                                os.link(cand, dest_img)
+                            except Exception:
+                                shutil.copyfile(cand, dest_img)
+                        attached_images.append({
+                            "id": v_id,
+                            "type": v_type,
+                            "caption": found_v.get("caption", "") if found_v else "",
+                            "url": f"pages/{p_folder.name}/{cand.name}",
+                        })
 
                 processed_articles.append({
                     "id": art.get("id"),
@@ -119,13 +174,18 @@ def generate_static_archive_website(
         except Exception as e:
             logger.warning(f"Error processing {p_folder} for static archive: {e}")
 
-    # 2. JSON 데이터 저장
+    # 2. JSON 및 오프라인 지원 JS 데이터 번들 분리 저장 (index.html 크기 비대화 방지)
     data_json_path = export_target_dir / "archive_dataset.json"
     with open(data_json_path, "w", encoding="utf-8") as f:
         json.dump(archive_data, f, ensure_ascii=False, indent=2)
 
+    compact_json = json.dumps(archive_data, ensure_ascii=False).replace("</script>", "<\\/script>")
+    data_js_path = export_target_dir / "archive_dataset.js"
+    with open(data_js_path, "w", encoding="utf-8") as f:
+        f.write(f"window.__ARCHIVE_DATA__ = {compact_json};\n")
+
     # 3. 프리미엄 반응형 HTML 인터페이스 렌더링
-    html_content = _build_static_html(site_title, archive_data)
+    html_content = _build_static_html(site_title, total_pages=len(archive_data))
     index_html_path = export_target_dir / "index.html"
     with open(index_html_path, "w", encoding="utf-8") as f:
         f.write(html_content)
@@ -133,18 +193,19 @@ def generate_static_archive_website(
     return export_target_dir
 
 
-def _build_static_html(site_title: str, archive_data: List[Dict[str, Any]]) -> str:
-    data_json_str = json.dumps(archive_data, ensure_ascii=False)
-    
+def _build_static_html(site_title: str, total_pages: int = 0) -> str:
+    safe_site_title = html.escape(site_title or "디지털 신문 아카이브", quote=True)
+
     return f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{site_title}</title>
+<title>{safe_site_title}</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Pretendard:wght@300;400;500;600;700;800&family=Noto+Serif+KR:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard/dist/web/static/pretendard.css">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+KR:wght@400;700&display=swap" rel="stylesheet">
 <style>
   :root {{
     --bg-main: #f8fafc;
@@ -494,7 +555,7 @@ def _build_static_html(site_title: str, archive_data: List[Dict[str, Any]]) -> s
     <div class="brand">
       <div class="brand-icon">📰</div>
       <div>
-        <h1>{site_title}</h1>
+        <h1>{safe_site_title}</h1>
         <p>대학신문 AI 레이아웃 복원 및 디지털 아카이브 컬렉션</p>
       </div>
     </div>
@@ -511,19 +572,32 @@ def _build_static_html(site_title: str, archive_data: List[Dict[str, Any]]) -> s
       <span style="font-weight:700; font-size:16px;">수록 기사</span>
       <span class="badge-count" id="totalCount">0건</span>
     </div>
-    <div style="font-size:13px; color:var(--text-muted);">
-      전체 지면: <b>{len(archive_data)}장</b>
+    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+      <select id="yearFilter" onchange="handleSearch()" style="padding:6px 10px; border-radius:8px; border:1px solid var(--border); background:#fff; font-size:13px; color:var(--text-primary);">
+        <option value="">전체 연도</option>
+      </select>
+      <select id="categoryFilter" onchange="handleSearch()" style="padding:6px 10px; border-radius:8px; border:1px solid var(--border); background:#fff; font-size:13px; color:var(--text-primary);">
+        <option value="">전체 분류</option>
+      </select>
+      <span style="font-size:13px; color:var(--text-muted);">
+        전체 지면: <b>{total_pages}장</b>
+      </span>
     </div>
   </div>
 
   <div class="grid" id="articleGrid"></div>
+  <div id="loadMoreWrap" style="text-align:center; margin: 28px 0; display:none;">
+    <button id="loadMoreBtn" onclick="loadMoreArticles()" style="padding:10px 24px; border-radius:9999px; border:1px solid var(--border); background:#ffffff; color:var(--text-primary); font-weight:600; cursor:pointer; box-shadow:var(--shadow-sm);">
+      더 보기
+    </button>
+  </div>
 </main>
 
 <!-- 기사 상세 모달 -->
 <div class="modal-overlay" id="modalOverlay" onclick="closeModal(event)">
   <div class="modal" id="modalBox" onclick="event.stopPropagation()">
     <div class="modal-header">
-      <button class="modal-close" onclick="closeModal()">✕</button>
+      <button class="modal-close" onclick="closeModal()" aria-label="닫기">✕</button>
       <div id="modalMetaBar" class="modal-meta-bar"></div>
       <h2 id="modalTitle" class="modal-title"></h2>
       <div id="modalSubtitle" class="modal-subtitle"></div>
@@ -535,24 +609,86 @@ def _build_static_html(site_title: str, archive_data: List[Dict[str, Any]]) -> s
   </div>
 </div>
 
+<script src="archive_dataset.js"></script>
 <script>
-  const rawData = {data_json_str};
-  
-  // 전체 기사 평탄화
+  const PAGE_SIZE = 48;
   let allArticles = [];
-  rawData.forEach(page => {{
-    page.articles.forEach(art => {{
-      allArticles.push({{
-        ...art,
-        page_masthead: page.masthead,
-        page_date: page.issue_date,
-        page_number: page.issue_number,
-        page_num: page.page_num,
-        page_overlay: page.overlay_url,
-        folder_name: page.folder_name,
+  let filteredArticles = [];
+  let renderedCount = 0;
+
+  function escapeHtml(val) {{
+    if (val === null || val === undefined) return "";
+    return String(val)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }}
+
+  function flattenArchiveData(rawData) {{
+    const list = [];
+    (rawData || []).forEach(page => {{
+      (page.articles || []).forEach(art => {{
+        list.push({{
+          ...art,
+          page_masthead: page.masthead,
+          page_date: page.issue_date,
+          page_number: page.issue_number,
+          page_num: page.page_num,
+          page_overlay: page.overlay_url,
+          folder_name: page.folder_name,
+        }});
       }});
     }});
-  }});
+    return list;
+  }}
+
+  function cardMarkup(art, idx) {{
+    const hasThumb = art.attached_images && art.attached_images.length > 0;
+    const thumbUrl = hasThumb ? art.attached_images[0].url : (art.page_overlay || "");
+    const safeThumb = escapeHtml(thumbUrl);
+    const safeHeadline = escapeHtml(art.headline || "");
+    const safeCat = escapeHtml(art.category || "일반");
+    const safeDate = escapeHtml(art.page_date || "");
+    const safePageNum = escapeHtml(art.page_num || "");
+    const safeBody = escapeHtml(art.body_text || "");
+    const safeByline = escapeHtml(art.byline || "기자 미상");
+    const photoCnt = art.attached_images ? art.attached_images.length : 0;
+
+    return `
+      <div class="card" onclick="openModal(${{idx}})">
+        <div class="card-thumb">
+          ${{safeThumb ? `<img src="${{safeThumb}}" alt="${{safeHeadline}}" loading="lazy">` : `<span style="color:#64748b; font-size:28px;">📰</span>`}}
+        </div>
+        <div class="card-body">
+          <div class="card-meta">
+            <span class="card-category">${{safeCat}}</span>
+            <span>${{safeDate}}</span>
+            <span>${{safePageNum}}면</span>
+          </div>
+          <div class="card-title">${{safeHeadline}}</div>
+          <div class="card-desc">${{safeBody}}</div>
+          <div class="card-footer">
+            <span>✍️ ${{safeByline}}</span>
+            <span>${{photoCnt}}장의 사진</span>
+          </div>
+        </div>
+      </div>
+    `;
+  }}
+
+  function updateLoadMoreButton() {{
+    const wrap = document.getElementById("loadMoreWrap");
+    const btn = document.getElementById("loadMoreBtn");
+    const remaining = filteredArticles.length - renderedCount;
+    if (remaining > 0) {{
+      wrap.style.display = "block";
+      btn.innerText = `더 보기 (+${{Math.min(PAGE_SIZE, remaining)}}건 / 남은 ${{remaining}}건)`;
+    }} else {{
+      wrap.style.display = "none";
+    }}
+  }}
 
   function renderGrid(articles) {{
     const grid = document.getElementById("articleGrid");
@@ -566,51 +702,70 @@ def _build_static_html(site_title: str, archive_data: List[Dict[str, Any]]) -> s
           <div style="font-size:13px; margin-top:4px;">다른 검색어나 날짜로 검색해 보세요.</div>
         </div>
       `;
+      renderedCount = 0;
+      updateLoadMoreButton();
       return;
     }}
 
-    grid.innerHTML = articles.map((art, idx) => {{
-      const hasThumb = art.attached_images && art.attached_images.length > 0;
-      const thumbUrl = hasThumb ? art.attached_images[0].url : (art.page_overlay || "");
-      
-      return `
-        <div class="card" onclick="openModal(${{idx}})">
-          <div class="card-thumb">
-            ${{thumbUrl ? `<img src="${{thumbUrl}}" alt="${{art.headline}}" loading="lazy">` : `<span style="color:#64748b; font-size:28px;">📰</span>`}}
-          </div>
-          <div class="card-body">
-            <div class="card-meta">
-              <span class="card-category">${{art.category || '일반'}}</span>
-              <span>${{art.page_date}}</span>
-              <span>${{art.page_num}}면</span>
-            </div>
-            <div class="card-title">${{art.headline}}</div>
-            <div class="card-desc">${{art.body_text || ''}}</div>
-            <div class="card-footer">
-              <span>✍️ ${{art.byline || '기자 미상'}}</span>
-              <span>${{art.attached_images ? art.attached_images.length : 0}}장의 사진</span>
-            </div>
-          </div>
-        </div>
-      `;
-    }}).join("");
+    const sliceEnd = Math.min(PAGE_SIZE, articles.length);
+    renderedCount = sliceEnd;
+    grid.innerHTML = articles.slice(0, sliceEnd).map((art, idx) => cardMarkup(art, idx)).join("");
+    updateLoadMoreButton();
   }}
 
-  let filteredArticles = allArticles;
+  function loadMoreArticles() {{
+    const grid = document.getElementById("articleGrid");
+    const nextEnd = Math.min(renderedCount + PAGE_SIZE, filteredArticles.length);
+    if (nextEnd <= renderedCount) return;
+    const htmlChunk = filteredArticles
+      .slice(renderedCount, nextEnd)
+      .map((art, offset) => cardMarkup(art, renderedCount + offset))
+      .join("");
+    grid.insertAdjacentHTML("beforeend", htmlChunk);
+    renderedCount = nextEnd;
+    updateLoadMoreButton();
+  }}
 
-  function handleSearch() {{
+  let searchTimer = null;
+
+  function populateFilters(articles) {{
+    const yearSel = document.getElementById("yearFilter");
+    const catSel = document.getElementById("categoryFilter");
+    if (!yearSel || !catSel) return;
+
+    const years = Array.from(new Set(
+      articles.map(a => String(a.page_date || "").slice(0, 4)).filter(y => /^\\d{{4}}$/.test(y))
+    )).sort().reverse();
+    const cats = Array.from(new Set(
+      articles.map(a => a.category || "일반").filter(Boolean)
+    )).sort();
+
+    yearSel.innerHTML = `<option value="">전체 연도</option>` + years.map(y => `<option value="${{escapeHtml(y)}}">${{escapeHtml(y)}}년</option>`).join("");
+    catSel.innerHTML = `<option value="">전체 분류</option>` + cats.map(c => `<option value="${{escapeHtml(c)}}">${{escapeHtml(c)}}</option>`).join("");
+  }}
+
+  function runSearchNow() {{
     const query = document.getElementById("searchInput").value.trim().toLowerCase();
-    if (!query) {{
-      filteredArticles = allArticles;
-    }} else {{
-      filteredArticles = allArticles.filter(a => 
+    const yearVal = (document.getElementById("yearFilter") || {{ value: "" }}).value;
+    const catVal = (document.getElementById("categoryFilter") || {{ value: "" }}).value;
+
+    filteredArticles = allArticles.filter(a => {{
+      if (yearVal && !String(a.page_date || "").startsWith(yearVal)) return false;
+      if (catVal && (a.category || "일반") !== catVal) return false;
+      if (!query) return true;
+      return (
         (a.headline && a.headline.toLowerCase().includes(query)) ||
         (a.body_text && a.body_text.toLowerCase().includes(query)) ||
         (a.byline && a.byline.toLowerCase().includes(query)) ||
         (a.page_date && a.page_date.toLowerCase().includes(query))
       );
-    }}
+    }});
     renderGrid(filteredArticles);
+  }}
+
+  function handleSearch() {{
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(runSearchNow, 180);
   }}
 
   function openModal(idx) {{
@@ -620,13 +775,13 @@ def _build_static_html(site_title: str, archive_data: List[Dict[str, Any]]) -> s
     document.getElementById("modalTitle").innerText = art.headline || "";
     document.getElementById("modalSubtitle").innerText = art.subtitle || "";
     document.getElementById("modalSubtitle").style.display = art.subtitle ? "block" : "none";
-    
+
     document.getElementById("modalMetaBar").innerHTML = `
-      <span>🏷️ <b>${{art.page_masthead}}</b></span>
-      <span>📅 ${{art.page_date}}</span>
-      <span>📰 ${{art.page_number}} (${{art.page_num}}면)</span>
-      <span>✍️ ${{art.byline || '기자 미상'}}</span>
-      <span>📂 ${{art.category}}</span>
+      <span>🏷️ <b>${{escapeHtml(art.page_masthead || "")}}</b></span>
+      <span>📅 ${{escapeHtml(art.page_date || "")}}</span>
+      <span>📰 ${{escapeHtml(art.page_number || "")}} (${{escapeHtml(art.page_num || "")}}면)</span>
+      <span>✍️ ${{escapeHtml(art.byline || "기자 미상")}}</span>
+      <span>📂 ${{escapeHtml(art.category || "일반")}}</span>
     `;
 
     // 사진 렌더링
@@ -634,8 +789,8 @@ def _build_static_html(site_title: str, archive_data: List[Dict[str, Any]]) -> s
     if (art.attached_images && art.attached_images.length > 0) {{
       photosEl.innerHTML = art.attached_images.map(img => `
         <div class="modal-photo-item">
-          <img src="${{img.url}}" alt="사진 자산">
-          ${{img.caption ? `<div class="modal-photo-caption">${{img.caption}}</div>` : ''}}
+          <img src="${{escapeHtml(img.url || "")}}" alt="사진 자산">
+          ${{img.caption ? `<div class="modal-photo-caption">${{escapeHtml(img.caption)}}</div>` : ''}}
         </div>
       `).join("");
       photosEl.style.display = "flex";
@@ -652,8 +807,35 @@ def _build_static_html(site_title: str, archive_data: List[Dict[str, Any]]) -> s
     document.getElementById("modalOverlay").style.display = "none";
   }}
 
-  // 초기 렌더링
-  renderGrid(allArticles);
+  document.addEventListener("keydown", function(e) {{
+    if (e.key === "Escape") {{
+      closeModal();
+    }}
+  }});
+
+  async function initArchive() {{
+    if (Array.isArray(window.__ARCHIVE_DATA__)) {{
+      allArticles = flattenArchiveData(window.__ARCHIVE_DATA__);
+      filteredArticles = allArticles;
+      populateFilters(allArticles);
+      renderGrid(filteredArticles);
+      return;
+    }}
+    try {{
+      const resp = await fetch("archive_dataset.json");
+      if (resp.ok) {{
+        const data = await resp.json();
+        allArticles = flattenArchiveData(data);
+        filteredArticles = allArticles;
+      }}
+    }} catch (err) {{
+      console.warn("Failed to load archive_dataset.json:", err);
+    }}
+    populateFilters(allArticles);
+    renderGrid(filteredArticles);
+  }}
+
+  initArchive();
 </script>
 </body>
 </html>

@@ -6,10 +6,54 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, Set, Tuple
 from pydantic import BaseModel, Field, ConfigDict
 
-from gp_newspaper_ocr.orchestrator.db import CheckpointDatabase, make_task_id, parse_path_hints, PathHints
+from gp_newspaper_ocr.orchestrator.db import (
+    CheckpointDatabase,
+    make_task_id,
+    parse_path_hints,
+    PathHints,
+    _strip_page_hash_suffix,
+)
 
 
 VALID_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".pdf"}
+_IGNORED_FILE_NAMES = {"thumbs.db", "desktop.ini"}
+
+
+_IGNORED_DIR_NAMES = {
+    "__macosx",
+    ".git",
+    ".svn",
+    ".hg",
+    ".trashes",
+    ".spotlight-v100",
+    ".fseventsd",
+    ".temporaryitems",
+}
+
+
+def is_ignored_input_path(path: Path, root_dir: Optional[Path] = None) -> bool:
+    """macOS AppleDouble(._*), .DS_Store, __MACOSX, 시스템 숨김 파일/폴더 여부를 판별합니다."""
+    p = Path(path)
+    name = p.name
+    if not name or name.startswith(".") or name.lower() in _IGNORED_FILE_NAMES:
+        return True
+
+    if root_dir is not None:
+        try:
+            parts = p.resolve().relative_to(Path(root_dir).resolve()).parent.parts
+        except ValueError:
+            parts = p.parent.parts
+    else:
+        parts = p.parent.parts
+
+    for part in parts:
+        if part in {"", ".", ".."}:
+            continue
+        if part.lower() in _IGNORED_DIR_NAMES:
+            return True
+        if root_dir is not None and part.startswith("."):
+            return True
+    return False
 
 
 _FILE_HASH_CACHE: Dict[Tuple[str, float, int], str] = {}
@@ -102,7 +146,7 @@ def scan_and_analyze_directory(
     seen_task_ids: Dict[str, Path] = {}
 
     if db:
-        tasks = db.get_all_tasks(limit=10000)
+        tasks = db.get_all_tasks(limit=50000)
         for t in tasks:
             db_task_map[t.task_id] = t
             try:
@@ -110,12 +154,17 @@ def scan_and_analyze_directory(
                 db_path_map[norm_p] = t
                 if t.file_hash:
                     seen_hashes[t.file_hash] = Path(t.file_path)
+                    base_h = _strip_page_hash_suffix(t.file_hash)
+                    if base_h:
+                        seen_hashes.setdefault(base_h, Path(t.file_path))
             except Exception:
                 pass
 
     found_paths = sorted([
         p for p in target_dir.rglob("*")
-        if p.is_file() and p.suffix.lower() in VALID_EXTENSIONS
+        if p.is_file()
+        and p.suffix.lower() in VALID_EXTENSIONS
+        and not is_ignored_input_path(p, root_dir=target_dir)
     ])
 
     summary = FolderScanSummary(
@@ -146,6 +195,9 @@ def scan_and_analyze_directory(
                 f_h = compute_fast_file_hash(p)
             if f_h:
                 seen_hashes[f_h] = p
+                base_h = _strip_page_hash_suffix(f_h)
+                if base_h:
+                    seen_hashes.setdefault(base_h, p)
             seen_task_ids[tid] = p
             if len(summary.registered_files) < 100:
                 summary.registered_files.append(

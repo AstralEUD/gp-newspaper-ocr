@@ -6,9 +6,10 @@
 
 ## 🌟 주요 기능 및 최신 개선 사항
 
-1. **Gemini 3.8 Flash 기본 탑재**:
-   - 최신 초고속 비전-언어 모델(`gemini-3.8-flash`)을 기본 모델로 지정하여 대량 신문 지면의 빠른 레이아웃 분해 및 텍스트 구조화를 실현합니다.
-   - 필요 시 `gemini-2.5-flash`, `gemini-2.0-pro` 또는 오프라인 모의 시뮬레이션(Mock) 모드로 즉시 전환 가능.
+1. **최신 Gemini 4 Hydrogen + 로컬 GPU Gemma 4 (`ollama/gemma4:12b-it-qat`) 기본 탑재**:
+   - **1차 VLM/OCR 기본 모델 (`gemini-4-hydrogen`)**: Google 최신 Gemini 4 Hydrogen 모델을 기본 탑재하여 고밀도 한자·다단 세로쓰기 지면의 레이아웃 분해 및 원문 충실 전사를 수행합니다 (`gemini-4-argon`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.8-flash` 등 즉시 전환 가능).
+   - **독해율·캡션 정밀화 파이프라인**: Per-Part 고해상도 `media_resolution` + 4:4:4 JPEG 인코딩 + Gemini 4 `ThinkingConfig` + **Stage-2 고해상도 사진 캡션 재전사·본문 분리** + **1.5차 적응형 정밀 크롭 재독해(Adaptive Precision Crop Re-OCR)** 로 `[판독불가]`·자모 깨짐·캡션 오독을 집중 복원합니다.
+   - **2차 텍스트·캡션 교열 기본 (`ollama/gemma4:12b-it-qat` 로컬 GPU / 폴백 `k-exaone_v2.5`)**: 로컬 GPU Gemma 4를 기본 2차 교열 엔진으로 사용하며(`gemini-3.5-flash-lite`, LG AI연구원 **K-EXAONE 2.5** `https://api.exaone.ai/v1` 즉시 전환 및 자동 폴백 지원), 전수 숫자/길이 보존/판독불가/옛 표기 가드레일로 요약 및 수치 변조 환각을 원천 차단합니다.
 
 2. **지면 다중 파일 업로드 (Multi-Upload) 지원**:
    - 웹 대시보드에서 수십 장의 지면 스캔 이미지(JPG, PNG, TIF)를 한 번에 드래그 앤 드롭으로 업로드.
@@ -99,23 +100,40 @@ streamlit run src/gp_newspaper_ocr/ui/app.py
 * **배치 제어**: 대량 4,000장 지면 일괄 시작/일시 중지 및 진행 게이지
 * **시각적 검수(QA)**: 좌측 레이아웃 오버레이 비교, 투명 누끼 체커보드 프리뷰, 기사 텍스트 인라인 수정 및 ZIP 일괄 다운로드
 * **지면 간 연계 기사**: 다면 기사 자동 검색 및 병합
-* **설정**: Gemini 3.8 Flash 모델, 프롬프트, 여백 패딩 조절
+* **설정**: Gemini 4 Hydrogen 및 K-EXAONE 2.5 모델 선택, 해상도·Thinking·재독해 모드, 프롬프트, 여백 패딩 조절
+
+### 1-1. 로컬 GPU(Ollama) 모드 — Streamlit과 동시 자동 기동
+RTX 2080 Ti(11GB) 같은 로컬 GPU로 2차 교열을 처리해 API 비용과 지연을 줄입니다. 1차 VLM/1.5차 재독해는 Gemini를 그대로 사용합니다.
+```bash
+winget install Ollama.Ollama          # 최초 1회
+newspaper-ocr serve                   # 또는 start_app.bat 더블클릭
+newspaper-ocr serve --profile safe    # VRAM이 부족할 때 (컨텍스트 8192 / 병렬 1)
+newspaper-ocr serve --no-llm          # Streamlit만 기동
+```
+* `serve`는 전용 포트(기본 11500)에 Ollama를 띄우고(`OLLAMA_CONTEXT_LENGTH` 등 적용), 모델(`gemma4:12b-it-qat`, 약 7.2GB)이 없으면 내려받은 뒤 워밍업하고 Streamlit을 함께 기동합니다. 창을 닫으면 자신이 띄운 프로세스만 함께 종료됩니다.
+* 설정의 2차 교열 모델 기본값은 `ollama/gemma4:12b-it-qat`입니다(`.env`의 `VERIFIER_MODEL`).
+* 로컬 서버 장애 시 `VERIFIER_FALLBACK_MODEL`(기본 `k-exaone_v2.5`)로 자동 전환되며, 폴백이 없으면 배치를 시작하지 않고 원인을 안내합니다.
+* 로그: `output_dataset/logs/launcher.log`, `output_dataset/logs/ollama_server.log`
+* 로컬 GPU 레이아웃 단독 검출 테스트: `newspaper-ocr detect-layout <이미지또는PDF> --overlay-out layout_debug.jpg` (`onnxruntime-directml` 필요, VLM Stage-1 사전 힌트 및 캡션 침범 보정에도 자동 연동됨)
 
 ### 2. 터미널 CLI 명령어
 ```bash
 # 1. data/input 폴더 파일 색인
 newspaper-ocr scan
 
-# 2. Gemini 3.8 Flash 배치 처리 실행 (최대 10개 지면)
-newspaper-ocr run --model gemini-3.8-flash --limit 10
+# 2. Gemini 4 Hydrogen + 로컬 Gemma 4 배치 처리 실행 (최대 10개 지면)
+newspaper-ocr run --model gemini-4-hydrogen --verifier-model ollama/gemma4:12b-it-qat --limit 10
 
 # 3. 지면 간 이어지는 기사 자동 병합
 newspaper-ocr merge-stories
 
-# 4. 전체 산출물 폴더 ZIP 일괄 압축
+# 4. ND소프트 등 언론사 CMS 대량 이관 패키지(CSV + 플랫 images/ + HTML + ZIP) 생성
+newspaper-ocr export-ndsoft --zip
+
+# 5. 전체 산출물 폴더 ZIP 일괄 압축
 newspaper-ocr zip-all
 
-# 5. 처리 통계 확인
+# 6. 처리 통계 확인
 newspaper-ocr stats
 ```
 

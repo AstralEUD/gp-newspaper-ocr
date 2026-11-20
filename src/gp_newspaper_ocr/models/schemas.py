@@ -5,6 +5,24 @@ from typing import List, Optional, Literal, Union, Any
 from pydantic import BaseModel, Field, field_validator, model_validator, PrivateAttr
 
 
+def normalize_issue_date(raw: Optional[str]) -> Optional[str]:
+    """'1979년 7월 24일', '1979. 7. 24', '1979/07/24' 등 다양한 발행일 표기를 YYYY-MM-DD 형식으로 정규화합니다."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    m = re.search(
+        r"(1[89]\d{2}|20\d{2})\s*[년.\-/_]\s*(\d{1,2})\s*[월.\-/_]\s*(\d{1,2})\s*일?",
+        text,
+    )
+    if m:
+        y, mo, d = m.groups()
+        if 1 <= int(mo) <= 12 and 1 <= int(d) <= 31:
+            return f"{y}-{int(mo):02d}-{int(d):02d}"
+    return text
+
+
 class Point(BaseModel):
     """정규화된 2D 좌표 (0 ~ 1000 스케일)"""
     x: float = Field(..., description="X 좌표 (0 ~ 1000)")
@@ -84,12 +102,13 @@ class ContinuationInfo(BaseModel):
     @classmethod
     def normalize_direction(cls, v: Any) -> str:
         s = str(v).lower().strip()
-        if "to" in s or "다음" in s or "계속" in s or "이어짐" in s:
-            return "to_page"
-        if "from" in s or "이전" in s or "앞" in s:
-            return "from_page"
         if s in {"none", "없음", ""}:
             return "none"
+        # "1면에서 계속", "이전 면에서 이어짐" 등 출발(from_page) 표현을 먼저 판별
+        if "from" in s or "에서" in s or "이전" in s or "앞" in s:
+            return "from_page"
+        if "to" in s or "다음" in s or "으로" in s or "계속" in s or "이어짐" in s:
+            return "to_page"
         return "none"
 
 
@@ -175,7 +194,16 @@ class PageLayoutResult(BaseModel):
     scan_quality_notes: Optional[str] = Field(
         None, description="스캔 품질 특이사항 (기울어짐, 접힘 음영, 비침 텍스트 등)"
     )
+    applied_deskew_angle: float = Field(
+        0.0, description="전처리 단계에서 적용된 수평 기울기 보정 각도 (도 단위, QA 재크롭 좌표 정합용)"
+    )
     _usage: dict = PrivateAttr(default_factory=dict)
+    _usage_by_model: dict = PrivateAttr(default_factory=dict)
+
+    @field_validator("issue_date", mode="before")
+    @classmethod
+    def parse_issue_date(cls, v: Any) -> Optional[str]:
+        return normalize_issue_date(v)
 
     @field_validator("page_num", mode="before")
     @classmethod

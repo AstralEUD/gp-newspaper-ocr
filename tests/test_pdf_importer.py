@@ -167,4 +167,19 @@ def test_probe_pdf_page_clamping_for_single_page(tmp_path: Path):
     assert img.size[0] > 0
 
 
+def test_is_clean_extracted_text():
+    from gp_newspaper_ocr.importer.pdf_importer import is_clean_extracted_text
+
+    clean = "1988년 국립경국대학교 신문사 창간 기념 학술 심포지엄이 본관 대강당에서 개최되었다."
+    assert is_clean_extracted_text(clean) is True
+
+    # PUA(Private Use Area) 깨진 CID 폰트 텍스트
+    corrupted_pua = "\ue001\ue002\ue003\ue004\ue005\ue006\ue007\ue008" * 5
+    assert is_clean_extracted_text(corrupted_pua) is False
+
+    # 너무 짧은 텍스트
+    assert is_clean_extracted_text("짧은 글") is False
+
+
+
 

@@ -10,14 +10,15 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "google-genai>=0.1.1",
+    "httpx>=0.27.0",
     "pydantic>=2.5.0",
     "pillow>=10.0.0",
     "numpy>=1.24.0",
     "streamlit>=1.30.0",
     "python-dotenv>=1.0.0",
-    "tqdm>=4.66.0",
     "pypdfium2>=4.0.0",
     "hanja>=0.15.0",
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]
@@ -26,6 +27,9 @@ dev = [
     "pytest-cov>=4.0.0",
     "reportlab>=4.0.0",
     "anyio>=4.0.0",
+]
+gpu-win = [
+    "onnxruntime-directml>=1.20.0",
 ]
 
 [project.scripts]

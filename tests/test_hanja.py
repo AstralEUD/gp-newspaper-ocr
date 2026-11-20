@@ -131,3 +131,51 @@ def test_annotate_hanja_preserves_suffixes_and_comments():
     assert "(참석)" in res_comment
 
 
+def test_annotate_cjk_compatibility_hanja():
+    # CJK 호환 한자(U+F900~U+FAFF): 論(U+F941), 金(U+F90A), 李(U+F9E1), 歷(U+F98C)
+    sample = "金총장과 李교수가 討論과 歷史 강연을 진행했다."
+    annotated = annotate_hanja_with_hangul(sample)
+    assert "金(금)" in annotated
+    assert "李(이)" in annotated
+    assert "討論(토론)" in annotated
+    assert "歷史(역사)" in annotated
+
+
+def test_normalize_ocr_text_nfd_and_zero_width():
+    from gp_newspaper_ocr.extractor.hanja_utils import normalize_ocr_text
+
+    # NFD 분해 한글 자모(\u1100\u1161\u11a8 -> 각) + zero-width(\u200b, \ufeff) + \u00a0 + 다중 빈 줄 + 호환 한자(討論)
+    raw = "첫줄\u200b\u00a0\u1100\u1161\u11a8 討論\ufeff  \n\n\n\n둘째줄\r\n"
+    normalized = normalize_ocr_text(raw)
+    assert normalized == "첫줄 각 討論\n\n둘째줄"
+    # 정규화 이후에도 호환 한자 원형이 유지되어 정상 독음 병기되는지 확인
+    annotated = annotate_hanja_with_hangul(normalized)
+    assert "討論(토론)" in annotated
+
+
+def test_hanja_phonology_bu_rules_and_surname_kim():
+    # 1. 不 + ㄷ/ㅈ -> 부 (음운 규칙), 그 외 불 유지
+    assert convert_hanja_word_to_hangul("不足") == "부족"
+    assert convert_hanja_word_to_hangul("不條理") == "부조리"
+    assert convert_hanja_word_to_hangul("不實") == "부실"
+    assert convert_hanja_word_to_hangul("不自由") == "부자유"
+    assert convert_hanja_word_to_hangul("不拘") == "불구"
+
+    # 2. 六月/十月 월명 음운 변동
+    assert convert_hanja_word_to_hangul("六月") == "유월"
+    assert convert_hanja_word_to_hangul("十月") == "시월"
+
+    # 3. 金 성씨 인명·직함은 김으로, 일반 명사는 금으로, 단독 1자는 금 유지
+    assert convert_hanja_word_to_hangul("金學守") == "김학수"
+    assert convert_hanja_word_to_hangul("金學長") == "김학장"
+    assert convert_hanja_word_to_hangul("金學守博士") == "김학수박사"
+    assert convert_hanja_word_to_hangul("金武然") == "김무연"
+    assert convert_hanja_word_to_hangul("金美貞") == "김미정"
+    assert convert_hanja_word_to_hangul("金剛山") == "금강산"
+    assert convert_hanja_word_to_hangul("金融界") == "금융계"
+    assert convert_hanja_word_to_hangul("金字塔") == "금자탑"
+    assert convert_hanja_word_to_hangul("金") == "금"
+
+
+
+

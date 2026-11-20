@@ -1,3 +1,4 @@
+import json
 import pytest
 from pathlib import Path
 from PIL import Image
@@ -253,5 +254,197 @@ def test_save_page_assets_raw_bytes_and_failed_assets(tmp_path: Path):
     # 2. 좌표가 없는 자산이 failed_assets에 추적되었는지 검증
     assert len(res["failed_assets"]) == 1
     assert res["failed_assets"][0]["asset_id"] == "img_no_box"
+
+
+def test_trim_visual_asset_borders_vectorized():
+    from PIL import ImageDraw
+    from gp_newspaper_ocr.extractor.image_utils import trim_visual_asset_borders
+
+    # 300x300 이미지: 흰색 신문 여백(상/하/좌/우) + 중앙 어두운 사진 영역(x: 40..260, y: 30..240)
+    img = Image.new("RGB", (300, 300), color=(250, 250, 250))
+    draw = ImageDraw.Draw(img)
+    # 중앙 사진 블록 (짙은 회색 톤)
+    draw.rectangle([40, 30, 260, 240], fill=(70, 75, 80))
+    # 좌/우 가장자리에 세로쓰기 글자 부스러기 얇은 선 시뮬레이션 (흰 여백 20px 바깥)
+    draw.line([(5, 60), (5, 180)], fill=(40, 40, 40), width=2)
+    draw.line([(295, 60), (295, 180)], fill=(40, 40, 40), width=2)
+
+    trimmed = trim_visual_asset_borders(img)
+    # 상/하/좌/우 여백과 외곽 부스러기가 제거되어 원래 300x300보다 작아지고 중앙 사진(~220x210)을 유지해야 함
+    assert trimmed.width < 290 and trimmed.width >= 200
+    assert trimmed.height < 280 and trimmed.height >= 190
+
+
+def test_trim_visual_asset_borders_gutter_jump_on_newsprint_and_stale_cleanup(tmp_path: Path):
+    from PIL import ImageDraw
+    import numpy as np
+    from gp_newspaper_ocr.extractor.image_utils import trim_visual_asset_borders
+
+    # 1. 황변 노이즈(배경 ~220, 노이즈) + 중앙 망점 사진 + 상단/하단 캡션 행 + 우측 세로 본문 열 시뮬레이션
+    rng = np.random.default_rng(42)
+    base = np.clip(rng.normal(220.0, 7.0, size=(320, 360, 3)), 185, 250).astype(np.uint8)
+    img = Image.fromarray(base)
+    draw = ImageDraw.Draw(img)
+    # 상단 본문 행 (y: 4..18) + 8px 여백 틈
+    draw.rectangle([20, 4, 260, 18], fill=(60, 60, 60))
+    # 하단 캡션 행 (y: 288..306) + 10px 여백 틈
+    draw.rectangle([20, 288, 250, 306], fill=(60, 60, 60))
+    # 우측 세로 본문 열 (x: 315..352) + 12px 여백 틈
+    for row in range(30, 270, 18):
+        draw.rectangle([315, row, 352, row + 10], fill=(65, 65, 65))
+    # 중앙 실제 사진 프레임 (x: 20..295, y: 28..275)
+    draw.rectangle([20, 28, 295, 275], fill=(75, 75, 75))
+
+    trimmed = trim_visual_asset_borders(img)
+    assert 240 <= trimmed.width <= 300
+    assert 215 <= trimmed.height <= 265
+
+    # 2. save_page_assets 재저장 시 삭제된 자산/이전 파일 정리 검증
+    out_dir = tmp_path / "1979-05-28_p01"
+    page_1 = PageLayoutResult(
+        issue_date="1979-05-28",
+        page_num=1,
+        articles=[],
+        visual_assets=[
+            ImageAsset(id="img_01", asset_type="photo", box=Box(ymin=100, xmin=100, ymax=400, xmax=400)),
+            ImageAsset(id="img_02", asset_type="illustration", box=Box(ymin=500, xmin=100, ymax=700, xmax=300)),
+        ],
+    )
+    save_page_assets(img, page_1, out_dir, padding_ratio=0.02, auto_trim_text=False)
+    assert (out_dir / "visual_assets" / "img_02_illustration.jpg").exists()
+
+    # img_02 제거 후 재저장 시 기존 img_02 파일이 남아있지 않아야 함
+    page_2 = PageLayoutResult(
+        issue_date="1979-05-28",
+        page_num=1,
+        articles=[],
+        visual_assets=[
+            ImageAsset(id="img_01", asset_type="photo", box=Box(ymin=100, xmin=100, ymax=400, xmax=400)),
+        ],
+    )
+    save_page_assets(img, page_2, out_dir, padding_ratio=0.02, auto_trim_text=False)
+    assert (out_dir / "visual_assets" / "img_01_photo.jpg").exists()
+    assert not (out_dir / "visual_assets" / "img_02_illustration.jpg").exists()
+    assert not (out_dir / "img_02.jpg").exists()
+
+
+def test_save_page_assets_cleans_stale_cms_legacy_and_resizes_overlay(tmp_path: Path):
+    out_dir = tmp_path / "1979-05-28_p03"
+    articles_dir = out_dir / "articles"
+    articles_dir.mkdir(parents=True)
+    # 과거 ID 체계 유령 파일 시뮬레이션
+    (articles_dir / "article_01_cms.json").write_text("{}", encoding="utf-8")
+    (out_dir / "article_article_01.txt").write_text("stale", encoding="utf-8")
+    (out_dir / "ad_old.jpg").write_bytes(b"stale")
+    (out_dir / "verification_summary.json").write_text("{}", encoding="utf-8")
+
+    # 3000x4000 초고해상도 이미지 -> overlay는 max_dimension(2200) 이하로 리사이즈되어야 함
+    hi_img = Image.new("RGB", (3000, 4000), color=(245, 245, 240))
+    page = PageLayoutResult(
+        issue_date="1979-05-28",
+        page_num=3,
+        articles=[
+            Article(
+                id="art_01",
+                headline="새 기사",
+                layout_segments=[LayoutSegment(seq=1, box=Box(ymin=100, xmin=100, ymax=300, xmax=500))],
+                body_text="본문",
+            )
+        ],
+    )
+    save_page_assets(hi_img, page, out_dir, raw_page_result=page, verification_summary=None)
+
+    assert (articles_dir / "art_01_cms.json").exists()
+    assert not (articles_dir / "article_01_cms.json").exists()
+    assert not (out_dir / "article_article_01.txt").exists()
+    assert not (out_dir / "ad_old.jpg").exists()
+    assert not (out_dir / "verification_summary.json").exists()
+
+    with Image.open(out_dir / "debug_overlay.jpg") as ov:
+        assert max(ov.size) <= 2200
+
+
+def test_captions_in_txt_md_manifest_and_single_asset_recrop_delete(tmp_path: Path):
+    from gp_newspaper_ocr.extractor.image_utils import (
+        delete_single_visual_asset,
+        format_article_md,
+        format_article_txt,
+        recrop_single_visual_asset,
+        save_page_text_assets,
+    )
+
+    page_img = Image.new("RGB", (1000, 1400), color=(250, 248, 242))
+    out_dir = tmp_path / "1983-04-12_p01"
+    page = PageLayoutResult(
+        issue_date="1983-04-12",
+        issue_number="제20호",
+        masthead="안동대신문",
+        page_num=1,
+        articles=[
+            Article(
+                id="art_01",
+                headline="캠퍼스 식목 행사",
+                body_text="교내 식목 행사가 성황리에 열렸다.",
+                attached_image_ids=["img_01", "img_02"],
+            )
+        ],
+        visual_assets=[
+            ImageAsset(
+                id="img_01",
+                asset_type="photo",
+                shape_type="rectangle",
+                box=Box(ymin=100, xmin=100, ymax=350, xmax=450),
+                caption="◀ 식목 행사에 참여한 학생들",
+            ),
+            ImageAsset(
+                id="img_02",
+                asset_type="illustration",
+                shape_type="rectangle",
+                box=Box(ymin=450, xmin=100, ymax=650, xmax=350),
+                caption="기념 식수 안내도",
+            ),
+        ],
+    )
+    save_page_assets(page_img, page, out_dir, auto_trim_text=False)
+
+    txt = format_article_txt(page.articles[0], page)
+    md = format_article_md(page.articles[0], page)
+    assert "[첨부 사진 및 캡션]" in txt
+    assert "◀ 식목 행사에 참여한 학생들" in txt
+    assert "### 📷 첨부 사진 및 캡션" in md
+    assert "기념 식수 안내도" in md
+
+    manifest_p = out_dir / "visual_assets" / "captions_manifest.json"
+    cap_txt_p = out_dir / "visual_assets" / "captions.txt"
+    assert manifest_p.is_file() and cap_txt_p.is_file()
+    manifest_data = json.loads(manifest_p.read_text(encoding="utf-8"))
+    assert manifest_data["asset_count"] == 2
+    assert manifest_data["assets"][0]["caption"] == "◀ 식목 행사에 참여한 학생들"
+
+    # 형제 시각 자산(img_02) 보존 여부 검증을 위해 sentinel 마커 저장
+    sibling_file = out_dir / "visual_assets" / "img_02_illustration.jpg"
+    sentinel_bytes = b"PRESERVED_SIBLING_BYTES"
+    sibling_file.write_bytes(sentinel_bytes)
+
+    updated_va1 = page.visual_assets[0].model_copy(
+        update={
+            "caption": "◀ 수정된 식목 행사 캡션",
+            "box": Box(ymin=110, xmin=110, ymax=340, xmax=440),
+        }
+    )
+    updated_page = page.model_copy(update={"visual_assets": [updated_va1, page.visual_assets[1]]})
+    recrop_single_visual_asset(page_img, updated_page, "img_01", out_dir)
+    assert sibling_file.read_bytes() == sentinel_bytes  # 형제 파일 훼손 없어야 함
+    assert "◀ 수정된 식목 행사 캡션" in manifest_p.read_text(encoding="utf-8")
+
+    # img_01만 삭제 시 img_02는 남아 있고 attached_image_ids에서 img_01만 제거됨
+    del_res = delete_single_visual_asset(updated_page, "img_01", out_dir, image=page_img)
+    assert sibling_file.exists() and sibling_file.read_bytes() == sentinel_bytes
+    assert not (out_dir / "visual_assets" / "img_01_photo.jpg").exists()
+    assert not (out_dir / "img_01.jpg").exists()
+    assert del_res["page_result"].articles[0].attached_image_ids == ["img_02"]
+    save_page_text_assets(del_res["page_result"], out_dir)
+    assert json.loads(manifest_p.read_text(encoding="utf-8"))["asset_count"] == 1
+
 
 
