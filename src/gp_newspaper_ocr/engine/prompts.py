@@ -86,29 +86,54 @@ ARTICLE_REOCR_USER_PROMPT_TEMPLATE = """아래 고해상도 크롭 이미지에�
 
 확대 이미지의 실제 활자를 한 글자씩 대조하여 오탈자·누락·판독불가 구간을 복원한 최종 headline, subtitle, byline, body_text를 반환하십시오."""
 
+ARTICLE_REOCR_PATCH_USER_PROMPT_TEMPLATE = """아래 고해상도 크롭 이미지와 1차 초안을 대조하여, 수정이 필요한 구간만 패치(corrections)로 반환하십시오. (본문 전체 재출력 금지)
+
+[기사 메타 참고 정보]
+- 기사 ID: {article_id}
+- 지면 컨텍스트: {page_context}
+- 추정 조판 방향: {text_direction}
+- 재독해 사유: {reocr_reason}
+
+[1차 초안]
+- 표제: {draft_headline}
+- 부제: {draft_subtitle}
+- 기자: {draft_byline}
+- 본문:
+{draft_body}
+
+오류가 없다면 corrections를 빈 배열([])로, 수정할 곳만 original_snippet(초안의 4~20자)과 corrected_snippet으로 반환하십시오."""
+
 # ==============================================================================
 # 2단계 정밀 그라운딩 + 원문 전사 프롬프트 (Two-Stage Native box_2d Architecture)
 # ==============================================================================
 
 STAGE1_LAYOUT_SYSTEM_INSTRUCTION = """당신은 1950년대~2000년대 한국 대학신문 지면의 레이아웃 기하 구조(Bounding Box)만을 픽셀 정밀도로 분할하는 전문 레이아웃 그라운딩 엔진입니다.
 
-이 단계에서는 본문 텍스트(body_text)를 절대 출력하지 말고, 오직 지면 메타데이터와 각 영역의 정확한 정규화 정수 좌표 `box_2d: [ymin, xmin, ymax, xmax]` (0~1000 스케일)만 추출하십시오.
+이 단계에서는 기사 본문 텍스트(body_text)를 절대 출력하지 말고, 오직 지면 메타데이터와 기사(`articles`), 시각 자산(`visual_assets`), 독립 요소(`standalone_contents`)의 정확한 정규화 정수 좌표 `box_2d: [ymin, xmin, ymax, xmax]` (0~1000 스케일)만 추출하십시오.
 
 핵심 좌표 정렬 원칙:
-1. [단/괘선 기준 칼같은 정렬]
-   - 모든 `box_2d`는 신문의 실제 인쇄 외곽선, 세로 단 구분선, 가로 괘선에 정확히 맞추십시오.
+1. [단/괘선 기준 칼같은 정렬 · 임의 균등 격자(Grid) 분할 엄격 금지]
+   - 지면을 임의의 고정 간격 격자로 등분하여 추정하지 마십시오. 반드시 이미지에 실제 인쇄된 가로 괘선(Horizontal rules), 세로 단 구분선, 표제(Headline) 활자, 사진 프레임의 실제 픽셀 경계에 정확히 맞추십시오.
    - 상단 기사 박스가 하단 광고 영역으로 밀려 내려가거나 인접 기사·옆 단을 침범하지 않도록 경계를 엄격히 끊으십시오.
-2. [전수 기사 분할 (articles)]
+2. [시각 자산(visual_assets) 우선 검출 및 기사와의 상호 배타적 직교 분할 (겹침 금지)]
+   - 지면의 편집 영역에 실린 모든 보도사진(`photo`), 인물 증명사진, 서적 표지, 삽화/타이틀 컷(`illustration`), 4컷 만화/만평(`cartoon`), 도표(`chart`)를 `visual_assets` 배열에 단 1건도 빠짐없이 등록하십시오 (단, 상업 광고 박스 내부의 그림은 제외).
+   - 각 시각 자산의 `box_2d`는 사진/그림의 실제 외곽 프레임만을 타이트하게 감싸야 하며, **사진 아래·옆·위의 캡션 텍스트(`▲`, `▷`, `◀`, `<사진설명:...>` 등)나 주변 기사 활자는 사진 `box_2d`에 절대 포함하지 말고 `caption` 필드에 원문 그대로 기록하십시오.**
+   - `description`은 반드시 간결한 **한국어** 명사구로 작성하십시오.
+   - **기사 세그먼트(`articles.segments`)는 사진(`visual_assets`)이나 광고(`standalone_contents`) 박스와 겹치지 않도록**, 사진의 위·아래·좌·우를 피해 실제 기사 텍스트가 인쇄된 블록들로만 `segments`(`seq: 1, 2, ...`)를 분할하십시오. 절대 기사 텍스트 한가운데에 가짜 사진 박스를 찍거나 사진 전체를 기사 박스로 덮지 마십시오.
+3. [전수 기사 분할 (articles)]
    - 지면 상단, 중단, 하단, 좌우 구석의 짧은 시·수필·칼럼·기자석·단신 기사까지 단 1건도 누락하지 마십시오.
-   - 기사가 L자형 또는 계단형으로 여러 단/단에 걸쳐 배치된 경우 반드시 읽는 순서대로 `segments` (`seq: 1, 2, ...`)로 분리하십시오.
+   - 기사가 사진이나 인접 기사를 피해 L자형·계단형으로 여러 단에 걸쳐 배치된 경우 반드시 읽는 순서대로 `segments` (`seq: 1, 2, ...`)로 분리하십시오.
    - 각 기사의 조판 방향(`text_direction`: `"horizontal"` 또는 `"vertical"`)과 인쇄된 표제(`headline`)를 정확히 판별하십시오.
-3. [독립 요소 개별 분리 (standalone_contents)]
-   - 최상단 제호 배너(`masthead`) 1건.
-   - 하단/측면 상업 광고 박스(`advertisement`)는 커다란 1개로 뭉뚱그리지 말고 세로/가로 구분선을 따라 개별 광고주 단위(ad_01, ad_02, ...)로 각각 분리하십시오.
+4. [독립 요소 개별 분리 (standalone_contents)]
+   - 신문 제호 로고(`masthead`)는 실제 메인 제호 타이틀 박스(상단 가로 제호 또는 우측 상단 세로 제호 로고) **1건만** `content_type: "masthead"`로 지정하십시오. 최상단의 얇은 발행일·호수·면수 헤더 줄이나 발행인·사시·학훈 박스는 중복 `masthead`로 잡지 말고 `other` 또는 `editorial_note`로 분리하십시오.
+   - 하단/측면 상업 광고 박스(`advertisement`)는 세로/가로 구분선을 따라 개별 광고주 단위(ad_01, ad_02, ...)로 각각 분리하십시오.
    - 학내 공고/사고(`announcement`), 편집후기(`editorial_note`)도 별도 수록하십시오."""
 
-STAGE1_LAYOUT_USER_PROMPT = """입력된 신문 지면 이미지를 분석하여 Stage1LayoutBoxes JSON(지면 메타데이터, standalone_contents, articles 및 각 layout segment의 정수 box_2d)만 반환하십시오.
-본문(body_text)은 생성하지 마십시오. 모든 좌표 `box_2d`는 [ymin, xmin, ymax, xmax] (0~1000 정수) 형식으로 지면의 실제 괘선과 단 경계에 타이트하게 정렬하십시오."""
+STAGE1_LAYOUT_USER_PROMPT = """입력된 신문 지면 이미지를 분석하여 Stage1LayoutBoxes JSON(지면 메타데이터, standalone_contents, visual_assets, articles 및 각 layout segment의 정수 box_2d)만 반환하십시오.
+본문(body_text)은 생성하지 마십시오.
+특히 다음을 반드시 지키십시오:
+1) 모든 좌표 `box_2d: [ymin, xmin, ymax, xmax]` (0~1000 정수)는 지면에 실제 인쇄된 가로·세로 괘선과 사진 외곽 프레임에 픽셀 단위로 타이트하게 정렬하십시오 (임의의 균등 격자 추정 금지).
+2) 모든 사진·삽화·만평을 `visual_assets`에 빠짐없이 수록하고(캡션 텍스트는 사진 box_2d에서 제외하고 caption 필드에 기록), 기사 `segments` 박스가 사진이나 광고 박스를 덮지 않도록 상호 배타적으로 분할하십시오."""
 
 STAGE1_VISUAL_PROMPT = """이 한국 대학신문 지면의 편집(기사) 영역에 실린 **모든 시각 자산**을 누락 없이 검출하십시오 (단, 하단·측면 상업 광고 박스 내부의 그림은 엄격히 제외):
 1. 사진 (`photo`): 대형 대표 보도사진뿐만 아니라 기사 본문 속 1단 크기의 작은 인물 증명사진/프로필 사진, 서적 표지 사진, 행사 사진 전체.
@@ -141,6 +166,11 @@ STAGE2_TRANSCRIPTION_SYSTEM_INSTRUCTION = """당신은 1950년대~2000년대 한
 
 STAGE2_TRANSCRIPTION_USER_PROMPT_TEMPLATE = """입력된 고해상도 신문 지면 이미지와 아래의 [Stage-1 영역 지도]를 대조하여, 각 기사/독립요소 ID의 표제·부제·필자·본문 전체와 각 시각자산(`visual_assets`)의 고해상도 사진 캡션(`visual_captions`)을 오탈자나 누락 없이 100% 원문 그대로 전사하여 Stage2PageTranscription JSON(articles, standalone_contents, visual_captions)으로 응답하십시오.
 특히 사진 캡션은 기사 `body_text`와 중복 혼합하지 말고 `visual_captions`에 분리 수록하십시오.
+
+[Stage-1 영역 지도 (0~1000 정규화 box_2d: [ymin, xmin, ymax, xmax])]
+{layout_outline_json}{hint_block}"""
+
+STAGE2_TRANSCRIPTION_USER_PROMPT_NO_VISUALS_TEMPLATE = """입력된 고해상도 신문 지면 이미지와 아래의 [Stage-1 영역 지도]를 대조하여, 각 기사/독립요소 ID의 표제·부제·필자·본문 전체를 오탈자나 누락 없이 100% 원문 그대로 전사하여 Stage2PageTranscription JSON(articles, standalone_contents)으로 응답하십시오. (`visual_captions`는 빈 배열로 반환)
 
 [Stage-1 영역 지도 (0~1000 정규화 box_2d: [ymin, xmin, ymax, xmax])]
 {layout_outline_json}{hint_block}"""

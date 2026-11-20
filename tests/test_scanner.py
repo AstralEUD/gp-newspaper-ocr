@@ -211,3 +211,16 @@ def test_scanner_and_db_ignore_appledouble_and_macosx_junk(tmp_path: Path):
     assert db.get_stats()["total"] == 1
 
 
+def test_scanner_skips_tongbon_when_individual_pages_exist(tmp_path: Path):
+    issue_dir = tmp_path / "500호"
+    issue_dir.mkdir(parents=True)
+    (issue_dir / "500호_01면.jpg").write_bytes(b"page1-content")
+    (issue_dir / "500호_02면.jpg").write_bytes(b"page2-content")
+    (issue_dir / "500호_통합본.jpg").write_bytes(b"merged-content")
+
+    db = CheckpointDatabase(tmp_path / "tongbon_test.sqlite")
+    summary = scan_and_analyze_directory(issue_dir, db=db)
+    assert [f.file_name for f in summary.new_files] == ["500호_01면.jpg", "500호_02면.jpg"]
+    assert [f.file_name for f in summary.duplicate_files] == ["500호_통합본.jpg"]
+
+

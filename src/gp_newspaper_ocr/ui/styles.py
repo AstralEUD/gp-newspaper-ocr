@@ -183,6 +183,7 @@ div[data-baseweb="tab-list"] {
     border-radius: 10px !important;
     padding: 4px !important;
     gap: 4px !important;
+    flex-wrap: wrap !important;
     margin-bottom: 16px !important;
 }
 

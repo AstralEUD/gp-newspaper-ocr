@@ -711,3 +711,54 @@ async def test_verifier_no_positional_overwrite_and_thoughts_tokens_and_timeout_
     assert out_p.articles[0].body_text == "첫 번째 원문"
     assert all(r.needs_reinspection for r in out_sum.articles_reports)
 
+
+@pytest.mark.anyio
+async def test_gemini_verifier_patch_thinking_off_and_integrated_captions():
+    from types import SimpleNamespace
+    from gp_newspaper_ocr.models.schemas import ImageAsset
+
+    ver = AITextVerifier(api_key="dummy-key", model_name="gemini-3.8-flash")
+    seen_configs = []
+
+    async def fake_gen_content(**kwargs):
+        seen_configs.append(kwargs["config"])
+        payload = {
+            "page_id": "1988-05-15_p1",
+            "articles_reports": [
+                {
+                    "article_id": "art_01",
+                    "headline_correction": None,
+                    "subtitle_correction": None,
+                    "corrections": [
+                        {"original_snippet": "대합의 학생들", "corrected_snippet": "대학의 학생들", "reason": "오독"}
+                    ],
+                    "confidence_score": 0.98,
+                    "needs_reinspection": False,
+                }
+            ],
+            "captions": [
+                {
+                    "asset_id": "img_01",
+                    "corrections": [
+                        {"original_snippet": "대합 축제", "corrected_snippet": "대학 축제", "reason": "오독"}
+                    ],
+                }
+            ],
+        }
+        meta = SimpleNamespace(prompt_token_count=100, candidates_token_count=40, thoughts_token_count=0, total_token_count=140)
+        return SimpleNamespace(text=json.dumps(payload, ensure_ascii=False), usage_metadata=meta)
+
+    ver.client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=fake_gen_content)))
+    page = PageLayoutResult(
+        issue_date="1988-05-15",
+        page_num=1,
+        articles=[Article(id="art_01", headline="제목", body_text="어제 대합의 학생들 모임이 열렸다.")],
+        visual_assets=[ImageAsset(id="img_01", asset_type="photo", caption="▲ 대합 축제 현장")],
+    )
+    updated_page, summary = await ver.verify_page_articles_batch_async(page, include_captions=True)
+    assert "대학의 학생들" in updated_page.articles[0].body_text
+    assert updated_page.visual_assets[0].caption == "▲ 대학 축제 현장"
+    assert getattr(summary, "_captions_applied", False) is True
+    assert len(seen_configs) == 1
+    assert getattr(seen_configs[0], "thinking_config", None) is not None
+

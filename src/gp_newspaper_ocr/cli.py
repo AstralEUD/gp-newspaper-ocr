@@ -8,7 +8,7 @@ _src_dir = str(Path(__file__).resolve().parent.parent)
 if _src_dir not in sys.path:
     sys.path.insert(0, _src_dir)
 
-from gp_newspaper_ocr.config import DEFAULT_LOCAL_LLM_MODEL, settings
+from gp_newspaper_ocr.config import DEFAULT_LOCAL_LLM_MODEL, has_vlm_credentials, is_openrouter_model, settings
 from gp_newspaper_ocr.orchestrator.db import CheckpointDatabase
 from gp_newspaper_ocr.orchestrator.scanner import scan_and_analyze_directory
 from gp_newspaper_ocr.orchestrator.batch_runner import BatchOrchestrator
@@ -268,13 +268,6 @@ def main():
     wc_parser.add_argument("--stopwords", type=str, nargs="*", default=[], help="추가 사용자 불용어")
     wc_parser.add_argument("--bundle", action="store_true", help="논문 제출용 통합 ZIP 패키지 추가 생성")
 
-    # detect-layout 명령어 (로컬 GPU DocLayout-YOLO ONNX 단독 테스트)
-    dl_parser = subparsers.add_parser("detect-layout", help="로컬 GPU로 신문 지면 레이아웃 영역(사진/제목/표/캡션) 즉시 검출")
-    dl_parser.add_argument("input", type=str, help="대상 이미지 또는 PDF 파일 경로")
-    dl_parser.add_argument("--page", type=int, default=1, help="PDF 입력 시 분석할 페이지 번호 (1부터 시작)")
-    dl_parser.add_argument("--conf", type=float, default=settings.local_layout_conf, help="신뢰도 임계값 (기본: 0.30)")
-    dl_parser.add_argument("--overlay-out", type=str, default=None, help="검출 박스 오버레이 이미지 저장 경로")
-
     args = parser.parse_args()
 
     if not args.command:
@@ -285,48 +278,6 @@ def main():
         from gp_newspaper_ocr.launcher import run_serve
 
         sys.exit(run_serve(model=args.model, profile=args.profile, port=args.port, no_llm=args.no_llm))
-
-    if args.command == "detect-layout":
-        import json
-        from PIL import Image, ImageOps
-        from gp_newspaper_ocr.engine.local_layout import (
-            get_local_layout_detector,
-            render_local_layout_overlay,
-        )
-
-        inp = Path(args.input)
-        if not inp.exists():
-            print(f"[오류] 입력 파일을 찾을 수 없습니다: {inp}")
-            sys.exit(1)
-        if inp.suffix.lower() == ".pdf":
-            import pypdfium2 as pdfium
-
-            doc = pdfium.PdfDocument(str(inp))
-            p_idx = max(0, min(len(doc) - 1, int(args.page) - 1))
-            pil_img = doc[p_idx].render(scale=max(1.0, settings.pdf_render_dpi / 72.0)).to_pil().convert("RGB")
-            doc.close()
-        else:
-            pil_img = ImageOps.exif_transpose(Image.open(inp)).convert("RGB")
-
-        detector = get_local_layout_detector(auto_download=True)
-        res = detector.detect(pil_img, conf_threshold=args.conf)
-        payload = {
-            "provider": res.provider,
-            "inference_ms": res.inference_ms,
-            "summary_counts": res.summary_counts,
-            "detections": [
-                {"label": d.label, "confidence": d.confidence, "box": d.box}
-                for d in res.detections
-            ],
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        if args.overlay_out and res.ok:
-            ov = render_local_layout_overlay(pil_img, res)
-            out_p = Path(args.overlay_out)
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            ov.save(out_p, quality=90)
-            print(f"[오버레이 저장] {out_p}")
-        return
 
     settings.ensure_directories()
     db = CheckpointDatabase(settings.checkpoint_db_path)
@@ -471,11 +422,13 @@ def main():
         print(f"[검색 색인 완료] 총 {cnt}건의 기사가 FTS5 데이터베이스에 색인되었습니다.")
 
     elif args.command == "run":
-        mock_mode = args.mock or (not settings.gemini_api_key)
+        has_creds = has_vlm_credentials(args.model, settings.gemini_api_key, settings.openrouter_api_key)
+        mock_mode = args.mock or (not has_creds)
         model_to_use = "mock" if mock_mode else args.model
 
-        if not settings.gemini_api_key and not args.mock:
-            print("[안내] GEMINI_API_KEY가 없어 모의(Mock) 시뮬레이션 모드로 실행합니다.")
+        if not has_creds and not args.mock:
+            missing_key_name = "OPENROUTER_API_KEY" if is_openrouter_model(args.model) else "GEMINI_API_KEY"
+            print(f"[안내] {missing_key_name}가 없어 모의(Mock) 시뮬레이션 모드로 실행합니다.")
 
         engine = GeminiVisionEngine(
             api_key="MOCK" if mock_mode else settings.gemini_api_key,
@@ -484,6 +437,8 @@ def main():
             thinking_level=args.thinking_level,
             media_resolution=args.media_resolution,
             reocr_model=args.reocr_model,
+            openrouter_api_key="MOCK" if mock_mode else settings.openrouter_api_key,
+            openrouter_base_url=settings.openrouter_base_url,
         )
         eff_verify = bool(settings.enable_ai_verification) and (not bool(args.no_verify))
         orchestrator = BatchOrchestrator(
@@ -494,6 +449,8 @@ def main():
             verifier_model=args.verifier_model,
             reocr_mode=args.reocr_mode,
             exaone_reasoning_effort=args.exaone_effort,
+            openrouter_api_key="MOCK" if mock_mode else settings.openrouter_api_key,
+            openrouter_base_url=settings.openrouter_base_url,
         )
 
         print(

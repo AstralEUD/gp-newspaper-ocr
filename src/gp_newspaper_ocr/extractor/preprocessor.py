@@ -28,9 +28,9 @@ def normalize_illumination(
     bg_small = paper_est.filter(ImageFilter.GaussianBlur(radius=radius))
     bg_full = np.asarray(bg_small.resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32)
 
-    target_bg = float(np.clip(np.percentile(bg_full[::4, ::4], 90), 210.0, 248.0))
+    target_bg = float(np.clip(np.percentile(bg_full[::4, ::4], 88), 175.0, 238.0))
     arr = np.asarray(img_rgb, dtype=np.float32)
-    gain = np.clip((target_bg / np.maximum(bg_full, 45.0))[:, :, None], 0.85, 2.2)
+    gain = np.clip((target_bg / np.maximum(bg_full, 45.0))[:, :, None], 0.92, 1.85)
     blended_gain = 1.0 + float(strength) * (gain - 1.0)
     out_arr = np.clip(arr * blended_gain, 0, 255).astype(np.uint8)
     return Image.fromarray(out_arr)
@@ -49,16 +49,16 @@ def _estimate_border_fill_color(image: Image.Image) -> Union[int, Tuple[int, ...
 
 def enhance_scan_contrast(
     image: Image.Image,
-    contrast_factor: float = 1.22,
-    sharpness_factor: float = 1.15,
+    contrast_factor: float = 1.14,
+    sharpness_factor: float = 1.12,
 ) -> Image.Image:
     """
     오래된 신문 스캔본의 흐릿한 인쇄 잉크 대비를 높이고 선명도를 개선합니다.
-    획 뭉개짐을 방지하기 위해 기본 계수를 최적화하되, 극저대비 스캔본(표준편차 < 32)은 자동 보강합니다.
+    단 구분 괘선과 흑백 사진 경계가 백색 포화로 소실되지 않도록 보수적으로 보정합니다.
     """
     gray_small = np.asarray(image.convert("L"), dtype=np.float32)[::4, ::4]
     gray_std = float(np.std(gray_small))
-    eff_contrast = max(contrast_factor, 1.35) if gray_std < 32.0 else contrast_factor
+    eff_contrast = max(contrast_factor, 1.24) if gray_std < 28.0 else contrast_factor
 
     # 1. 대비(Contrast) 향상
     enhancer = ImageEnhance.Contrast(image)
@@ -78,7 +78,7 @@ def attenuate_bleed_through(
     """
     얇은 신문지로 인해 뒷면 인쇄 텍스트가 비치는(Bleed-through) 잔상 노이즈를 감쇠합니다.
     high_threshold가 None이면 지면의 황변 정도(92백분위수 휘도)에 맞춰 임계값을 적응형으로 추정합니다.
-    (원문 옅은 잉크가 날아가지 않고 색조가 깨지지 않도록 휘도 마스크 기반으로 안전하게 보정)
+    (단 구분 얇은 괘선과 흑백 사진 테두리가 증발하지 않도록 배경 직전 휘도만 완만하게 감쇠)
     """
     img_rgb = image if image.mode == "RGB" else image.convert("RGB")
     arr = np.array(img_rgb, dtype=np.float32)
@@ -88,13 +88,13 @@ def attenuate_bleed_through(
 
     if high_threshold is None:
         bg_luma = float(np.percentile(luma[::4, ::4], 92))
-        eff_threshold = int(np.clip(bg_luma - 18.0, 175.0, 232.0))
+        eff_threshold = int(np.clip(bg_luma - 8.0, 180.0, 236.0))
     else:
         eff_threshold = high_threshold
 
     mask = luma > eff_threshold
     if np.any(mask):
-        arr[mask] = 255.0 - (255.0 - arr[mask]) * 0.35
+        arr[mask] = 255.0 - (255.0 - arr[mask]) * 0.60
 
     result_arr = np.clip(arr, 0, 255).astype(np.uint8)
     return Image.fromarray(result_arr)
@@ -238,14 +238,20 @@ def preprocess_for_ocr_and_archive(
     apply_illumination_norm: bool = True,
     apply_contrast: bool = True,
     apply_bleed_filter: bool = True,
+    is_digital_pdf: bool = False,
 ) -> Tuple[Image.Image, Image.Image, float]:
     """
     VLM 인식용 보정 이미지와 고품질 아카이브 원본 크롭용 베이스 이미지를 분리 생성합니다.
 
-    - vlm_image: 수평 보정 + 음영 정규화 + 비침 필터 + 대비 향상 (Gemini VLM의 OCR 및 레이아웃 정밀 인식 전용)
+    - is_digital_pdf=True 인 현대 전자출판 PDF 지면은 회전·조명·비침 보정을 생략해 원본 픽셀 정밀도를 100% 보존합니다.
+    - vlm_image: 수평 보정 + 완만한 음영 정규화 + 비침 필터 + 대비 향상 (괘선·사진 경계 보존)
     - archive_image: 수평 보정만 적용된 순수 원본 이미지 (사진/삽화/광고 크롭 시 인위적 대비/색조 왜곡 없는 보존 원본)
     - applied_angle: 적용된 회전 각도 (도 단위)
     """
+    if is_digital_pdf:
+        rgb = image if image.mode == "RGB" else image.convert("RGB")
+        return rgb, rgb, 0.0
+
     applied_angle = 0.0
     if apply_deskew:
         archive_base, applied_angle = deskew_newspaper_page(image)

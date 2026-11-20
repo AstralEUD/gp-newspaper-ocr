@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import difflib
+import hashlib
 import inspect
 import io
 import json
@@ -19,14 +21,30 @@ from pydantic import BaseModel, Field, field_validator
 from google import genai
 from google.genai import types
 
-from gp_newspaper_ocr.config import DEFAULT_REOCR_MODEL, DEFAULT_VISUAL_GROUNDING_MODEL, settings
+from gp_newspaper_ocr.config import (
+    DEFAULT_PDF_ROUTING_MODEL,
+    DEFAULT_REOCR_MODEL,
+    DEFAULT_STAGE2_MODEL,
+    DEFAULT_VISUAL_GROUNDING_MODEL,
+    OPENROUTER_DEFAULT_BASE_URL,
+    is_openrouter_model,
+    settings,
+)
+from gp_newspaper_ocr.engine.openrouter import (
+    build_openrouter_vlm_messages,
+    call_openrouter_chat_async,
+    call_openrouter_chat_sync,
+    to_gemini_compatible_response,
+)
 from gp_newspaper_ocr.engine.prompts import (
+    ARTICLE_REOCR_PATCH_USER_PROMPT_TEMPLATE,
     ARTICLE_REOCR_SYSTEM_INSTRUCTION,
     ARTICLE_REOCR_USER_PROMPT_TEMPLATE,
     STAGE1_LAYOUT_SYSTEM_INSTRUCTION,
     STAGE1_LAYOUT_USER_PROMPT,
     STAGE1_VISUAL_PROMPT,
     STAGE2_TRANSCRIPTION_SYSTEM_INSTRUCTION,
+    STAGE2_TRANSCRIPTION_USER_PROMPT_NO_VISUALS_TEMPLATE,
     STAGE2_TRANSCRIPTION_USER_PROMPT_TEMPLATE,
     SYSTEM_INSTRUCTION,
     USER_PROMPT_TEMPLATE,
@@ -58,6 +76,22 @@ class ArticleReOCRResult(BaseModel):
     notes: Optional[str] = Field(None, description="재독해 특이사항 메모")
 
 
+class ArticleReOCRPatchItem(BaseModel):
+    original_snippet: str = Field(..., description="1차 초안에 실제로 존재하는 수정 대상 구절")
+    corrected_snippet: str = Field(..., description="확대 이미지에서 판독한 교정 구절")
+
+
+class ArticleReOCRPatchResult(BaseModel):
+    """긴 기사의 1.5차 정밀 크롭 재독해용 패치 전용 스키마"""
+
+    headline: Optional[str] = Field(None, description="수정이 필요한 경우에만 교정된 표제")
+    subtitle: Optional[str] = Field(None, description="수정이 필요한 경우에만 교정된 부제")
+    byline: Optional[str] = Field(None, description="수정이 필요한 경우에만 교정된 기자명")
+    corrections: List[ArticleReOCRPatchItem] = Field(default_factory=list)
+    unreadable_count: int = Field(0)
+    notes: Optional[str] = Field(None)
+
+
 # ---------------------------------------------------------------------------
 # Stage-1 Native box_2d Grounding + Stage-2 Verbatim Transcription Schemas
 # ---------------------------------------------------------------------------
@@ -71,6 +105,7 @@ class GroundedArticleBox(BaseModel):
     id: str
     headline: str = ""
     text_direction: Literal["horizontal", "vertical"] = "horizontal"
+    attached_image_ids: List[str] = Field(default_factory=list)
     segments: List[GroundedSegmentBox] = Field(default_factory=list)
 
     @field_validator("text_direction", mode="before")
@@ -85,24 +120,6 @@ class GroundedStandaloneBox(BaseModel):
     content_type: Literal["advertisement", "announcement", "masthead", "editorial_note", "other"] = "advertisement"
     title: Optional[str] = None
     box_2d: List[int] = Field(..., description="[ymin, xmin, ymax, xmax] 0~1000 정수")
-
-
-class Stage1LayoutBoxes(BaseModel):
-    issue_date: Optional[str] = None
-    page_num: Optional[int] = None
-    issue_number: Optional[str] = None
-    masthead: Optional[str] = None
-    articles: List[GroundedArticleBox] = Field(default_factory=list)
-    standalone_contents: List[GroundedStandaloneBox] = Field(default_factory=list)
-    scan_quality_notes: Optional[str] = None
-
-    @field_validator("page_num", mode="before")
-    @classmethod
-    def _parse_pnum(cls, v: Any) -> Optional[int]:
-        if v is None or isinstance(v, int):
-            return v
-        m = re.search(r"\d+", str(v))
-        return int(m.group(0)) if m else None
 
 
 class GroundedVisualItem(BaseModel):
@@ -138,6 +155,25 @@ class GroundedVisualItem(BaseModel):
         return s if s in {"photo", "illustration", "cartoon", "chart", "other"} else "other"
 
 
+class Stage1LayoutBoxes(BaseModel):
+    issue_date: Optional[str] = None
+    page_num: Optional[int] = None
+    issue_number: Optional[str] = None
+    masthead: Optional[str] = None
+    articles: List[GroundedArticleBox] = Field(default_factory=list)
+    visual_assets: List[GroundedVisualItem] = Field(default_factory=list)
+    standalone_contents: List[GroundedStandaloneBox] = Field(default_factory=list)
+    scan_quality_notes: Optional[str] = None
+
+    @field_validator("page_num", mode="before")
+    @classmethod
+    def _parse_pnum(cls, v: Any) -> Optional[int]:
+        if v is None or isinstance(v, int):
+            return v
+        m = re.search(r"\d+", str(v))
+        return int(m.group(0)) if m else None
+
+
 class Stage1VisualBoxes(BaseModel):
     items: List[GroundedVisualItem] = Field(default_factory=list)
 
@@ -148,14 +184,18 @@ class Stage2ArticleText(BaseModel):
     subtitle: Optional[str] = None
     byline: Optional[str] = None
     category: Optional[str] = None
-    text_direction: Literal["horizontal", "vertical"] = "horizontal"
+    text_direction: Optional[Literal["horizontal", "vertical"]] = None
     body_text: str = ""
     continuation: Optional[ContinuationInfo] = None
 
     @field_validator("text_direction", mode="before")
     @classmethod
-    def _norm_dir(cls, v: Any) -> str:
+    def _norm_dir(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
         s = str(v).lower().strip()
+        if not s:
+            return None
         return "vertical" if ("vertical" in s or "세로" in s or "종" in s) else "horizontal"
 
 
@@ -552,6 +592,167 @@ def _reconcile_body_and_captions(
     return updated_articles, updated_visuals
 
 
+def _combine_stage1_visuals(
+    stage1_layout: Stage1LayoutBoxes,
+    stage1_visuals: Optional[Stage1VisualBoxes],
+) -> Stage1VisualBoxes:
+    """Stage-1 통합 레이아웃의 visual_assets와 보조 Stage-1B 결과를 직교 정합성 기준으로 결합합니다."""
+    primary = list(getattr(stage1_layout, "visual_assets", None) or [])
+    secondary = list(stage1_visuals.items) if (stage1_visuals and stage1_visuals.items) else []
+    if not primary:
+        return Stage1VisualBoxes(items=secondary)
+    if not secondary:
+        return Stage1VisualBoxes(items=primary)
+
+    combined: List[GroundedVisualItem] = list(primary)
+    primary_boxes = [b for b in (_box_from_box2d(it.box_2d) for it in primary) if b is not None]
+    art_seg_boxes = [
+        b
+        for a in (stage1_layout.articles or [])
+        for s in (a.segments or [])
+        for b in (_box_from_box2d(s.box_2d),)
+        if b is not None
+    ]
+
+    for sec in secondary:
+        sb = _box_from_box2d(sec.box_2d)
+        if sb is None:
+            continue
+        cx = (sb.xmin + sb.xmax) * 0.5
+        cy = (sb.ymin + sb.ymax) * 0.5
+        s_area = max(1.0, (sb.xmax - sb.xmin) * (sb.ymax - sb.ymin))
+
+        is_dup = False
+        for pb in primary_boxes:
+            if calculate_box_iou(sb, pb) >= 0.25 or (pb.xmin <= cx <= pb.xmax and pb.ymin <= cy <= pb.ymax):
+                is_dup = True
+                break
+        if is_dup:
+            continue
+
+        # Stage-1 통합 모델이 이미 순수 기사 텍스트 세그먼트로 확정한 영역 내부와 55% 이상 겹치는 오탐 박스 차단
+        in_text_body = False
+        for ab in art_seg_boxes:
+            inter_w = max(0.0, min(sb.xmax, ab.xmax) - max(sb.xmin, ab.xmin))
+            inter_h = max(0.0, min(sb.ymax, ab.ymax) - max(sb.ymin, ab.ymin))
+            if (inter_w * inter_h) / s_area >= 0.55:
+                in_text_body = True
+                break
+        if in_text_body:
+            continue
+
+        combined.append(sec)
+        primary_boxes.append(sb)
+
+    return Stage1VisualBoxes(items=combined)
+
+
+def _deduplicate_masthead_standalones(standalones: List[StandaloneContent]) -> List[StandaloneContent]:
+    """masthead가 2개 이상 중복 검출된 경우 메인 제호 1건만 유지하고 보조 상단 헤더 바는 other로 정규화합니다."""
+    mh_indices = [
+        idx for idx, sc in enumerate(standalones)
+        if sc.content_type == "masthead" and sc.box is not None
+    ]
+    if len(mh_indices) <= 1:
+        return standalones
+
+    def _mh_score(idx: int) -> float:
+        b = standalones[idx].box
+        if b is None:
+            return 0.0
+        w = max(1.0, b.xmax - b.xmin)
+        h = max(1.0, b.ymax - b.ymin)
+        # 세로형 제호 로고(높이>=70) 또는 충분한 두께(높이>=38)를 가진 메인 제호 우선
+        height_bonus = 2.2 if h >= 70.0 else (0.35 if h < 35.0 else 1.0)
+        return (w * h) * height_bonus
+
+    keep_idx = max(mh_indices, key=_mh_score)
+    out: List[StandaloneContent] = []
+    for idx, sc in enumerate(standalones):
+        if idx in mh_indices and idx != keep_idx:
+            new_id = sc.id.replace("masthead", "header") if "masthead" in sc.id else sc.id
+            out.append(sc.model_copy(update={"id": new_id, "content_type": "other"}))
+        else:
+            out.append(sc)
+    return out
+
+
+def _resolve_article_visual_overlaps(
+    articles: List[Article],
+    visuals: List[ImageAsset],
+) -> List[Article]:
+    """기사 세그먼트 박스가 사진 박스의 가장자리를 침범한 경우 사진 경계 바깥으로 깔끔하게 스냅 보정합니다."""
+    if not articles or not visuals:
+        return articles
+
+    vis_boxes = [va.box for va in visuals if va.box is not None]
+    if not vis_boxes:
+        return articles
+
+    resolved_articles: List[Article] = []
+    for art in articles:
+        if not art.layout_segments:
+            resolved_articles.append(art)
+            continue
+        new_segs: List[LayoutSegment] = []
+        for seg in art.layout_segments:
+            sb = seg.box
+            if sb is None:
+                continue
+            cur = sb
+            for vb in vis_boxes:
+                sw = max(1.0, cur.xmax - cur.xmin)
+                sh = max(1.0, cur.ymax - cur.ymin)
+                vw = max(1.0, vb.xmax - vb.xmin)
+                vh = max(1.0, vb.ymax - vb.ymin)
+                inter_w = max(0.0, min(cur.xmax, vb.xmax) - max(cur.xmin, vb.xmin))
+                inter_h = max(0.0, min(cur.ymax, vb.ymax) - max(cur.ymin, vb.ymin))
+                if inter_w <= 4.0 or inter_h <= 4.0:
+                    continue
+
+                s_area = sw * sh
+                v_area = vw * vh
+                # 기사 내부에 완전히 포함된 작은 삽입 컷(인물/타이틀 컷 등)은 기사 외곽 박스 유지
+                strictly_inside = (
+                    vb.xmin > cur.xmin + 8.0
+                    and vb.xmax < cur.xmax - 8.0
+                    and vb.ymin > cur.ymin + 8.0
+                    and vb.ymax < cur.ymax - 8.0
+                )
+                if strictly_inside and v_area < s_area * 0.35:
+                    continue
+
+                # 1. 좌우 측면 침범 스냅 (세로 범위가 55% 이상 겹치면서 사진의 좌/우 한쪽을 덮은 경우)
+                if inter_h / min(sh, vh) >= 0.55:
+                    if cur.xmin < vb.xmax < cur.xmax and cur.xmin >= vb.xmin - 15.0:
+                        rem_w = cur.xmax - vb.xmax
+                        if rem_w >= max(25.0, sw * 0.25):
+                            cur = Box(ymin=cur.ymin, xmin=vb.xmax, ymax=cur.ymax, xmax=cur.xmax)
+                            continue
+                    if cur.xmin < vb.xmin < cur.xmax and cur.xmax <= vb.xmax + 15.0:
+                        rem_w = vb.xmin - cur.xmin
+                        if rem_w >= max(25.0, sw * 0.25):
+                            cur = Box(ymin=cur.ymin, xmin=cur.xmin, ymax=cur.ymax, xmax=vb.xmin)
+                            continue
+
+                # 2. 상하 단 침범 스냅 (가로 범위가 55% 이상 겹치면서 사진의 상/하 한쪽을 덮은 경우)
+                if inter_w / min(sw, vw) >= 0.55:
+                    if cur.ymin < vb.ymax < cur.ymax and cur.ymin >= vb.ymin - 15.0:
+                        rem_h = cur.ymax - vb.ymax
+                        if rem_h >= max(25.0, sh * 0.25):
+                            cur = Box(ymin=vb.ymax, xmin=cur.xmin, ymax=cur.ymax, xmax=cur.xmax)
+                            continue
+                    if cur.ymin < vb.ymin < cur.ymax and cur.ymax <= vb.ymax + 15.0:
+                        rem_h = vb.ymin - cur.ymin
+                        if rem_h >= max(25.0, sh * 0.25):
+                            cur = Box(ymin=cur.ymin, xmin=cur.xmin, ymax=vb.ymin, xmax=cur.xmax)
+                            continue
+
+            new_segs.append(LayoutSegment(seq=seg.seq, box=cur))
+        resolved_articles.append(art.model_copy(update={"layout_segments": new_segs}))
+    return resolved_articles
+
+
 def _merge_stage1_and_stage2(
     stage1_layout: Stage1LayoutBoxes,
     stage1_visuals: Optional[Stage1VisualBoxes],
@@ -579,6 +780,7 @@ def _merge_stage1_and_stage2(
                 box=box,
             )
         )
+    merged_standalones = _deduplicate_masthead_standalones(merged_standalones)
 
     s2_art_by_id = {a.id: a for a in stage2_text.articles}
     used_s2_ids: set[str] = set()
@@ -608,7 +810,11 @@ def _merge_stage1_and_stage2(
 
         headline = (t_art.headline.strip() if (t_art and t_art.headline and t_art.headline.strip()) else g_art.headline)
         body_text = t_art.body_text if t_art else ""
-        text_dir = t_art.text_direction if (t_art and (body_text or "").strip()) else g_art.text_direction
+        text_dir = (
+            t_art.text_direction
+            if (t_art and t_art.text_direction and (body_text or "").strip())
+            else g_art.text_direction
+        )
         merged_articles.append(
             Article(
                 id=g_art.id,
@@ -620,6 +826,7 @@ def _merge_stage1_and_stage2(
                 text_direction=text_dir,
                 body_text=body_text,
                 continuation=t_art.continuation if t_art else None,
+                attached_image_ids=list(getattr(g_art, "attached_image_ids", None) or []),
             )
         )
 
@@ -638,7 +845,7 @@ def _merge_stage1_and_stage2(
                 byline=t_art.byline,
                 category=t_art.category,
                 layout_segments=[],
-                text_direction=t_art.text_direction,
+                text_direction=t_art.text_direction or "horizontal",
                 body_text=t_art.body_text,
                 continuation=t_art.continuation,
             )
@@ -647,8 +854,9 @@ def _merge_stage1_and_stage2(
     if prepared_visuals is not None:
         filtered_visuals = [v.model_copy(deep=True) for v in prepared_visuals]
     else:
+        combined_s1_vis = _combine_stage1_visuals(stage1_layout, stage1_visuals)
         filtered_visuals = _prepare_filtered_visual_assets(
-            stage1_visuals, merged_standalones, source_image=source_image
+            combined_s1_vis, merged_standalones, source_image=source_image
         )
 
     # Stage-2 고해상도(4096px) 전사 캡션·한국어 설명 우선 병합
@@ -669,6 +877,7 @@ def _merge_stage1_and_stage2(
         filtered_visuals = enriched_visuals
 
     linked_articles = _link_visual_assets_to_articles(merged_articles, filtered_visuals)
+    linked_articles = _resolve_article_visual_overlaps(linked_articles, filtered_visuals)
     linked_articles, filtered_visuals = _reconcile_body_and_captions(linked_articles, filtered_visuals)
 
     return PageLayoutResult(
@@ -731,13 +940,14 @@ def is_permanent_api_error(exc: Exception) -> bool:
         return True
     if is_unsupported_feature_error(exc):
         return False
-    if re.search(r"(?:^|[^\d])(401|403|404)(?:[^\d]|$)", msg):
+    if re.search(r"(?:^|[^\d])(401|402|403|404)(?:[^\d]|$)", msg):
         return True
     permanent_indicators = [
         "api_key_invalid",
         "permission_denied",
         "unauthenticated",
         "invalid api key",
+        "insufficient credits",
         "not_found",
     ]
     return any(ind in msg for ind in permanent_indicators)
@@ -806,12 +1016,12 @@ def identify_suspect_articles(
         if area_ratio >= 0.025 and len(body) < 60:
             reasons.append("면적 대비 텍스트 밀도 이상")
 
-        # 4. 고밀도 세로쓰기(종서) 중 다단/저밀도 위험 기사 선별 (defect_only 모드에서는 생략)
+        # 4. 고밀도 세로쓰기(종서) 중 저밀도 위험 기사 선별 (defect_only 모드에서는 생략)
         if (
             eff_mode != "defect_only"
             and art.text_direction == "vertical"
             and len(body) >= 150
-            and (len(body) < area_ratio * 2800 or len(art.layout_segments or []) >= 2)
+            and len(body) < area_ratio * 2800
         ):
             reasons.append("고밀도 세로쓰기 정밀 재독해")
 
@@ -1050,10 +1260,12 @@ def crop_article_segments(
     image: Image.Image,
     article: Article,
     padding_ratio: float = 0.02,
-    max_dimension: int = 3072,
+    max_dimension: int = 2048,
+    merge_vertical: bool = False,
 ) -> List[Image.Image]:
     """
     기사의 layout_segments를 seq 순서대로 고해상도 이미지에서 잘라내어 반환합니다.
+    merge_vertical=True 이면 다중 세그먼트를 16px 구분선과 함께 세로 1장으로 병합해 VLM 이미지 토큰을 절감합니다.
     """
     if not article.layout_segments:
         return []
@@ -1078,6 +1290,25 @@ def crop_article_segments(
                 Image.Resampling.LANCZOS,
             )
         crops.append(cropped)
+
+    if merge_vertical and len(crops) > 1:
+        gap = 16
+        canvas_w = max(c.width for c in crops)
+        canvas_h = sum(c.height for c in crops) + gap * (len(crops) - 1)
+        merged = Image.new("RGB", (canvas_w, canvas_h), (245, 245, 245))
+        y_off = 0
+        for c in crops:
+            merged.paste(c, (0, y_off))
+            y_off += c.height + gap
+        max_m = max(merged.width, merged.height)
+        if max_m > max_dimension:
+            scale = max_dimension / max_m
+            merged = merged.resize(
+                (max(1, int(merged.width * scale)), max(1, int(merged.height * scale))),
+                Image.Resampling.LANCZOS,
+            )
+        return [merged]
+
     return crops
 
 
@@ -1098,12 +1329,22 @@ class GeminiVisionEngine:
         media_resolution: Optional[str] = None,
         two_stage_grounding: Optional[bool] = None,
         visual_grounding_model: Optional[str] = None,
+        stage2_model: Optional[str] = None,
         reocr_model: Optional[str] = None,
         service_tier: Optional[str] = None,
-        enable_local_layout_hint: Optional[bool] = None,
-        local_layout_detector: Optional[Any] = None,
+        pdf_routing_model: Optional[str] = None,
+        auto_route_pdf_to_flash: Optional[bool] = None,
+        openrouter_api_key: Optional[str] = None,
+        openrouter_base_url: Optional[str] = None,
     ):
         self.api_key = api_key if api_key is not None else settings.gemini_api_key
+        self.openrouter_api_key = (
+            openrouter_api_key if openrouter_api_key is not None else getattr(settings, "openrouter_api_key", "")
+        )
+        self.openrouter_base_url = (
+            (openrouter_base_url if openrouter_base_url is not None else getattr(settings, "openrouter_base_url", OPENROUTER_DEFAULT_BASE_URL))
+            or OPENROUTER_DEFAULT_BASE_URL
+        )
         self.model_name = model_name or settings.default_model
         self.thinking_level = (thinking_level if thinking_level is not None else settings.vlm_thinking_level).strip().lower()
         self.media_resolution = (media_resolution if media_resolution is not None else settings.vlm_media_resolution).strip().lower()
@@ -1115,31 +1356,67 @@ class GeminiVisionEngine:
             if two_stage_grounding is not None
             else bool(getattr(settings, "enable_two_stage_grounding", True))
         )
-        self.visual_grounding_model = (
+        raw_vg = (
             visual_grounding_model
             or getattr(settings, "visual_grounding_model", DEFAULT_VISUAL_GROUNDING_MODEL)
             or self.model_name
         )
-        self.reocr_model = (
+        raw_s2 = (
+            stage2_model
+            or getattr(settings, "stage2_model", DEFAULT_STAGE2_MODEL)
+            or DEFAULT_STAGE2_MODEL
+        )
+        raw_reocr = (
             reocr_model
             or getattr(settings, "reocr_model", DEFAULT_REOCR_MODEL)
             or self.model_name
         )
-        self.enable_local_layout_hint = (
-            bool(enable_local_layout_hint)
-            if enable_local_layout_hint is not None
-            else bool(getattr(settings, "enable_local_layout_hint", True))
+        raw_pdf = (
+            pdf_routing_model
+            or getattr(settings, "pdf_routing_model", DEFAULT_PDF_ROUTING_MODEL)
+            or DEFAULT_PDF_ROUTING_MODEL
         )
-        self._local_layout_detector = local_layout_detector
-        self.mock_mode = mock_mode or (self.api_key.upper() == "MOCK") or ("mock" in self.model_name.lower())
+        self.visual_grounding_model = self._adapt_submodel(raw_vg, explicit=(visual_grounding_model is not None))
+        self.stage2_model = self._adapt_submodel(raw_s2, explicit=(stage2_model is not None))
+        self.reocr_model = self._adapt_submodel(raw_reocr, explicit=(reocr_model is not None))
+        self.pdf_routing_model = self._adapt_submodel(raw_pdf, explicit=(pdf_routing_model is not None))
+        self.auto_route_pdf_to_flash = (
+            bool(auto_route_pdf_to_flash)
+            if auto_route_pdf_to_flash is not None
+            else bool(getattr(settings, "auto_route_pdf_to_flash", True))
+        )
+        is_or_primary = is_openrouter_model(self.model_name)
+        or_mock = is_or_primary and (self.openrouter_api_key or "").strip().upper() == "MOCK"
+        gem_mock = (not is_or_primary) and (self.api_key or "").strip().upper() == "MOCK"
+        self.mock_mode = mock_mode or or_mock or gem_mock or ("mock" in self.model_name.lower())
         self.last_usage: Dict[str, int] = {}
         self.last_usage_by_model: Dict[str, Dict[str, int]] = {}
+        self._prompt_cache_names: Dict[Tuple[str, str], str] = {}
+        self._prompt_cache_disabled: set[Tuple[str, str]] = set()
 
         if self.mock_mode or not self.api_key:
             self.client = None
         else:
             http_options = types.HttpOptions(timeout=self.DEFAULT_TIMEOUT_MS)
             self.client = genai.Client(api_key=self.api_key, http_options=http_options)
+
+    def _adapt_submodel(self, sub_model: str, explicit: bool = False) -> str:
+        """1차 모델이 OpenRouter일 때 미지정 Gemini 서브모델을 OpenRouter 경로로 자동 정렬합니다."""
+        if not is_openrouter_model(self.model_name) or is_openrouter_model(sub_model):
+            return sub_model
+        if explicit and (self.api_key or "").strip():
+            return sub_model
+        if sub_model.lower().startswith("gemini-"):
+            return f"openrouter/google/{sub_model}"
+        return self.model_name
+
+    def _ensure_openrouter_key(self) -> str:
+        key = (self.openrouter_api_key or "").strip()
+        if not key:
+            raise ValueError(
+                "OpenRouter API 키(OPENROUTER_API_KEY)가 설정되지 않았습니다. .env 파일이나 [⚙️ AI 모델 · 설정] 탭에서 API 키를 입력해주세요."
+            )
+        return key
 
     def _ensure_client(self) -> genai.Client:
         if self.client is None:
@@ -1148,6 +1425,14 @@ class GeminiVisionEngine:
             http_options = types.HttpOptions(timeout=self.DEFAULT_TIMEOUT_MS)
             self.client = genai.Client(api_key=self.api_key, http_options=http_options)
         return self.client
+
+    def _ensure_client_for_models(self, *model_names: Optional[str]) -> Optional[genai.Client]:
+        targets = [m for m in model_names if m] or [self.model_name]
+        if any(is_openrouter_model(m) for m in targets):
+            self._ensure_openrouter_key()
+        if any(not is_openrouter_model(m) for m in targets):
+            return self._ensure_client()
+        return None
 
     def _ensure_rgb_image(self, image_input: Union[Image.Image, Path, str]) -> Image.Image:
         """원본 해상도를 축소하지 않고 RGB PIL Image로 로드합니다 (고배율 세그먼트 크롭용)."""
@@ -1256,6 +1541,7 @@ class GeminiVisionEngine:
         media_resolution_override: Optional[str] = None,
         strip_advanced: bool = False,
         model_name_override: Optional[str] = None,
+        cached_content_name: Optional[str] = None,
     ) -> types.GenerateContentConfig:
         eff_model = model_name_override or self.model_name
         kwargs: Dict[str, Any] = {
@@ -1264,7 +1550,9 @@ class GeminiVisionEngine:
             "temperature": temperature,
             "max_output_tokens": max_output_tokens,
         }
-        if system_instruction:
+        if cached_content_name:
+            kwargs["cached_content"] = cached_content_name
+        elif system_instruction:
             kwargs["system_instruction"] = system_instruction
 
         if not strip_advanced:
@@ -1302,6 +1590,48 @@ class GeminiVisionEngine:
                     kwargs["media_resolution"] = g_res
 
         return types.GenerateContentConfig(**kwargs)
+
+    def _get_or_create_prompt_cache(
+        self,
+        client: genai.Client,
+        model_name: str,
+        system_instruction: str,
+    ) -> Optional[str]:
+        """긴 고정 시스템 프롬프트에 대한 Gemini Context Cache를 생성/재사용합니다 (실패 시 자동 폴백)."""
+        if (
+            not getattr(settings, "enable_gemini_context_cache", False)
+            or not system_instruction
+            or len(system_instruction) < 500
+            or is_openrouter_model(model_name)
+        ):
+            return None
+        sys_hash = hashlib.sha256(system_instruction.encode("utf-8")).hexdigest()[:16]
+        cache_key = (model_name, sys_hash)
+        if cache_key in self._prompt_cache_disabled:
+            return None
+        if cache_key in self._prompt_cache_names:
+            return self._prompt_cache_names[cache_key]
+        try:
+            caches_api = getattr(client, "caches", None)
+            cfg_cls = getattr(types, "CreateCachedContentConfig", None)
+            if caches_api is None or cfg_cls is None:
+                self._prompt_cache_disabled.add(cache_key)
+                return None
+            created = caches_api.create(
+                model=model_name,
+                config=cfg_cls(
+                    system_instruction=system_instruction,
+                    ttl="3600s",
+                ),
+            )
+            c_name = getattr(created, "name", None)
+            if c_name:
+                self._prompt_cache_names[cache_key] = c_name
+                return c_name
+        except Exception as cache_err:
+            logger.info(f"[GeminiContextCache] 캐시 비활성화(일반 호출 폴백): {format_exception_detail(cache_err)}")
+        self._prompt_cache_disabled.add(cache_key)
+        return None
 
     @staticmethod
     def _extract_usage(response: Any) -> Dict[str, int]:
@@ -1427,9 +1757,31 @@ class GeminiVisionEngine:
             scan_quality_notes="원고 지면 전반적 보존 양호. 접힘부 경미한 음영 감지됨.",
         )
 
+    def _prepare_openrouter_request(
+        self,
+        images: List[Image.Image],
+        user_prompt: str,
+        system_instruction: str,
+        response_schema: Any,
+        thinking_level_override: Optional[str],
+    ) -> Tuple[str, List[Dict[str, Any]], Optional[str]]:
+        api_key = self._ensure_openrouter_key()
+        images_b64 = [base64.b64encode(self._encode_image_jpeg_bytes(im)).decode("utf-8") for im in images]
+        messages = build_openrouter_vlm_messages(
+            images_b64=images_b64,
+            user_prompt=user_prompt,
+            system_instruction=system_instruction,
+            response_schema=response_schema,
+        )
+        raw_level = (
+            thinking_level_override if thinking_level_override is not None else self.thinking_level
+        ) or "off"
+        eff_thinking = raw_level.strip().lower()
+        return api_key, messages, ("none" if eff_thinking == "off" else eff_thinking)
+
     def _call_generate_sync(
         self,
-        client: genai.Client,
+        client: Optional[genai.Client],
         images: List[Image.Image],
         user_prompt: str,
         system_instruction: str,
@@ -1439,9 +1791,36 @@ class GeminiVisionEngine:
         media_resolution_override: Optional[str] = None,
         temperature: float = 0.1,
         model_override: Optional[str] = None,
+        max_output_tokens: int = 65536,
     ) -> Any:
         eff_model = model_override or self.model_name
+        if is_openrouter_model(eff_model):
+            or_key, messages, eff_thinking = self._prepare_openrouter_request(
+                images=images,
+                user_prompt=user_prompt,
+                system_instruction=system_instruction,
+                response_schema=response_schema,
+                thinking_level_override=thinking_level_override,
+            )
+            content, usage = call_openrouter_chat_sync(
+                api_key=or_key,
+                model_name=eff_model,
+                messages=messages,
+                base_url=self.openrouter_base_url,
+                response_schema=response_schema,
+                temperature=temperature,
+                max_tokens=32768,
+                reasoning_effort=eff_thinking,
+                max_retries=max_retries,
+                timeout_sec=self.DEFAULT_TIMEOUT_MS / 1000.0,
+            )
+            return to_gemini_compatible_response(content, usage)
+
+        if client is None:
+            client = self._ensure_client()
+
         strip_advanced = False
+        cached_name = self._get_or_create_prompt_cache(client, eff_model, system_instruction)
         delay = 2.0
         for attempt in range(1, max_retries + 2):
             image_parts = [
@@ -1457,11 +1836,12 @@ class GeminiVisionEngine:
                 system_instruction=system_instruction,
                 response_schema=response_schema,
                 temperature=temperature,
-                max_output_tokens=65536,
+                max_output_tokens=max_output_tokens,
                 thinking_level_override=thinking_level_override,
                 media_resolution_override=media_resolution_override,
                 strip_advanced=strip_advanced,
                 model_name_override=eff_model,
+                cached_content_name=cached_name,
             )
             try:
                 return client.models.generate_content(
@@ -1470,6 +1850,12 @@ class GeminiVisionEngine:
                     config=config,
                 )
             except Exception as e:
+                if cached_name is not None and is_unsupported_feature_error(e):
+                    sys_hash = hashlib.sha256((system_instruction or "").encode("utf-8")).hexdigest()[:16]
+                    self._prompt_cache_disabled.add((eff_model, sys_hash))
+                    self._prompt_cache_names.pop((eff_model, sys_hash), None)
+                    cached_name = None
+                    continue
                 if not strip_advanced and is_unsupported_feature_error(e):
                     logger.warning(
                         f"[GeminiVisionEngine] 모델({eff_model}) 고급 파라미터 미지원 감지 -> 안전 기본 옵션으로 재시도: {format_exception_detail(e)}"
@@ -1489,7 +1875,7 @@ class GeminiVisionEngine:
 
     async def _call_generate_async(
         self,
-        client: genai.Client,
+        client: Optional[genai.Client],
         images: List[Image.Image],
         user_prompt: str,
         system_instruction: str,
@@ -1499,9 +1885,36 @@ class GeminiVisionEngine:
         media_resolution_override: Optional[str] = None,
         temperature: float = 0.1,
         model_override: Optional[str] = None,
+        max_output_tokens: int = 65536,
     ) -> Any:
         eff_model = model_override or self.model_name
+        if is_openrouter_model(eff_model):
+            or_key, messages, eff_thinking = self._prepare_openrouter_request(
+                images=images,
+                user_prompt=user_prompt,
+                system_instruction=system_instruction,
+                response_schema=response_schema,
+                thinking_level_override=thinking_level_override,
+            )
+            content, usage = await call_openrouter_chat_async(
+                api_key=or_key,
+                model_name=eff_model,
+                messages=messages,
+                base_url=self.openrouter_base_url,
+                response_schema=response_schema,
+                temperature=temperature,
+                max_tokens=32768,
+                reasoning_effort=eff_thinking,
+                max_retries=max_retries,
+                timeout_sec=self.DEFAULT_TIMEOUT_MS / 1000.0,
+            )
+            return to_gemini_compatible_response(content, usage)
+
+        if client is None:
+            client = self._ensure_client()
+
         strip_advanced = False
+        cached_name = self._get_or_create_prompt_cache(client, eff_model, system_instruction)
         delay = 2.0
         for attempt in range(1, max_retries + 2):
             image_parts = [
@@ -1517,11 +1930,12 @@ class GeminiVisionEngine:
                 system_instruction=system_instruction,
                 response_schema=response_schema,
                 temperature=temperature,
-                max_output_tokens=65536,
+                max_output_tokens=max_output_tokens,
                 thinking_level_override=thinking_level_override,
                 media_resolution_override=media_resolution_override,
                 strip_advanced=strip_advanced,
                 model_name_override=eff_model,
+                cached_content_name=cached_name,
             )
             try:
                 return await client.aio.models.generate_content(
@@ -1530,6 +1944,12 @@ class GeminiVisionEngine:
                     config=config,
                 )
             except Exception as e:
+                if cached_name is not None and is_unsupported_feature_error(e):
+                    sys_hash = hashlib.sha256((system_instruction or "").encode("utf-8")).hexdigest()[:16]
+                    self._prompt_cache_disabled.add((eff_model, sys_hash))
+                    self._prompt_cache_names.pop((eff_model, sys_hash), None)
+                    cached_name = None
+                    continue
                 if not strip_advanced and is_unsupported_feature_error(e):
                     logger.warning(
                         f"[GeminiVisionEngine] 비동기 모델({eff_model}) 고급 파라미터 미지원 감지 -> 안전 기본 옵션으로 재시도: {format_exception_detail(e)}"
@@ -1585,11 +2005,12 @@ class GeminiVisionEngine:
 
     def _analyze_page_tiled_sync(
         self,
-        client: genai.Client,
+        client: Optional[genai.Client],
         image: Image.Image,
         user_prompt: str,
         sys_inst: str,
         max_retries: int,
+        model_override: Optional[str] = None,
     ) -> PageLayoutResult:
         """단일 호출 JSON 파싱 실패 시 지면을 상단(0~54%)·하단(46~100%) 2분할로 재독해해 병합합니다."""
         w, h = image.size
@@ -1605,6 +2026,7 @@ class GeminiVisionEngine:
                 system_instruction=sys_inst,
                 response_schema=PageLayoutResult,
                 max_retries=max(1, max_retries - 1),
+                model_override=model_override,
             )
             parsed = self._parse_page_layout_response(resp)
             strip_results.append(_remap_strip_result(parsed, y0, y1))
@@ -1615,11 +2037,12 @@ class GeminiVisionEngine:
 
     async def _analyze_page_tiled_async(
         self,
-        client: genai.Client,
+        client: Optional[genai.Client],
         image: Image.Image,
         user_prompt: str,
         sys_inst: str,
         max_retries: int,
+        model_override: Optional[str] = None,
     ) -> PageLayoutResult:
         """비동기 2-스트립(상·하) 분할 폴백 분석."""
         w, h = image.size
@@ -1635,6 +2058,7 @@ class GeminiVisionEngine:
                 system_instruction=sys_inst,
                 response_schema=PageLayoutResult,
                 max_retries=max(1, max_retries - 1),
+                model_override=model_override,
             )
             parsed = self._parse_page_layout_response(resp)
             return _remap_strip_result(parsed, y0, y1)
@@ -1649,8 +2073,8 @@ class GeminiVisionEngine:
 
     @staticmethod
     def _prepare_stage1_images(image: Image.Image) -> Tuple[Image.Image, Image.Image]:
-        """Stage-1A(레이아웃, <=2400px)와 Stage-1B(시각자산, <=2048px) 그라운딩용 이미지를 생성합니다."""
-        return _resize_for_grounding(image, 2400), _resize_for_grounding(image, 2048)
+        """Stage-1A(레이아웃, <=2400px)와 Stage-1B(시각자산, <=1536px) 그라운딩용 이미지를 생성합니다."""
+        return _resize_for_grounding(image, 2400), _resize_for_grounding(image, 1536)
 
     def _parse_schema_response(self, response: Any, schema_cls: Any) -> Tuple[Any, Dict[str, int]]:
         usage = self._extract_usage(response)
@@ -1706,7 +2130,8 @@ class GeminiVisionEngine:
                 }
                 for va in prepared_visuals
             ]
-        return STAGE2_TRANSCRIPTION_USER_PROMPT_TEMPLATE.format(
+        tpl = STAGE2_TRANSCRIPTION_USER_PROMPT_TEMPLATE if prepared_visuals else STAGE2_TRANSCRIPTION_USER_PROMPT_NO_VISUALS_TEMPLATE
+        return tpl.format(
             layout_outline_json=json.dumps(outline, ensure_ascii=False),
             hint_block=hint_block,
         )
@@ -1738,21 +2163,30 @@ class GeminiVisionEngine:
             out[model_name] = _sum_usage_dicts(out.get(model_name), usage)
         return out
 
-    def _run_local_layout_detection(self, image: Image.Image) -> Optional[Any]:
-        """로컬 GPU(DocLayout-YOLO ONNX) 모델이 캐시되어 있을 때 사전 레이아웃 좌표를 검출합니다."""
-        if not self.enable_local_layout_hint or self.mock_mode:
-            return None
-        try:
-            from gp_newspaper_ocr.engine.local_layout import get_local_layout_detector
-
-            detector = self._local_layout_detector or get_local_layout_detector(auto_download=False)
-            if not getattr(detector, "is_available", False):
-                return None
-            res = detector.detect(image)
-            return res if getattr(res, "ok", False) else None
-        except Exception as exc:  # noqa: BLE001 - 보조 레이아웃 검출 실패가 주 파이프라인을 막지 않음
-            logger.debug(f"[LocalLayout] 사전 레이아웃 검출 생략: {exc}")
-            return None
+    def _resolve_page_models(
+        self,
+        image_input: Any = None,
+        is_pdf_source: bool = False,
+        issue_date: Optional[str] = None,
+    ) -> Tuple[str, str, bool]:
+        """
+        입력 지면의 소스 유형 및 발행 연도에 따라 Stage-1(레이아웃 그라운딩)과 Stage-2(원문 전사) 모델을 결정합니다.
+        - PDF 기반 페이지(is_pdf_source=True 또는 .pdf 경로): auto_route_pdf_to_flash 활성 시 Flash로 자동 라우팅
+        - 근현대 지면(issue_year >= flash_routing_min_year): Stage-1, Stage-2 모두 Flash로 자동 라우팅
+        - 일반 고신문 스캔 이미지: Stage-1은 model_name(Hydrogen), Stage-2는 stage2_model(Flash)로 역할 분리
+        """
+        pdf_flag = bool(is_pdf_source)
+        if not pdf_flag and isinstance(image_input, (str, Path)):
+            if str(image_input).lower().endswith(".pdf"):
+                pdf_flag = True
+        if pdf_flag and self.auto_route_pdf_to_flash and self.pdf_routing_model:
+            return self.pdf_routing_model, self.pdf_routing_model, True
+        min_yr = int(getattr(settings, "flash_routing_min_year", 0) or 0)
+        if min_yr > 0 and issue_date and self.pdf_routing_model:
+            m_yr = re.search(r"(1[89]\d{2}|20\d{2})", str(issue_date))
+            if m_yr and int(m_yr.group(1)) >= min_yr:
+                return self.pdf_routing_model, self.pdf_routing_model, True
+        return self.model_name, (self.stage2_model or self.model_name), False
 
     def _finalize_two_stage_result(
         self,
@@ -1762,7 +2196,6 @@ class GeminiVisionEngine:
         stage2_text: Stage2PageTranscription,
         usage: Dict[str, int],
         usage_by_model: Optional[Dict[str, Dict[str, int]]] = None,
-        local_layout_res: Optional[Any] = None,
         prepared_visuals: Optional[List[ImageAsset]] = None,
     ) -> PageLayoutResult:
         merged = _merge_stage1_and_stage2(
@@ -1772,12 +2205,6 @@ class GeminiVisionEngine:
             source_image=image,
             prepared_visuals=prepared_visuals,
         )
-        if local_layout_res is not None and getattr(local_layout_res, "detections", None) and merged.visual_assets:
-            from gp_newspaper_ocr.engine.local_layout import trim_visual_assets_by_captions
-
-            trimmed = trim_visual_assets_by_captions(merged.visual_assets, local_layout_res.detections)
-            if trimmed:
-                logger.info(f"[LocalLayout] figure_caption 경계 기준 시각 자산 {trimmed}건 하단 캡션 침범 보정")
         merged = normalize_page_ocr_text(merged)
         merged._usage = usage
         merged._usage_by_model = dict(usage_by_model or {})
@@ -1791,28 +2218,26 @@ class GeminiVisionEngine:
         vis_img: Image.Image,
         max_retries: int,
         usage_by_model: Optional[Dict[str, Dict[str, int]]] = None,
-        local_layout_hint: str = "",
     ) -> Tuple[Optional[Stage1VisualBoxes], Dict[str, int]]:
         models_to_try = [self.visual_grounding_model]
         if self.model_name not in models_to_try:
             models_to_try.append(self.model_name)
 
-        vis_prompt = f"{STAGE1_VISUAL_PROMPT}\n\n{local_layout_hint}" if local_layout_hint else STAGE1_VISUAL_PROMPT
         acc_usage: Dict[str, int] = {}
         for m in models_to_try:
-            t_level = "low" if "gemini-4-" in m.lower() else "off"
             try:
                 resp = self._call_generate_sync(
                     client=client,
                     images=[vis_img],
-                    user_prompt=vis_prompt,
+                    user_prompt=STAGE1_VISUAL_PROMPT,
                     system_instruction="",
                     response_schema=Stage1VisualBoxes,
                     max_retries=min(1, max_retries),
-                    thinking_level_override=t_level,
-                    media_resolution_override="high",
+                    thinking_level_override="off",
+                    media_resolution_override="medium",
                     temperature=0.0,
                     model_override=m,
+                    max_output_tokens=8192,
                 )
                 parsed, u = self._parse_schema_response(resp, Stage1VisualBoxes)
                 acc_usage = _sum_usage_dicts(acc_usage, u)
@@ -1829,28 +2254,26 @@ class GeminiVisionEngine:
         vis_img: Image.Image,
         max_retries: int,
         usage_by_model: Optional[Dict[str, Dict[str, int]]] = None,
-        local_layout_hint: str = "",
     ) -> Tuple[Optional[Stage1VisualBoxes], Dict[str, int]]:
         models_to_try = [self.visual_grounding_model]
         if self.model_name not in models_to_try:
             models_to_try.append(self.model_name)
 
-        vis_prompt = f"{STAGE1_VISUAL_PROMPT}\n\n{local_layout_hint}" if local_layout_hint else STAGE1_VISUAL_PROMPT
         acc_usage: Dict[str, int] = {}
         for m in models_to_try:
-            t_level = "low" if "gemini-4-" in m.lower() else "off"
             try:
                 resp = await self._call_generate_async(
                     client=client,
                     images=[vis_img],
-                    user_prompt=vis_prompt,
+                    user_prompt=STAGE1_VISUAL_PROMPT,
                     system_instruction="",
                     response_schema=Stage1VisualBoxes,
                     max_retries=min(1, max_retries),
-                    thinking_level_override=t_level,
-                    media_resolution_override="high",
+                    thinking_level_override="off",
+                    media_resolution_override="medium",
                     temperature=0.0,
                     model_override=m,
+                    max_output_tokens=8192,
                 )
                 parsed, u = self._parse_schema_response(resp, Stage1VisualBoxes)
                 acc_usage = _sum_usage_dicts(acc_usage, u)
@@ -1871,7 +2294,9 @@ class GeminiVisionEngine:
         hint_block: str,
         prior_usage: Optional[Dict[str, int]] = None,
         prior_usage_by_model: Optional[Dict[str, Dict[str, int]]] = None,
+        model_override: Optional[str] = None,
     ) -> PageLayoutResult:
+        eff_model = model_override or self.model_name
         base_prompt = custom_prompt or USER_PROMPT_TEMPLATE
         user_prompt = f"{base_prompt}{hint_block}"
         sys_inst = system_instruction or SYSTEM_INSTRUCTION
@@ -1883,12 +2308,14 @@ class GeminiVisionEngine:
             system_instruction=sys_inst,
             response_schema=PageLayoutResult,
             max_retries=max_retries,
+            model_override=eff_model,
+            max_output_tokens=32768,
         )
         try:
             res = self._parse_page_layout_response(response)
             cur_u = getattr(res, "_usage", None)
             merged_u = _sum_usage_dicts(prior_usage, cur_u)
-            ubm = self._accumulate_model_usage(prior_usage_by_model, self.model_name, cur_u)
+            ubm = self._accumulate_model_usage(prior_usage_by_model, eff_model, cur_u)
             res._usage = merged_u
             res._usage_by_model = ubm
             self.last_usage = merged_u
@@ -1896,12 +2323,14 @@ class GeminiVisionEngine:
             return res
         except ValueError as parse_err:
             initial_usage = _sum_usage_dicts(prior_usage, self.last_usage)
-            ubm = self._accumulate_model_usage(prior_usage_by_model, self.model_name, self.last_usage)
+            ubm = self._accumulate_model_usage(prior_usage_by_model, eff_model, self.last_usage)
             logger.warning(f"[GeminiVisionEngine] 단일 호출 스키마 복구 실패 -> 2분할 스트립 폴백 시도: {parse_err}")
-            tiled_res = self._analyze_page_tiled_sync(client, image, user_prompt, sys_inst, max_retries)
+            tiled_res = self._analyze_page_tiled_sync(
+                client, image, user_prompt, sys_inst, max_retries, model_override=eff_model
+            )
             tiled_u = getattr(tiled_res, "_usage", None)
             merged_u = _sum_usage_dicts(initial_usage, tiled_u)
-            ubm = self._accumulate_model_usage(ubm, self.model_name, tiled_u)
+            ubm = self._accumulate_model_usage(ubm, eff_model, tiled_u)
             tiled_res._usage = merged_u
             tiled_res._usage_by_model = ubm
             self.last_usage = merged_u
@@ -1918,7 +2347,9 @@ class GeminiVisionEngine:
         hint_block: str,
         prior_usage: Optional[Dict[str, int]] = None,
         prior_usage_by_model: Optional[Dict[str, Dict[str, int]]] = None,
+        model_override: Optional[str] = None,
     ) -> PageLayoutResult:
+        eff_model = model_override or self.model_name
         base_prompt = custom_prompt or USER_PROMPT_TEMPLATE
         user_prompt = f"{base_prompt}{hint_block}"
         sys_inst = system_instruction or SYSTEM_INSTRUCTION
@@ -1930,12 +2361,14 @@ class GeminiVisionEngine:
             system_instruction=sys_inst,
             response_schema=PageLayoutResult,
             max_retries=max_retries,
+            model_override=eff_model,
+            max_output_tokens=32768,
         )
         try:
             res = self._parse_page_layout_response(response)
             cur_u = getattr(res, "_usage", None)
             merged_u = _sum_usage_dicts(prior_usage, cur_u)
-            ubm = self._accumulate_model_usage(prior_usage_by_model, self.model_name, cur_u)
+            ubm = self._accumulate_model_usage(prior_usage_by_model, eff_model, cur_u)
             res._usage = merged_u
             res._usage_by_model = ubm
             self.last_usage = merged_u
@@ -1943,12 +2376,14 @@ class GeminiVisionEngine:
             return res
         except ValueError as parse_err:
             initial_usage = _sum_usage_dicts(prior_usage, self.last_usage)
-            ubm = self._accumulate_model_usage(prior_usage_by_model, self.model_name, self.last_usage)
+            ubm = self._accumulate_model_usage(prior_usage_by_model, eff_model, self.last_usage)
             logger.warning(f"[GeminiVisionEngine] 비동기 단일 호출 스키마 복구 실패 -> 2분할 스트립 폴백 시도: {parse_err}")
-            tiled_res = await self._analyze_page_tiled_async(client, image, user_prompt, sys_inst, max_retries)
+            tiled_res = await self._analyze_page_tiled_async(
+                client, image, user_prompt, sys_inst, max_retries, model_override=eff_model
+            )
             tiled_u = getattr(tiled_res, "_usage", None)
             merged_u = _sum_usage_dicts(initial_usage, tiled_u)
-            ubm = self._accumulate_model_usage(ubm, self.model_name, tiled_u)
+            ubm = self._accumulate_model_usage(ubm, eff_model, tiled_u)
             tiled_res._usage = merged_u
             tiled_res._usage_by_model = ubm
             self.last_usage = merged_u
@@ -1962,61 +2397,58 @@ class GeminiVisionEngine:
         system_instruction: Optional[str],
         max_retries: int,
         hint_block: str,
-        local_layout_res: Optional[Any] = None,
-        fallback_hint_block: Optional[str] = None,
+        s1_model: Optional[str] = None,
+        s2_model: Optional[str] = None,
+        skip_stage2: bool = False,
     ) -> PageLayoutResult:
+        eff_s1_model = s1_model or self.model_name
+        eff_s2_model = s2_model or self.stage2_model or self.model_name
         layout_img, vis_img = self._prepare_stage1_images(image)
         prior_usage: Dict[str, int] = {}
         usage_by_model: Dict[str, Dict[str, int]] = {}
-        eff_fb_hint = fallback_hint_block if fallback_hint_block is not None else hint_block
-        s1_layout_hint = (
-            local_layout_res.format_prompt_hint(("title", "figure", "table"), min_conf=0.45, max_items=10)
-            if local_layout_res is not None
-            else ""
-        )
-        s1_vis_hint = (
-            local_layout_res.format_prompt_hint(("figure", "figure_caption", "table"), min_conf=0.40, max_items=12)
-            if local_layout_res is not None
-            else ""
-        )
-        s1a_prompt = f"{STAGE1_LAYOUT_USER_PROMPT}\n\n{s1_layout_hint}" if s1_layout_hint else STAGE1_LAYOUT_USER_PROMPT
 
         try:
             s1_layout_resp = self._call_generate_sync(
                 client=client,
                 images=[layout_img],
-                user_prompt=s1a_prompt,
+                user_prompt=STAGE1_LAYOUT_USER_PROMPT,
                 system_instruction=STAGE1_LAYOUT_SYSTEM_INSTRUCTION,
                 response_schema=Stage1LayoutBoxes,
                 max_retries=max_retries,
-                thinking_level_override="off" if self.thinking_level == "off" else "low",
+                thinking_level_override=None,
                 media_resolution_override="high",
                 temperature=0.0,
+                model_override=eff_s1_model,
+                max_output_tokens=16384,
             )
             stage1_layout, u1a = self._parse_schema_response(s1_layout_resp, Stage1LayoutBoxes)
             prior_usage = _sum_usage_dicts(prior_usage, u1a)
-            usage_by_model = self._accumulate_model_usage(usage_by_model, self.model_name, u1a)
+            usage_by_model = self._accumulate_model_usage(usage_by_model, eff_s1_model, u1a)
         except Exception as s1_err:
             if is_permanent_api_error(s1_err):
                 raise
             logger.warning(f"[TwoStage] Stage-1A 레이아웃 그라운딩 실패 -> 단일 호출 폴백: {format_exception_detail(s1_err)}")
             return self._analyze_page_single_pass_sync(
-                client, image, None, system_instruction, max_retries, eff_fb_hint,
+                client, image, None, system_instruction, max_retries, hint_block,
                 prior_usage=prior_usage, prior_usage_by_model=usage_by_model,
+                model_override=eff_s1_model,
             )
 
         if not stage1_layout.articles:
             logger.warning("[TwoStage] Stage-1A 추출 기사가 0건 -> 단일 호출 폴백")
             return self._analyze_page_single_pass_sync(
-                client, image, None, system_instruction, max_retries, eff_fb_hint,
+                client, image, None, system_instruction, max_retries, hint_block,
                 prior_usage=prior_usage, prior_usage_by_model=usage_by_model,
+                model_override=eff_s1_model,
             )
 
-        stage1_visuals, u1b = self._run_visual_grounding_sync(
-            client, vis_img, max_retries=max_retries, usage_by_model=usage_by_model,
-            local_layout_hint=s1_vis_hint,
-        )
-        prior_usage = _sum_usage_dicts(prior_usage, u1b)
+        if not stage1_layout.visual_assets:
+            stage1_visuals, u1b = self._run_visual_grounding_sync(
+                client, vis_img, max_retries=max_retries, usage_by_model=usage_by_model,
+            )
+            prior_usage = _sum_usage_dicts(prior_usage, u1b)
+        else:
+            stage1_visuals = None
 
         s1_standalones_for_filter = [
             StandaloneContent(
@@ -2028,9 +2460,17 @@ class GeminiVisionEngine:
             for sc in stage1_layout.standalone_contents
             if _box_from_box2d(sc.box_2d) is not None
         ]
+        combined_s1_vis = _combine_stage1_visuals(stage1_layout, stage1_visuals)
         prepared_visuals = _prepare_filtered_visual_assets(
-            stage1_visuals, s1_standalones_for_filter, source_image=image
+            combined_s1_vis, s1_standalones_for_filter, source_image=image
         )
+
+        if skip_stage2:
+            return self._finalize_two_stage_result(
+                image, stage1_layout, stage1_visuals, Stage2PageTranscription(), prior_usage,
+                usage_by_model=usage_by_model,
+                prepared_visuals=prepared_visuals,
+            )
 
         s2_prompt = self._build_stage2_prompt(
             stage1_layout, hint_block, prepared_visuals=prepared_visuals
@@ -2040,6 +2480,7 @@ class GeminiVisionEngine:
             if system_instruction and system_instruction.strip() != SYSTEM_INSTRUCTION.strip()
             else STAGE2_TRANSCRIPTION_SYSTEM_INSTRUCTION
         )
+        s2_thinking = "off" if self.thinking_level == "off" else "low"
         try:
             s2_resp = self._call_generate_sync(
                 client=client,
@@ -2048,11 +2489,13 @@ class GeminiVisionEngine:
                 system_instruction=s2_sys,
                 response_schema=Stage2PageTranscription,
                 max_retries=max_retries,
+                thinking_level_override=s2_thinking,
                 temperature=0.1,
+                model_override=eff_s2_model,
             )
             stage2_text, u2 = self._parse_schema_response(s2_resp, Stage2PageTranscription)
             prior_usage = _sum_usage_dicts(prior_usage, u2)
-            usage_by_model = self._accumulate_model_usage(usage_by_model, self.model_name, u2)
+            usage_by_model = self._accumulate_model_usage(usage_by_model, eff_s2_model, u2)
             cov_err = self._validate_stage2_coverage(stage1_layout, stage2_text)
             if cov_err:
                 raise ValueError(cov_err)
@@ -2061,13 +2504,14 @@ class GeminiVisionEngine:
                 raise
             logger.warning(f"[TwoStage] Stage-2 원문 전사 폴백 ({format_exception_detail(s2_err)})")
             return self._analyze_page_single_pass_sync(
-                client, image, None, system_instruction, max_retries, eff_fb_hint,
+                client, image, None, system_instruction, max_retries, hint_block,
                 prior_usage=prior_usage, prior_usage_by_model=usage_by_model,
+                model_override=eff_s2_model,
             )
 
         return self._finalize_two_stage_result(
             image, stage1_layout, stage1_visuals, stage2_text, prior_usage,
-            usage_by_model=usage_by_model, local_layout_res=local_layout_res,
+            usage_by_model=usage_by_model,
             prepared_visuals=prepared_visuals,
         )
 
@@ -2078,74 +2522,61 @@ class GeminiVisionEngine:
         system_instruction: Optional[str],
         max_retries: int,
         hint_block: str,
-        local_layout_res: Optional[Any] = None,
-        fallback_hint_block: Optional[str] = None,
+        s1_model: Optional[str] = None,
+        s2_model: Optional[str] = None,
+        skip_stage2: bool = False,
     ) -> PageLayoutResult:
+        eff_s1_model = s1_model or self.model_name
+        eff_s2_model = s2_model or self.stage2_model or self.model_name
         layout_img, vis_img = self._prepare_stage1_images(image)
         prior_usage: Dict[str, int] = {}
         usage_by_model: Dict[str, Dict[str, int]] = {}
-        eff_fb_hint = fallback_hint_block if fallback_hint_block is not None else hint_block
-        s1_layout_hint = (
-            local_layout_res.format_prompt_hint(("title", "figure", "table"), min_conf=0.45, max_items=10)
-            if local_layout_res is not None
-            else ""
-        )
-        s1_vis_hint = (
-            local_layout_res.format_prompt_hint(("figure", "figure_caption", "table"), min_conf=0.40, max_items=12)
-            if local_layout_res is not None
-            else ""
-        )
-        s1a_prompt = f"{STAGE1_LAYOUT_USER_PROMPT}\n\n{s1_layout_hint}" if s1_layout_hint else STAGE1_LAYOUT_USER_PROMPT
 
-        async def _run_s1a() -> Tuple[Stage1LayoutBoxes, Dict[str, int]]:
-            resp = await self._call_generate_async(
+        try:
+            resp_s1a = await self._call_generate_async(
                 client=client,
                 images=[layout_img],
-                user_prompt=s1a_prompt,
+                user_prompt=STAGE1_LAYOUT_USER_PROMPT,
                 system_instruction=STAGE1_LAYOUT_SYSTEM_INSTRUCTION,
                 response_schema=Stage1LayoutBoxes,
                 max_retries=max_retries,
-                thinking_level_override="off" if self.thinking_level == "off" else "low",
+                thinking_level_override=None,
                 media_resolution_override="high",
                 temperature=0.0,
+                model_override=eff_s1_model,
+                max_output_tokens=16384,
             )
-            return self._parse_schema_response(resp, Stage1LayoutBoxes)
-
-        # Stage 1A(기사·광고 좌표)와 Stage 1B(사진·삽화 좌표) 병렬 동시 실행
-        s1a_res, s1b_res = await asyncio.gather(
-            _run_s1a(),
-            self._run_visual_grounding_async(
-                client, vis_img, max_retries=max_retries, usage_by_model=usage_by_model,
-                local_layout_hint=s1_vis_hint,
-            ),
-            return_exceptions=True,
-        )
-
-        if isinstance(s1b_res, Exception):
-            logger.warning(f"[TwoStage] 비동기 Stage-1B 예외 무시: {format_exception_detail(s1b_res)}")
-            stage1_visuals: Optional[Stage1VisualBoxes] = None
-        else:
-            stage1_visuals, u1b = s1b_res
-            prior_usage = _sum_usage_dicts(prior_usage, u1b)
-
-        if isinstance(s1a_res, Exception):
-            if is_permanent_api_error(s1a_res):
-                raise s1a_res
-            logger.warning(f"[TwoStage] 비동기 Stage-1A 실패 -> 단일 호출 폴백: {format_exception_detail(s1a_res)}")
+            stage1_layout, u1a = self._parse_schema_response(resp_s1a, Stage1LayoutBoxes)
+            prior_usage = _sum_usage_dicts(prior_usage, u1a)
+            usage_by_model = self._accumulate_model_usage(usage_by_model, eff_s1_model, u1a)
+        except Exception as s1_err:
+            if is_permanent_api_error(s1_err):
+                raise s1_err
+            logger.warning(f"[TwoStage] 비동기 Stage-1A 실패 -> 단일 호출 폴백: {format_exception_detail(s1_err)}")
             return await self._analyze_page_single_pass_async(
-                client, image, None, system_instruction, max_retries, eff_fb_hint,
+                client, image, None, system_instruction, max_retries, hint_block,
                 prior_usage=prior_usage, prior_usage_by_model=usage_by_model,
+                model_override=eff_s1_model,
             )
 
-        stage1_layout, u1a = s1a_res
-        prior_usage = _sum_usage_dicts(prior_usage, u1a)
-        usage_by_model = self._accumulate_model_usage(usage_by_model, self.model_name, u1a)
         if not stage1_layout.articles:
             logger.warning("[TwoStage] 비동기 Stage-1A 추출 기사 0건 -> 단일 호출 폴백")
             return await self._analyze_page_single_pass_async(
-                client, image, None, system_instruction, max_retries, eff_fb_hint,
+                client, image, None, system_instruction, max_retries, hint_block,
                 prior_usage=prior_usage, prior_usage_by_model=usage_by_model,
+                model_override=eff_s1_model,
             )
+
+        # Stage-1A에서 시각자산을 이미 검출했으면 중복 Stage-1B 호출 생략
+        stage1_visuals: Optional[Stage1VisualBoxes] = None
+        if not stage1_layout.visual_assets:
+            try:
+                stage1_visuals, u1b = await self._run_visual_grounding_async(
+                    client, vis_img, max_retries=max_retries, usage_by_model=usage_by_model,
+                )
+                prior_usage = _sum_usage_dicts(prior_usage, u1b)
+            except Exception as s1b_err:
+                logger.warning(f"[TwoStage] 비동기 Stage-1B 예외 무시: {format_exception_detail(s1b_err)}")
 
         s1_standalones_for_filter = [
             StandaloneContent(
@@ -2157,9 +2588,17 @@ class GeminiVisionEngine:
             for sc in stage1_layout.standalone_contents
             if _box_from_box2d(sc.box_2d) is not None
         ]
+        combined_s1_vis = _combine_stage1_visuals(stage1_layout, stage1_visuals)
         prepared_visuals = _prepare_filtered_visual_assets(
-            stage1_visuals, s1_standalones_for_filter, source_image=image
+            combined_s1_vis, s1_standalones_for_filter, source_image=image
         )
+
+        if skip_stage2:
+            return self._finalize_two_stage_result(
+                image, stage1_layout, stage1_visuals, Stage2PageTranscription(), prior_usage,
+                usage_by_model=usage_by_model,
+                prepared_visuals=prepared_visuals,
+            )
 
         s2_prompt = self._build_stage2_prompt(
             stage1_layout, hint_block, prepared_visuals=prepared_visuals
@@ -2169,6 +2608,7 @@ class GeminiVisionEngine:
             if system_instruction and system_instruction.strip() != SYSTEM_INSTRUCTION.strip()
             else STAGE2_TRANSCRIPTION_SYSTEM_INSTRUCTION
         )
+        s2_thinking = "off" if self.thinking_level == "off" else "low"
         try:
             s2_resp = await self._call_generate_async(
                 client=client,
@@ -2177,11 +2617,13 @@ class GeminiVisionEngine:
                 system_instruction=s2_sys,
                 response_schema=Stage2PageTranscription,
                 max_retries=max_retries,
+                thinking_level_override=s2_thinking,
                 temperature=0.1,
+                model_override=eff_s2_model,
             )
             stage2_text, u2 = self._parse_schema_response(s2_resp, Stage2PageTranscription)
             prior_usage = _sum_usage_dicts(prior_usage, u2)
-            usage_by_model = self._accumulate_model_usage(usage_by_model, self.model_name, u2)
+            usage_by_model = self._accumulate_model_usage(usage_by_model, eff_s2_model, u2)
             cov_err = self._validate_stage2_coverage(stage1_layout, stage2_text)
             if cov_err:
                 raise ValueError(cov_err)
@@ -2190,13 +2632,14 @@ class GeminiVisionEngine:
                 raise
             logger.warning(f"[TwoStage] 비동기 Stage-2 원문 전사 폴백 ({format_exception_detail(s2_err)})")
             return await self._analyze_page_single_pass_async(
-                client, image, None, system_instruction, max_retries, eff_fb_hint,
+                client, image, None, system_instruction, max_retries, hint_block,
                 prior_usage=prior_usage, prior_usage_by_model=usage_by_model,
+                model_override=eff_s2_model,
             )
 
         return self._finalize_two_stage_result(
             image, stage1_layout, stage1_visuals, stage2_text, prior_usage,
-            usage_by_model=usage_by_model, local_layout_res=local_layout_res,
+            usage_by_model=usage_by_model,
             prepared_visuals=prepared_visuals,
         )
 
@@ -2208,35 +2651,36 @@ class GeminiVisionEngine:
         max_retries: int = 3,
         page_hints: Optional[Dict[str, Any]] = None,
         digital_text_hint: Optional[str] = None,
+        is_pdf_source: bool = False,
+        skip_stage2: bool = False,
     ) -> PageLayoutResult:
         """
         신문 지면 이미지를 분석하여 PageLayoutResult 구조화 객체로 반환합니다.
         2단계 네이티브 box_2d 그라운딩+원문 전사를 우선 적용하고, 실패 시 단일 호출 및 2분할 폴백을 수행합니다.
+        PDF 기반 페이지(is_pdf_source=True)는 자동으로 pdf_routing_model(Flash)로 라우팅됩니다.
         """
         if self.mock_mode:
             return self._create_mock_result(image_input)
 
-        client = self._ensure_client()
+        s1_model, s2_model, _ = self._resolve_page_models(
+            image_input,
+            is_pdf_source=is_pdf_source,
+            issue_date=(page_hints or {}).get("issue_date"),
+        )
+        client = self._ensure_client_for_models(s1_model, s2_model, self.visual_grounding_model)
         image = self._load_image(image_input)
-        local_layout_res = self._run_local_layout_detection(image)
         base_hint_block = _build_hint_block(page_hints=page_hints, digital_text_hint=digital_text_hint)
-        single_pass_hint_block = base_hint_block
-        if local_layout_res is not None:
-            layout_hint = local_layout_res.format_prompt_hint(("figure", "table", "figure_caption"), min_conf=0.40)
-            if layout_hint:
-                single_pass_hint_block = (
-                    f"{base_hint_block}\n\n{layout_hint}" if base_hint_block else f"\n\n{layout_hint}"
-                )
 
-        if self.two_stage_grounding and custom_prompt is None:
+        if (self.two_stage_grounding or skip_stage2) and custom_prompt is None:
             return self._analyze_page_two_stage_sync(
                 client=client,
                 image=image,
                 system_instruction=system_instruction,
                 max_retries=max_retries,
                 hint_block=base_hint_block,
-                local_layout_res=local_layout_res,
-                fallback_hint_block=single_pass_hint_block,
+                s1_model=s1_model,
+                s2_model=s2_model,
+                skip_stage2=skip_stage2,
             )
 
         return self._analyze_page_single_pass_sync(
@@ -2245,7 +2689,8 @@ class GeminiVisionEngine:
             custom_prompt=custom_prompt,
             system_instruction=system_instruction,
             max_retries=max_retries,
-            hint_block=single_pass_hint_block,
+            hint_block=base_hint_block,
+            model_override=s1_model,
         )
 
     async def analyze_page_async(
@@ -2256,10 +2701,13 @@ class GeminiVisionEngine:
         max_retries: int = 3,
         page_hints: Optional[Dict[str, Any]] = None,
         digital_text_hint: Optional[str] = None,
+        is_pdf_source: bool = False,
+        skip_stage2: bool = False,
     ) -> PageLayoutResult:
         """
         비동기 방식으로 지면 이미지를 분석합니다 (배치 오케스트레이터 연동용).
         2단계 병렬 box_2d 그라운딩(레이아웃+시각자산) 및 2차 전사 파이프라인을 수행합니다.
+        PDF 기반 페이지(is_pdf_source=True)는 자동으로 pdf_routing_model(Flash)로 라우팅됩니다.
         """
         if self.mock_mode:
             await asyncio.sleep(0.3)
@@ -2269,27 +2717,25 @@ class GeminiVisionEngine:
             res._usage = mock_usage
             return res
 
-        client = self._ensure_client()
+        s1_model, s2_model, _ = self._resolve_page_models(
+            image_input,
+            is_pdf_source=is_pdf_source,
+            issue_date=(page_hints or {}).get("issue_date"),
+        )
+        client = self._ensure_client_for_models(s1_model, s2_model, self.visual_grounding_model)
         image = await asyncio.to_thread(self._load_image, image_input)
-        local_layout_res = await asyncio.to_thread(self._run_local_layout_detection, image)
         base_hint_block = _build_hint_block(page_hints=page_hints, digital_text_hint=digital_text_hint)
-        single_pass_hint_block = base_hint_block
-        if local_layout_res is not None:
-            layout_hint = local_layout_res.format_prompt_hint(("figure", "table", "figure_caption"), min_conf=0.40)
-            if layout_hint:
-                single_pass_hint_block = (
-                    f"{base_hint_block}\n\n{layout_hint}" if base_hint_block else f"\n\n{layout_hint}"
-                )
 
-        if self.two_stage_grounding and custom_prompt is None:
+        if (self.two_stage_grounding or skip_stage2) and custom_prompt is None:
             return await self._analyze_page_two_stage_async(
                 client=client,
                 image=image,
                 system_instruction=system_instruction,
                 max_retries=max_retries,
                 hint_block=base_hint_block,
-                local_layout_res=local_layout_res,
-                fallback_hint_block=single_pass_hint_block,
+                s1_model=s1_model,
+                s2_model=s2_model,
+                skip_stage2=skip_stage2,
             )
 
         return await self._analyze_page_single_pass_async(
@@ -2298,7 +2744,8 @@ class GeminiVisionEngine:
             custom_prompt=custom_prompt,
             system_instruction=system_instruction,
             max_retries=max_retries,
-            hint_block=single_pass_hint_block,
+            hint_block=base_hint_block,
+            model_override=s1_model,
         )
 
     def _apply_reocr_guardrail(
@@ -2347,6 +2794,32 @@ class GeminiVisionEngine:
             res = ArticleReOCRResult.model_validate(json.loads(cleaned))
         return res, usage
 
+    @staticmethod
+    def _should_use_reocr_patch(article: Article) -> bool:
+        body = (article.body_text or "").strip()
+        return len(body) >= 300 and body.count("[판독불가]") <= 5
+
+    @staticmethod
+    def _apply_reocr_patch_result(
+        article: Article,
+        patch_res: ArticleReOCRPatchResult,
+    ) -> Article:
+        body = article.body_text or ""
+        for item in patch_res.corrections:
+            orig = (item.original_snippet or "").strip()
+            corr = (item.corrected_snippet or "").strip()
+            if orig and orig != corr and orig in body:
+                body = body.replace(orig, corr, 1)
+        new_body = normalize_ocr_text(body) if body else article.body_text
+        return article.model_copy(
+            update={
+                "headline": normalize_ocr_text(patch_res.headline) if patch_res.headline and patch_res.headline.strip() else article.headline,
+                "subtitle": normalize_ocr_text(patch_res.subtitle) if patch_res.subtitle and patch_res.subtitle.strip() else article.subtitle,
+                "byline": normalize_ocr_text(patch_res.byline) if patch_res.byline and patch_res.byline.strip() else article.byline,
+                "body_text": new_body,
+            }
+        )
+
     def reocr_article_crop(
         self,
         image_input: Union[Image.Image, Path, str],
@@ -2360,12 +2833,16 @@ class GeminiVisionEngine:
 
         rgb_img = self._ensure_rgb_image(image_input)
         pad = 0.04 if ("잘림" in reason or "과소" in reason) else 0.028
-        crops = crop_article_segments(rgb_img, article, padding_ratio=pad)
+        crops = crop_article_segments(
+            rgb_img, article, padding_ratio=pad, max_dimension=2048, merge_vertical=True
+        )
         if not crops:
             return article, {}
 
-        client = self._ensure_client()
-        prompt = ARTICLE_REOCR_USER_PROMPT_TEMPLATE.format(
+        client = self._ensure_client_for_models(self.reocr_model)
+        use_patch = self._should_use_reocr_patch(article)
+        tpl = ARTICLE_REOCR_PATCH_USER_PROMPT_TEMPLATE if use_patch else ARTICLE_REOCR_USER_PROMPT_TEMPLATE
+        prompt = tpl.format(
             article_id=article.id,
             page_context=page_context or "미상",
             text_direction=article.text_direction,
@@ -2377,17 +2854,23 @@ class GeminiVisionEngine:
         )
         crop_res = "ultra_high" if self.media_resolution == "ultra_high" else "high"
         reocr_thinking = "off" if self.thinking_level == "off" else "low"
+        reocr_schema = ArticleReOCRPatchResult if use_patch else ArticleReOCRResult
+        reocr_max_tok = 4096 if use_patch else max(4096, min(16384, len(article.body_text or "") * 3 + 1024))
         response = self._call_generate_sync(
             client=client,
             images=crops,
             user_prompt=prompt,
             system_instruction=ARTICLE_REOCR_SYSTEM_INSTRUCTION,
-            response_schema=ArticleReOCRResult,
+            response_schema=reocr_schema,
             max_retries=2,
             thinking_level_override=reocr_thinking,
             media_resolution_override=crop_res,
             model_override=self.reocr_model,
+            max_output_tokens=reocr_max_tok,
         )
+        if use_patch:
+            patch_res, usage = self._parse_schema_response(response, ArticleReOCRPatchResult)
+            return self._apply_reocr_patch_result(article, patch_res), usage
         reocr_res, usage = self._parse_reocr_response(response)
         updated_art, _ = self._apply_reocr_guardrail(article, reocr_res)
         return updated_art, usage
@@ -2405,12 +2888,16 @@ class GeminiVisionEngine:
 
         rgb_img = self._ensure_rgb_image(image_input)
         pad = 0.04 if ("잘림" in reason or "과소" in reason) else 0.028
-        crops = crop_article_segments(rgb_img, article, padding_ratio=pad)
+        crops = crop_article_segments(
+            rgb_img, article, padding_ratio=pad, max_dimension=2048, merge_vertical=True
+        )
         if not crops:
             return article, {}
 
-        client = self._ensure_client()
-        prompt = ARTICLE_REOCR_USER_PROMPT_TEMPLATE.format(
+        client = self._ensure_client_for_models(self.reocr_model)
+        use_patch = self._should_use_reocr_patch(article)
+        tpl = ARTICLE_REOCR_PATCH_USER_PROMPT_TEMPLATE if use_patch else ARTICLE_REOCR_USER_PROMPT_TEMPLATE
+        prompt = tpl.format(
             article_id=article.id,
             page_context=page_context or "미상",
             text_direction=article.text_direction,
@@ -2422,17 +2909,23 @@ class GeminiVisionEngine:
         )
         crop_res = "ultra_high" if self.media_resolution == "ultra_high" else "high"
         reocr_thinking = "off" if self.thinking_level == "off" else "low"
+        reocr_schema = ArticleReOCRPatchResult if use_patch else ArticleReOCRResult
+        reocr_max_tok = 4096 if use_patch else max(4096, min(16384, len(article.body_text or "") * 3 + 1024))
         response = await self._call_generate_async(
             client=client,
             images=crops,
             user_prompt=prompt,
             system_instruction=ARTICLE_REOCR_SYSTEM_INSTRUCTION,
-            response_schema=ArticleReOCRResult,
+            response_schema=reocr_schema,
             max_retries=2,
             thinking_level_override=reocr_thinking,
             media_resolution_override=crop_res,
             model_override=self.reocr_model,
+            max_output_tokens=reocr_max_tok,
         )
+        if use_patch:
+            patch_res, usage = self._parse_schema_response(response, ArticleReOCRPatchResult)
+            return self._apply_reocr_patch_result(article, patch_res), usage
         reocr_res, usage = self._parse_reocr_response(response)
         updated_art, _ = self._apply_reocr_guardrail(article, reocr_res)
         return updated_art, usage

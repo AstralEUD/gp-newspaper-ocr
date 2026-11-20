@@ -22,14 +22,14 @@ if _src_dir not in sys.path:
 from gp_newspaper_ocr.models.schemas import PageLayoutResult, Article, Box, ContinuationInfo, Point
 from gp_newspaper_ocr.config import (
     settings,
-    VLM_MODEL_OPTIONS,
-    VERIFIER_MODEL_OPTIONS,
-    VLM_THINKING_LEVELS,
-    VLM_MEDIA_RESOLUTIONS,
-    REOCR_MODES,
-    REOCR_MODEL_OPTIONS,
-    EXAONE_REASONING_EFFORTS,
-    SERVICE_TIER_OPTIONS,
+    has_vlm_credentials,
+    is_openrouter_model,
+)
+from gp_newspaper_ocr.ui.ai_settings_panel import (
+    build_text_verifier,
+    build_vision_engine,
+    get_current_ai_config,
+    render_ai_settings_tab,
 )
 from gp_newspaper_ocr.orchestrator.db import CheckpointDatabase, make_task_id, parse_path_hints
 from gp_newspaper_ocr.orchestrator.scanner import (
@@ -45,7 +45,6 @@ from gp_newspaper_ocr.orchestrator.continuity import (
     suppress_continuity_link,
 )
 from gp_newspaper_ocr.orchestrator.auditor import audit_archive_issues
-from gp_newspaper_ocr.engine.gemini_client import GeminiVisionEngine
 from gp_newspaper_ocr.engine.prompts import SYSTEM_INSTRUCTION, USER_PROMPT_TEMPLATE
 from gp_newspaper_ocr.extractor.image_utils import (
     render_layout_overlay,
@@ -93,14 +92,12 @@ from gp_newspaper_ocr.exporter.ndsoft_exporter import (
 from gp_newspaper_ocr.exporter.catalog import generate_archive_catalog
 from gp_newspaper_ocr.exporter.static_site_generator import generate_static_archive_website
 from gp_newspaper_ocr.search.search_engine import ArticleSearchEngine
-from gp_newspaper_ocr.engine.local_layout import default_layout_model_path
 from gp_newspaper_ocr.engine.local_llm import (
     check_local_llm_health,
     is_local_connection_error,
     is_local_model,
 )
 from gp_newspaper_ocr.engine.verifier import (
-    AITextVerifier,
     OCRCorrectionItem,
     ArticleVerificationReport,
     VERIFIER_SYSTEM_PROMPT,
@@ -432,42 +429,55 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
-    curr_gemini_key = st.session_state.get("custom_gemini_api_key", settings.gemini_api_key)
-    curr_exaone_key = st.session_state.get("custom_exaone_api_key", settings.exaone_api_key)
-    curr_model = st.session_state.get("custom_model", settings.default_model)
-    curr_verifier_model = st.session_state.get("custom_verifier_model", settings.verifier_model)
-    curr_thinking_level = st.session_state.get("custom_thinking_level", settings.vlm_thinking_level)
-    curr_media_resolution = st.session_state.get("custom_media_resolution", settings.vlm_media_resolution)
-    curr_service_tier = st.session_state.get("custom_service_tier", settings.service_tier)
-    curr_reocr_mode = st.session_state.get("custom_reocr_mode", settings.reocr_mode)
-    curr_reocr_model = st.session_state.get("custom_reocr_model", settings.reocr_model)
-    curr_exaone_effort = st.session_state.get("custom_exaone_effort", settings.exaone_reasoning_effort)
-    curr_local_layout_hint = bool(
-        st.session_state.get("custom_local_layout_hint", settings.enable_local_layout_hint)
-    )
-    if "custom_workers" not in st.session_state:
-        st.session_state["custom_workers"] = settings.max_concurrent_workers
-    curr_workers = int(st.session_state["custom_workers"])
-    curr_padding_ratio = float(st.session_state.get("custom_padding_ratio", settings.padding_ratio))
-    curr_max_retries = int(st.session_state.get("custom_max_retries", settings.max_retries))
-    curr_price_in = float(st.session_state.get("custom_price_input_per_1m", settings.price_input_per_1m))
-    curr_price_out = float(st.session_state.get("custom_price_output_per_1m", settings.price_output_per_1m))
-    curr_custom_sys_prompt = st.session_state.get("custom_system_instruction", "") or None
-    curr_custom_ver_prompt = st.session_state.get("custom_verifier_prompt", "") or None
+    ai_cfg = get_current_ai_config()
+    curr_gemini_key = ai_cfg["gemini_api_key"]
+    curr_openrouter_key = ai_cfg["openrouter_api_key"]
+    curr_openrouter_base_url = ai_cfg["openrouter_base_url"]
+    curr_exaone_key = ai_cfg["exaone_api_key"]
+    curr_model = ai_cfg["model"]
+    curr_verifier_model = ai_cfg["verifier_model"]
+    curr_verifier_fallback_model = ai_cfg["verifier_fallback_model"]
+    curr_enable_ai_verification = ai_cfg["enable_ai_verification"]
+    curr_thinking_level = ai_cfg["thinking_level"]
+    curr_media_resolution = ai_cfg["media_resolution"]
+    curr_service_tier = ai_cfg["service_tier"]
+    curr_reocr_mode = ai_cfg["reocr_mode"]
+    curr_reocr_model = ai_cfg["reocr_model"]
+    curr_exaone_effort = ai_cfg["exaone_effort"]
+    curr_auto_route_pdf = ai_cfg["auto_route_pdf"]
+    curr_pdf_routing_model = ai_cfg["pdf_routing_model"]
+    curr_workers = ai_cfg["workers"]
+    curr_padding_ratio = ai_cfg["padding_ratio"]
+    curr_max_retries = ai_cfg["max_retries"]
+    curr_price_in = ai_cfg["price_in"]
+    curr_price_out = ai_cfg["price_out"]
+    curr_custom_sys_prompt = ai_cfg["custom_sys_prompt"] or None
+    curr_custom_ver_prompt = ai_cfg["custom_ver_prompt"] or None
 
-    has_key = bool(curr_gemini_key)
+    has_key = has_vlm_credentials(curr_model, curr_gemini_key, curr_openrouter_key)
     has_exaone_key = bool(curr_exaone_key)
     verifier_uses_exaone = is_exaone_model(curr_verifier_model)
+    verifier_uses_openrouter = is_openrouter_model(curr_verifier_model)
 
     if curr_model.startswith("mock"):
         gemini_badge_html = '<span class="shadcn-badge badge-secondary">🧪 Mock</span>'
+    elif is_openrouter_model(curr_model):
+        if has_key:
+            gemini_badge_html = '<span class="shadcn-badge badge-sky">🟣 OpenRouter 연결됨</span>'
+        else:
+            gemini_badge_html = '<span class="shadcn-badge badge-warning">⚠️ OpenRouter 키 미설정</span>'
     elif has_key:
         gemini_badge_html = '<span class="shadcn-badge badge-success">🟢 연결됨</span>'
     else:
         gemini_badge_html = '<span class="shadcn-badge badge-warning">⚠️ 키 미설정</span>'
 
     exaone_badge_html = ""
-    if is_local_model(curr_verifier_model):
+    if not curr_enable_ai_verification:
+        exaone_badge_html = (
+            '<div style="margin-top:6px;"><span class="shadcn-badge badge-secondary">'
+            "⏸️ 2차 AI 교열 비활성화</span></div>"
+        )
+    elif is_local_model(curr_verifier_model):
         l_ok, l_present, l_ctx, l_summary = _cached_local_llm_status(
             curr_verifier_model, settings.local_llm_base_url
         )
@@ -477,11 +487,16 @@ with st.sidebar:
                 f"🖥️ 로컬 GPU 연결 ({l_summary})</span></div>"
             )
         else:
-            fb_note = (settings.verifier_fallback_model or "").strip() or "없음"
+            fb_note = (curr_verifier_fallback_model or "").strip() or "없음"
             exaone_badge_html = (
                 f'<div style="margin-top:6px;"><span class="shadcn-badge badge-warning">'
                 f"⚠️ 로컬 LLM 사용 불가 · 폴백: {fb_note}</span></div>"
             )
+    elif verifier_uses_openrouter:
+        if (curr_openrouter_key or "").strip():
+            exaone_badge_html = '<div style="margin-top:6px;"><span class="shadcn-badge badge-sky">🟣 OpenRouter 2차 교열 연결됨</span></div>'
+        else:
+            exaone_badge_html = '<div style="margin-top:6px;"><span class="shadcn-badge badge-warning">⚠️ OpenRouter 키 필요</span></div>'
     elif verifier_uses_exaone:
         if has_exaone_key:
             exaone_badge_html = f'<div style="margin-top:6px;"><span class="shadcn-badge badge-sky">🟢 K-EXAONE 2.5 연결 (effort: {curr_exaone_effort})</span></div>'
@@ -493,11 +508,13 @@ with st.sidebar:
                 f"⚠️ EXAONE '{curr_exaone_effort}' 매우 느림 (low 권장)</span></div>"
             )
 
-    if curr_local_layout_hint and default_layout_model_path().exists():
+    if curr_auto_route_pdf:
         exaone_badge_html += (
-            '<div style="margin-top:4px;"><span class="shadcn-badge badge-secondary">'
-            '🧩 GPU 레이아웃 힌트 ON</span></div>'
+            f'<div style="margin-top:4px;"><span class="shadcn-badge badge-secondary">'
+            f"📄 PDF 자동 라우팅 ({curr_pdf_routing_model})</span></div>"
         )
+
+    vlm_display_short = curr_model
 
     st.markdown(
         f"""
@@ -508,11 +525,11 @@ with st.sidebar:
             </div>
             <div class="sidebar-kv-row">
                 <span class="sidebar-kv-label">1차 비전</span>
-                <span class="sidebar-kv-val">{curr_model}</span>
+                <span class="sidebar-kv-val">{vlm_display_short}</span>
             </div>
             <div class="sidebar-kv-row">
                 <span class="sidebar-kv-label">2차 교열</span>
-                <span class="sidebar-kv-val">{curr_verifier_model}</span>
+                <span class="sidebar-kv-val">{curr_verifier_model if curr_enable_ai_verification else 'OFF'}</span>
             </div>
             <div class="sidebar-kv-row">
                 <span class="sidebar-kv-label">해상도/보정</span>
@@ -527,6 +544,7 @@ with st.sidebar:
         """,
         unsafe_allow_html=True,
     )
+    st.caption("💡 모델·API 키·OpenRouter 설정은 상단 **[⚙️ AI 모델 · 설정]** 탭에서 간편하게 변경하세요.")
 
     stats = db.get_stats()
     st.markdown(
@@ -614,229 +632,6 @@ with st.sidebar:
             st.caption(lf.name)
             show_image(str(lf))
 
-    # 환경 설정 모달 대신 사이드바 설정 영역
-    with st.expander("⚙️ 시스템 엔진 & 프롬프트 설정"):
-        with st.form("sidebar_settings_form"):
-            gemini_key = st.text_input(
-                "Gemini API Key",
-                value=curr_gemini_key,
-                type="password",
-                help="Google AI Studio에서 발급받은 API 키를 입력하세요.",
-            )
-            exaone_key = st.text_input(
-                "K-EXAONE 2.5 API Key (무료 · docs.exaone.ai)",
-                value=curr_exaone_key,
-                type="password",
-                help="LG AI연구원 EXAONE API Platform(docs.exaone.ai)에서 무료로 발급받은 API 키를 입력하세요. 2차 교열 모델로 k-exaone_v2.5 선택 시 사용됩니다.",
-            )
-
-            model_options = list(VLM_MODEL_OPTIONS)
-            if curr_model not in model_options:
-                model_options.insert(0, curr_model)
-            ocr_idx = model_options.index(curr_model)
-            model_choice = st.selectbox(
-                "1. OCR/VLM 메인 모델 (최신 Gemini 4 기본)",
-                options=model_options,
-                index=ocr_idx,
-            )
-
-            verifier_options = list(VERIFIER_MODEL_OPTIONS)
-            if curr_verifier_model not in verifier_options:
-                verifier_options.insert(0, curr_verifier_model)
-            ver_idx = verifier_options.index(curr_verifier_model)
-            verifier_choice = st.selectbox(
-                "2. 2차 일반 텍스트 교열 모델 (로컬 Gemma 4 기본 · K-EXAONE 지원)",
-                options=verifier_options,
-                index=ver_idx,
-            )
-
-            t_c1, t_c2 = st.columns(2)
-            with t_c1:
-                res_opts = list(VLM_MEDIA_RESOLUTIONS)
-                res_idx = res_opts.index(curr_media_resolution) if curr_media_resolution in res_opts else res_opts.index("high")
-                media_res_choice = st.selectbox("VLM 이미지 해상도", options=res_opts, index=res_idx)
-            with t_c2:
-                think_opts = list(VLM_THINKING_LEVELS)
-                think_idx = think_opts.index(curr_thinking_level) if curr_thinking_level in think_opts else think_opts.index("medium")
-                thinking_choice = st.selectbox("Gemini 추론 강도", options=think_opts, index=think_idx)
-
-            r_c1, r_c2 = st.columns(2)
-            with r_c1:
-                reocr_opts = list(REOCR_MODES)
-                reocr_idx = reocr_opts.index(curr_reocr_mode) if curr_reocr_mode in reocr_opts else 0
-                reocr_choice = st.selectbox("1.5차 크롭 재독해", options=reocr_opts, index=reocr_idx)
-            with r_c2:
-                reocr_model_opts = list(REOCR_MODEL_OPTIONS)
-                if curr_reocr_model not in reocr_model_opts:
-                    reocr_model_opts.insert(0, curr_reocr_model)
-                reocr_m_idx = reocr_model_opts.index(curr_reocr_model)
-                reocr_model_choice = st.selectbox(
-                    "1.5차 재독해 모델 (3.8 Flash 기본)",
-                    options=reocr_model_opts,
-                    index=reocr_m_idx,
-                )
-
-            ex_eff_opts = list(EXAONE_REASONING_EFFORTS)
-            ex_eff_idx = ex_eff_opts.index(curr_exaone_effort) if curr_exaone_effort in ex_eff_opts else 0
-            exaone_effort_choice = st.selectbox(
-                "EXAONE 추론 강도",
-                options=ex_eff_opts,
-                index=ex_eff_idx,
-                help="신문 일괄 교열은 'low' 강력 권장 (high/max는 기사당 3~8분 소요되어 타임아웃 위험 높음)",
-            )
-
-            tier_opts = list(SERVICE_TIER_OPTIONS)
-            tier_idx = tier_opts.index(curr_service_tier) if curr_service_tier in tier_opts else 0
-            service_tier_choice = st.selectbox(
-                "Gemini 서비스 티어 (과금 모드)",
-                options=tier_opts,
-                index=tier_idx,
-                help="flex: 50% 할인 모드 (대기 시간 약간 발생 가능, 대량 배치에 최적) | standard: 표준 즉시 처리 | priority: 우선 처리",
-            )
-
-            workers = st.slider(
-                "배치 동시 작업자 수",
-                min_value=1,
-                max_value=10,
-                value=curr_workers,
-            )
-            local_layout_hint_choice = st.checkbox(
-                "로컬 GPU 레이아웃 사전 검출 힌트 (DocLayout-YOLO)",
-                value=curr_local_layout_hint,
-                help="VLM Stage-1 전에 로컬 GPU(DirectML)로 0.1초 내에 사진·표·캡션 영역을 미리 검출해 누락과 캡션 침범을 줄입니다.",
-            )
-            pad_ratio = st.slider("바운딩 박스 안전 여백 %", min_value=0.0, max_value=0.05, value=curr_padding_ratio, step=0.005)
-            retries = st.number_input("최대 재시도 횟수", min_value=1, max_value=5, value=curr_max_retries)
-
-            pr_c1, pr_c2 = st.columns(2)
-            with pr_c1:
-                price_in_val = st.number_input(
-                    "입력 단가 ($/1M tok)",
-                    min_value=0.0,
-                    max_value=100.0,
-                    value=curr_price_in,
-                    step=0.05,
-                    format="%.4f",
-                )
-            with pr_c2:
-                price_out_val = st.number_input(
-                    "출력 단가 ($/1M tok)",
-                    min_value=0.0,
-                    max_value=200.0,
-                    value=curr_price_out,
-                    step=0.1,
-                    format="%.4f",
-                )
-
-            custom_sys_prompt_input = st.text_area(
-                "커스텀 1차 VLM 시스템 프롬프트 (비우면 기본값 사용)",
-                value=curr_custom_sys_prompt or "",
-                height=90,
-                placeholder="기본 SYSTEM_INSTRUCTION을 덮어쓸 지침이 있을 때만 입력하세요...",
-            )
-            custom_ver_prompt_input = st.text_area(
-                "커스텀 2차 AI 교열 프롬프트 (비우면 기본값 사용)",
-                value=curr_custom_ver_prompt or "",
-                height=90,
-                placeholder="기본 VERIFIER_SYSTEM_PROMPT를 덮어쓸 지침이 있을 때만 입력하세요...",
-            )
-
-            submitted = st.form_submit_button("설정 저장 및 적용", width='stretch')
-            if submitted:
-                settings.gemini_api_key = gemini_key
-                settings.exaone_api_key = exaone_key
-                settings.default_model = model_choice
-                settings.verifier_model = verifier_choice
-                settings.vlm_media_resolution = media_res_choice
-                settings.vlm_thinking_level = thinking_choice
-                settings.reocr_mode = reocr_choice
-                settings.reocr_model = reocr_model_choice
-                settings.exaone_reasoning_effort = exaone_effort_choice
-                settings.service_tier = service_tier_choice
-                settings.max_concurrent_workers = workers
-                settings.padding_ratio = pad_ratio
-                settings.max_retries = int(retries)
-                settings.price_input_per_1m = float(price_in_val)
-                settings.price_output_per_1m = float(price_out_val)
-                settings.enable_local_layout_hint = bool(local_layout_hint_choice)
-
-                st.session_state["custom_gemini_api_key"] = gemini_key
-                st.session_state["custom_exaone_api_key"] = exaone_key
-                st.session_state["custom_model"] = model_choice
-                st.session_state["custom_verifier_model"] = verifier_choice
-                st.session_state["custom_media_resolution"] = media_res_choice
-                st.session_state["custom_thinking_level"] = thinking_choice
-                st.session_state["custom_reocr_mode"] = reocr_choice
-                st.session_state["custom_reocr_model"] = reocr_model_choice
-                st.session_state["custom_exaone_effort"] = exaone_effort_choice
-                st.session_state["custom_service_tier"] = service_tier_choice
-                st.session_state["custom_workers"] = workers
-                st.session_state["custom_local_layout_hint"] = bool(local_layout_hint_choice)
-                st.session_state["custom_padding_ratio"] = pad_ratio
-                st.session_state["custom_max_retries"] = int(retries)
-                st.session_state["custom_price_input_per_1m"] = float(price_in_val)
-                st.session_state["custom_price_output_per_1m"] = float(price_out_val)
-                st.session_state["custom_system_instruction"] = custom_sys_prompt_input.strip()
-                st.session_state["custom_verifier_prompt"] = custom_ver_prompt_input.strip()
-
-                env_file = Path(".env")
-                managed_kv = {
-                    "GEMINI_API_KEY": gemini_key,
-                    "DEFAULT_MODEL": model_choice,
-                    "VERIFIER_MODEL": verifier_choice,
-                    "EXAONE_API_KEY": exaone_key,
-                    "EXAONE_BASE_URL": settings.exaone_base_url,
-                    "EXAONE_REASONING_EFFORT": exaone_effort_choice,
-                    "VLM_THINKING_LEVEL": thinking_choice,
-                    "VLM_MEDIA_RESOLUTION": media_res_choice,
-                    "SERVICE_TIER": service_tier_choice,
-                    "REOCR_MODE": reocr_choice,
-                    "REOCR_MODEL": reocr_model_choice,
-                    "DATASET_INPUT_DIR": str(settings.dataset_input_dir),
-                    "DATASET_OUTPUT_DIR": str(settings.dataset_output_dir),
-                    "CHECKPOINT_DB_PATH": str(settings.checkpoint_db_path),
-                    "MAX_CONCURRENT_WORKERS": str(workers),
-                    "PADDING_RATIO": str(pad_ratio),
-                    "MAX_RETRIES": str(int(retries)),
-                    "PDF_RENDER_DPI": str(settings.pdf_render_dpi),
-                    "VERIFIER_PAGE_TIMEOUT_SEC": str(settings.verifier_page_timeout_sec),
-                    "EXAONE_READ_TIMEOUT_SEC": str(settings.exaone_read_timeout_sec),
-                    "ENABLE_AI_VERIFICATION": str(settings.enable_ai_verification).lower(),
-                    "UI_IMMEDIATE_MAX_PAGES": str(settings.ui_immediate_max_pages),
-                    "PRICE_INPUT_PER_1M": str(float(price_in_val)),
-                    "PRICE_OUTPUT_PER_1M": str(float(price_out_val)),
-                    "MEDIA_CDN_BASE_URL": settings.media_cdn_base_url,
-                    "ENABLE_LOCAL_LAYOUT_HINT": str(bool(local_layout_hint_choice)).lower(),
-                }
-                # 기존 .env의 주석·빈 줄 및 사용자 커스텀 키를 보존하면서 관리 키만 인플레이스 갱신 (개행 인젝션 방어)
-                sanitized_kv = {
-                    k: str(v).replace("\r", " ").replace("\n", " ")
-                    for k, v in managed_kv.items()
-                }
-                out_lines: List[str] = []
-                written_keys: set[str] = set()
-                if env_file.exists():
-                    for line in env_file.read_text(encoding="utf-8").splitlines():
-                        stripped = line.strip()
-                        if not stripped or stripped.startswith("#") or "=" not in stripped:
-                            out_lines.append(line)
-                            continue
-                        k = stripped.split("=", 1)[0].strip()
-                        if k in sanitized_kv:
-                            if k not in written_keys:
-                                out_lines.append(f"{k}={sanitized_kv[k]}")
-                                written_keys.add(k)
-                        else:
-                            out_lines.append(line)
-                for k, v in sanitized_kv.items():
-                    if k not in written_keys:
-                        out_lines.append(f"{k}={v}")
-
-                with open(env_file, "w", encoding="utf-8") as f:
-                    f.write("\n".join(out_lines) + "\n")
-                st.success("설정이 저장되었습니다!")
-                st.rerun()
-
 
 # -----------------------------------------------------------------------------
 # 4. 통합 스튜디오 상단 헤더 & 실시간 AI 운영 KPI 바
@@ -867,12 +662,13 @@ token_kpi_sub = f"지면당 평균 {avg_tokens_cnt:.0f} 토큰"
 if top_cost_est["total_cost_usd"] > 0:
     token_kpi_sub += f" · ${top_cost_est['total_cost_usd']:.4f}"
 
-is_mock_active = curr_model.startswith("mock") or not bool(curr_gemini_key)
+is_mock_active = not has_vlm_credentials(curr_model, curr_gemini_key, curr_openrouter_key)
 ver_free_tag = " (무료)" if is_exaone_model(curr_verifier_model) else ""
+vlm_header_label = curr_model
 mode_badge = (
     '<span class="shadcn-badge badge-secondary">🧪 Mock 시뮬레이션</span>'
     if is_mock_active
-    else f'<span class="shadcn-badge badge-blue">OCR: {curr_model}</span> <span class="shadcn-badge badge-sky">2차 교열: {curr_verifier_model}{ver_free_tag}</span>'
+    else f'<span class="shadcn-badge badge-blue">OCR: {vlm_header_label}</span> <span class="shadcn-badge badge-sky">2차 교열: {curr_verifier_model if curr_enable_ai_verification else "OFF"}{ver_free_tag if curr_enable_ai_verification else ""}</span>'
 )
 
 st.markdown(
@@ -934,13 +730,14 @@ st.markdown(
 )
 
 # -----------------------------------------------------------------------------
-# 5. 직관적인 5대 워크플로우 탭 구성 (수집 ➔ 실행 ➔ 검수 ➔ 분석·배포 ➔ 관리)
+# 5. 직관적인 6대 워크플로우 탭 구성 (수집 ➔ 실행 ➔ 검수 ➔ 분석·배포 ➔ AI 설정 ➔ 관리)
 # -----------------------------------------------------------------------------
-tab_ingest, tab_batch, tab_qa, tab_dist, tab_manage = st.tabs([
+tab_ingest, tab_batch, tab_qa, tab_dist, tab_ai_settings, tab_manage = st.tabs([
     "📥 지면 수집 · 자동 감지",
     "⚡ AI 배치 분석 · 모니터",
     "🔎 AI 교열 · 10배 정밀 검수",
     "🌐 검색 · 분석 · 배포",
+    "⚙️ AI 모델 · 설정",
     "🛠️ 데이터 관리 · 초기화",
 ])
 
@@ -1080,7 +877,7 @@ with tab_ingest:
             with up_c1:
                 use_preproc = st.checkbox("🔍 지면 대비/노이즈 전처리 적용", value=True, key="up_preproc")
             with up_c2:
-                up_ai_verify = st.checkbox("🤖 AI 오독·오탈자 자동 교열 적용", value=True, key="up_verify")
+                up_ai_verify = st.checkbox("🤖 AI 오독·오탈자 자동 교열 적용", value=curr_enable_ai_verification, key="up_verify")
             with up_c3:
                 use_mock_flag = st.checkbox("🧪 Mock 모드", value=is_mock_active, key="up_mock")
 
@@ -1121,24 +918,11 @@ with tab_ingest:
                             "오른쪽 **[📥 data/input 폴더에 저장 및 배치 큐 등록]** 버튼을 눌러 대량 배치 큐로 처리해 주세요."
                         )
                     else:
-                        engine = GeminiVisionEngine(
-                            api_key="MOCK" if use_mock_flag else curr_gemini_key,
-                            model_name=target_model,
-                            mock_mode=use_mock_flag,
-                            thinking_level=curr_thinking_level,
-                            media_resolution=curr_media_resolution,
-                            service_tier=curr_service_tier,
-                            reocr_model=curr_reocr_model,
-                            enable_local_layout_hint=curr_local_layout_hint,
-                        )
-                        verifier = AITextVerifier(
-                            api_key="MOCK" if use_mock_flag else curr_gemini_key,
-                            model_name=target_verifier_model,
-                            mock_mode=use_mock_flag or target_verifier_model.startswith("mock"),
-                            exaone_api_key=curr_exaone_key,
-                            exaone_base_url=settings.exaone_base_url,
-                            exaone_reasoning_effort=curr_exaone_effort,
-                            custom_system_prompt=curr_custom_ver_prompt,
+                        engine = build_vision_engine(ai_cfg, force_mock=use_mock_flag)
+                        verifier = build_text_verifier(
+                            ai_cfg,
+                            force_mock=use_mock_flag or target_verifier_model.startswith("mock"),
+                            model_override=target_verifier_model,
                         )
 
                         direct_out_input_dir = settings.dataset_input_dir / "direct_uploads"
@@ -1196,8 +980,13 @@ with tab_ingest:
                                         with Image.open(reg_path) as _raw:
                                             raw_img = _raw.convert("RGB")
 
+                                    is_digital_pdf = bool(
+                                        item["is_pdf"] and probe is not None and not probe.is_scanned_page
+                                    )
                                     if use_preproc:
-                                        vlm_img, archive_img, applied_angle = preprocess_for_ocr_and_archive(raw_img)
+                                        vlm_img, archive_img, applied_angle = preprocess_for_ocr_and_archive(
+                                            raw_img, is_digital_pdf=is_digital_pdf
+                                        )
                                     else:
                                         vlm_img = archive_img = raw_img
                                         applied_angle = 0.0
@@ -1226,6 +1015,7 @@ with tab_ingest:
                                         system_instruction=curr_custom_sys_prompt,
                                         page_hints=page_hints,
                                         digital_text_hint=digital_hint,
+                                        is_pdf_source=bool(item["is_pdf"]),
                                     )
                                     res.applied_deskew_angle = float(applied_angle)
                                     ubm = getattr(res, "_usage_by_model", None) or {}
@@ -1309,24 +1099,18 @@ with tab_ingest:
                                                             timeout=p_to,
                                                         )
                                                     except Exception as loc_err:
-                                                        fb_model = (getattr(settings, "verifier_fallback_model", "") or "").strip()
+                                                        fb_model = (curr_verifier_fallback_model or "").strip()
                                                         can_fb = (
                                                             is_local_model(cur_v.model_name)
                                                             and is_local_connection_error(loc_err)
                                                             and fb_model
                                                             and not is_local_model(fb_model)
                                                             and (not is_exaone_model(fb_model) or bool((curr_exaone_key or "").strip()))
+                                                            and (not is_openrouter_model(fb_model) or bool((curr_openrouter_key or "").strip()))
                                                         )
                                                         if not can_fb:
                                                             raise
-                                                        fb_v = AITextVerifier(
-                                                            api_key=curr_gemini_key,
-                                                            model_name=fb_model,
-                                                            exaone_api_key=curr_exaone_key,
-                                                            exaone_base_url=settings.exaone_base_url,
-                                                            exaone_reasoning_effort=curr_exaone_effort,
-                                                            custom_system_prompt=curr_custom_ver_prompt,
-                                                        )
+                                                        fb_v = build_text_verifier(ai_cfg, model_override=fb_model)
                                                         cur_v = fb_v
                                                         up_res, page_sum = await asyncio.wait_for(
                                                             cur_v.verify_page_articles_batch_async(
@@ -1568,7 +1352,7 @@ with tab_batch:
     b_act1, b_act_w, b_act2, b_act_stop, b_act3, b_act4 = st.columns([0.9, 1.1, 1.5, 0.9, 0.9, 0.9])
 
     with b_act1:
-        batch_n = st.selectbox("배치 처리 수량", options=[5, 10, 25, 50, 100, 200], index=0)
+        batch_n = st.selectbox("배치 처리 수량", options=[1, 2, 3, 5, 10, 25, 50, 100, 200], index=3)
 
     with b_act_w:
         active_workers = st.slider(
@@ -1588,17 +1372,7 @@ with tab_batch:
     with b_act2:
         btn_label = f"▶️ AI 배치 시작하기 ({batch_n}건 / 워커 {active_workers}개)"
         if st.button(btn_label, type="primary", width='stretch', key="btn_run_batch_main", disabled=is_batch_active):
-            is_mock = curr_model.startswith("mock") or (not bool(curr_gemini_key))
-            engine = GeminiVisionEngine(
-                api_key="MOCK" if is_mock else curr_gemini_key,
-                model_name="mock" if is_mock else curr_model,
-                mock_mode=is_mock,
-                thinking_level=curr_thinking_level,
-                media_resolution=curr_media_resolution,
-                service_tier=curr_service_tier,
-                reocr_model=curr_reocr_model,
-                enable_local_layout_hint=curr_local_layout_hint,
-            )
+            engine = build_vision_engine(ai_cfg)
 
             orchestrator = BatchOrchestrator(
                 db=db,
@@ -1606,7 +1380,7 @@ with tab_batch:
                 max_workers=active_workers,
                 padding_ratio=curr_padding_ratio,
                 max_retries=curr_max_retries,
-                enable_ai_verification=settings.enable_ai_verification,
+                enable_ai_verification=curr_enable_ai_verification,
                 verifier_model=curr_verifier_model,
                 reocr_mode=curr_reocr_mode,
                 exaone_api_key=curr_exaone_key,
@@ -1616,6 +1390,8 @@ with tab_batch:
                 output_dir=settings.dataset_output_dir,
                 log_callback=batch_mgr.append_log,
                 progress_callback=batch_mgr.update_progress,
+                openrouter_api_key=curr_openrouter_key,
+                openrouter_base_url=curr_openrouter_base_url,
             )
 
             batch_mgr.start(
@@ -2142,14 +1918,7 @@ with tab_qa:
                     if st.button("🔍 현재 기사 AI 오독 검증하기", width='stretch', key=f"btn_qa_verify_{sel_art_idx}"):
                         with st.spinner(f"{curr_verifier_model}로 문맥과 역사적 고유명사, 활자 오독을 정밀 검증 중이에요..."):
                             try:
-                                v_engine = AITextVerifier(
-                                    api_key=curr_gemini_key,
-                                    model_name=curr_verifier_model,
-                                    exaone_api_key=curr_exaone_key,
-                                    exaone_base_url=settings.exaone_base_url,
-                                    exaone_reasoning_effort=curr_exaone_effort,
-                                    custom_system_prompt=curr_custom_ver_prompt,
-                                )
+                                v_engine = build_text_verifier(ai_cfg)
                                 try:
                                     target_art_obj = Article.model_validate(target_art_d)
                                     ctx = f"{meta_d.get('masthead', '')} {meta_d.get('issue_date', '')} {meta_d.get('page_num', '')}면"
@@ -2165,14 +1934,7 @@ with tab_qa:
                     if st.button("⚡ 지면 전체 AI 교열 & 저장하기", width='stretch', key="btn_qa_verify_all"):
                         with st.spinner(f"{curr_verifier_model}로 지면의 기사·캡션 전체에 대해 AI 교열을 수행 중이에요..."):
                             try:
-                                v_engine = AITextVerifier(
-                                    api_key=curr_gemini_key,
-                                    model_name=curr_verifier_model,
-                                    exaone_api_key=curr_exaone_key,
-                                    exaone_base_url=settings.exaone_base_url,
-                                    exaone_reasoning_effort=curr_exaone_effort,
-                                    custom_system_prompt=curr_custom_ver_prompt,
-                                )
+                                v_engine = build_text_verifier(ai_cfg)
 
                                 async def _run_qa_page_verify(p_obj: PageLayoutResult):
                                     try:
@@ -3515,7 +3277,14 @@ with tab_dist:
 
 
 # =============================================================================
-# TAB 5: 데이터 관리 및 상태 변경/초기화 (Data Management & Reset)
+# TAB 5: AI 모델 · API 연결 · 파이프라인 설정 (Easy AI Settings Tab)
+# =============================================================================
+with tab_ai_settings:
+    render_ai_settings_tab(ai_cfg, _cached_local_llm_status)
+
+
+# =============================================================================
+# TAB 6: 데이터 관리 및 상태 변경/초기화 (Data Management & Reset)
 # =============================================================================
 with tab_manage:
     st.markdown("#### 🛠️ 아카이브 데이터 관리 · 상태 임의 변경 및 초기화")

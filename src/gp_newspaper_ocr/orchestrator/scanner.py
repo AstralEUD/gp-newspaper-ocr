@@ -167,6 +167,14 @@ def scan_and_analyze_directory(
         and not is_ignored_input_path(p, root_dir=target_dir)
     ])
 
+    from gp_newspaper_ocr.config import settings
+    skip_merged = bool(getattr(settings, "skip_merged_pdf_when_pages_exist", True))
+    non_merged_counts_by_dir: Dict[Path, int] = {}
+    if skip_merged:
+        for fp in found_paths:
+            if "통합본" not in fp.stem:
+                non_merged_counts_by_dir[fp.parent] = non_merged_counts_by_dir.get(fp.parent, 0) + 1
+
     summary = FolderScanSummary(
         target_directory=str(target_dir),
         total_files_count=len(found_paths),
@@ -236,7 +244,10 @@ def scan_and_analyze_directory(
         is_dup = False
         dup_reason = None
 
-        if f_hash and f_hash in seen_hashes:
+        if skip_merged and "통합본" in p.stem and non_merged_counts_by_dir.get(p.parent, 0) >= 2:
+            is_dup = True
+            dup_reason = "동일 폴더에 개별 면 파일이 존재하여 통합본 제외"
+        elif f_hash and f_hash in seen_hashes:
             is_dup = True
             first_p = seen_hashes[f_hash]
             dup_reason = f"동일한 파일 내용(해시 일치) 이미 감지됨: '{first_p.name}'"

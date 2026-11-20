@@ -432,30 +432,56 @@ def render_layout_overlay(
 ) -> Image.Image:
     """
     원본 이미지 위에 파싱된 기사 세그먼트, 시각 자산, 독립 요소의 영역을 시각화합니다.
+    라벨 태그는 각 박스 내부 좌상단에 배치하며, 인접 태그와 겹칠 경우 수직 오프셋으로 자동 회피합니다.
     """
     overlay_img = image.copy().convert("RGB")
     draw = ImageDraw.Draw(overlay_img)
     w, h = overlay_img.size
     eff_font_size = max(12, int(round(font_size * max(1.0, w / 1600.0))))
     font = _load_overlay_font(eff_font_size)
+    placed_tags: List[Tuple[int, int, int, int]] = []
 
-    def _draw_tag(x: int, y: int, text: str, bg_color: Tuple[int, int, int]) -> None:
-        ty = max(2, y - eff_font_size - 6)
-        tx = max(2, x)
+    def _compact_headline(hl: str) -> str:
+        s = re.sub(r"\([가-힣\s]+\)", "", hl or "").strip()
+        return (s or (hl or ""))[:14]
+
+    def _draw_tag(x: int, y: int, text: str, bg_color: Tuple[int, int, int], box_bottom: Optional[int] = None) -> None:
+        tx = max(3, min(x, max(3, w - 60)))
+        ty = max(3, y + 3)
         try:
             tb = draw.textbbox((tx, ty), text, font=font)
-            draw.rectangle([tb[0] - 3, tb[1] - 2, tb[2] + 3, tb[3] + 2], fill=bg_color)
+            tw = max(10, tb[2] - tb[0])
+            th = max(10, tb[3] - tb[1])
+            if tx + tw + 6 > w:
+                tx = max(3, w - tw - 6)
+            for _ in range(5):
+                cand = (tx - 3, ty - 2, tx + tw + 3, ty + th + 2)
+                conflict = any(
+                    not (cand[2] < ex[0] or cand[0] > ex[2] or cand[3] < ex[1] or cand[1] > ex[3])
+                    for ex in placed_tags
+                )
+                if not conflict:
+                    break
+                next_ty = ty + th + 5
+                if box_bottom is not None and next_ty + th > box_bottom and box_bottom - y > th + 6:
+                    break
+                ty = min(h - th - 4, next_ty)
+            tb = draw.textbbox((tx, ty), text, font=font)
+            rect = (tb[0] - 3, tb[1] - 2, tb[2] + 3, tb[3] + 2)
+            placed_tags.append(rect)
+            draw.rectangle(list(rect), fill=bg_color)
             draw.text((tx, ty), text, fill=(255, 255, 255), font=font)
         except Exception:
             draw.text((tx, ty), text, fill=bg_color, font=font)
 
     # 1. 기사 레이아웃 세그먼트 렌더링 (파란색)
     for art in page_result.articles:
+        short_hl = _compact_headline(art.headline)
         for seg in art.layout_segments:
             l, t, r, b = denormalize_box(seg.box, w, h)
             draw.rectangle([l, t, r, b], outline=(33, 150, 243), width=3)
-            label = f"[{art.id}] #{seg.seq}: {art.headline[:15]}"
-            _draw_tag(l + 4, t, label, (33, 150, 243))
+            label = f"[{art.id}] #{seg.seq}: {short_hl}"
+            _draw_tag(l + 4, t, label, (33, 150, 243), box_bottom=b)
 
     # 2. 독립 요소 (광고/공고 등) 렌더링 (주황색)
     for std in page_result.standalone_contents:
@@ -463,7 +489,7 @@ def render_layout_overlay(
             l, t, r, b = denormalize_box(std.box, w, h)
             draw.rectangle([l, t, r, b], outline=(255, 152, 0), width=3)
             label = f"[{std.content_type}] {std.id}"
-            _draw_tag(l + 4, t, label, (230, 126, 34))
+            _draw_tag(l + 4, t, label, (230, 126, 34), box_bottom=b)
 
     # 3. 시각 자산 (사진: 초록색, 비정형 누끼: 보라색) 렌더링
     for asset in page_result.visual_assets:
@@ -478,7 +504,7 @@ def render_layout_overlay(
             l, t, r, b = denormalize_box(asset.box, w, h)
             draw.rectangle([l, t, r, b], outline=(76, 175, 80), width=3)
             label = f"[{asset.asset_type}] {asset.id}"
-            _draw_tag(l + 4, t, label, (56, 142, 60))
+            _draw_tag(l + 4, t, label, (56, 142, 60), box_bottom=b)
 
     return overlay_img
 

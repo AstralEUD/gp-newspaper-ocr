@@ -14,11 +14,20 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field, PrivateAttr
 
-from gp_newspaper_ocr.config import settings
+from gp_newspaper_ocr.config import (
+    OPENROUTER_DEFAULT_BASE_URL,
+    is_openrouter_model,
+    parse_openrouter_model_id,
+    settings,
+)
 from gp_newspaper_ocr.engine.local_llm import (
     LocalLLMUnavailableError,
     is_local_model,
     parse_local_model_id,
+)
+from gp_newspaper_ocr.engine.openrouter import (
+    build_openrouter_headers,
+    get_openrouter_provider_routing,
 )
 from gp_newspaper_ocr.extractor.hanja_utils import normalize_ocr_text
 from gp_newspaper_ocr.models.schemas import Article, PageLayoutResult
@@ -106,12 +115,15 @@ class PageVerificationSummary(BaseModel):
     total_corrections: int
     articles_reports: List[ArticleVerificationReport]
     _total_usage: dict = PrivateAttr(default_factory=dict)
+    _captions_applied: bool = PrivateAttr(default=False)
 
     def __init__(self, **data: Any):
         u = data.pop("total_usage", None)
+        ca = data.pop("captions_applied", False)
         super().__init__(**data)
         if u is not None:
             self._total_usage = u
+        self._captions_applied = bool(ca)
 
     @property
     def total_usage(self) -> dict:
@@ -120,6 +132,43 @@ class PageVerificationSummary(BaseModel):
     @total_usage.setter
     def total_usage(self, value: dict) -> None:
         self._total_usage = value
+
+
+class PatchOCRCorrectionItem(BaseModel):
+    """Gemini 패치 교열용 개별 오독 교정 스니펫"""
+
+    original_snippet: str = Field(description="원문에 실제로 존재하는 오류 구절(문맥 포함 4~15자)")
+    corrected_snippet: str = Field(description="교정된 구절")
+    reason: str = Field(default="OCR 오독 교정", description="간결한 교정 사유")
+    severity: str = Field(default="ocr_glyph_error", description="typo | ocr_glyph_error | formatting | severe")
+
+
+class PatchCaptionEntry(BaseModel):
+    """통합 캡션 패치 교정 항목"""
+
+    asset_id: str
+    corrections: List[PatchOCRCorrectionItem] = Field(default_factory=list)
+    corrected_caption: Optional[str] = None
+
+
+class PatchArticleReport(BaseModel):
+    """Gemini 패치 교열용 단일 기사 응답 스키마 (원문/본문 전체 재출력 생략)"""
+
+    article_id: str
+    headline_correction: Optional[str] = Field(default=None, description="수정이 꼭 필요한 경우 교정된 전체 표제, 아니면 null")
+    subtitle_correction: Optional[str] = Field(default=None, description="수정이 꼭 필요한 경우 교정된 전체 부제, 아니면 null")
+    corrections: List[PatchOCRCorrectionItem] = Field(default_factory=list)
+    confidence_score: float = Field(default=1.0, ge=0.0, le=1.0)
+    needs_reinspection: bool = Field(default=False)
+    reinspection_reason: Optional[str] = None
+
+
+class PatchPageSummary(BaseModel):
+    """Gemini 패치 교열용 지면 청크 응답 스키마"""
+
+    page_id: str
+    articles_reports: List[PatchArticleReport] = Field(default_factory=list)
+    captions: Optional[List[PatchCaptionEntry]] = Field(default=None, description="캡션 교정 대상이 전달된 경우만 응답")
 
 
 VERIFIER_SYSTEM_PROMPT = """당신은 대한민국 과거 대학신문(1950년대~2000년대) 및 역사 기록물 디지털 아카이빙을 위한 최고 수준의 신문 교열 전문 AI입니다.
@@ -261,10 +310,10 @@ def _is_permanent_verifier_error(exc: Exception) -> bool:
         return True
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code if exc.response is not None else 0
-        if code in {401, 403, 404, 422}:
+        if code in {401, 402, 403, 404, 422}:
             return True
     msg = str(exc).lower()
-    if isinstance(exc, ValueError) and ("exaone_api_key" in msg or "api 키" in msg):
+    if isinstance(exc, ValueError) and ("exaone_api_key" in msg or "openrouter_api_key" in msg or "api 키" in msg):
         return True
     return any(k in msg for k in ("401", "403", "api_key_invalid", "unauthenticated", "permission_denied"))
 
@@ -288,6 +337,8 @@ class AITextVerifier:
         exaone_max_concurrency: int = 4,
         exaone_min_interval_sec: float = 1.6,
         exaone_read_timeout_sec: Optional[float] = None,
+        openrouter_api_key: Optional[str] = None,
+        openrouter_base_url: Optional[str] = None,
     ):
         self.api_key = api_key if api_key is not None else settings.gemini_api_key
         self.model_name = model_name or settings.verifier_model or settings.default_model
@@ -295,6 +346,19 @@ class AITextVerifier:
         self.exaone_base_url = (
             (exaone_base_url if exaone_base_url is not None else settings.exaone_base_url)
             or "https://api.exaone.ai/v1"
+        )
+        self.openrouter_api_key = (
+            openrouter_api_key
+            if openrouter_api_key is not None
+            else getattr(settings, "openrouter_api_key", "")
+        )
+        self.openrouter_base_url = (
+            (
+                openrouter_base_url
+                if openrouter_base_url is not None
+                else getattr(settings, "openrouter_base_url", OPENROUTER_DEFAULT_BASE_URL)
+            )
+            or OPENROUTER_DEFAULT_BASE_URL
         )
         raw_effort = (
             exaone_reasoning_effort
@@ -313,8 +377,13 @@ class AITextVerifier:
             ),
         )
 
-        self.provider = "exaone" if is_exaone_model(self.model_name) else "gemini"
         self.is_local = is_local_model(self.model_name)
+        self.is_openrouter = (not self.is_local) and is_openrouter_model(self.model_name)
+        self.provider = (
+            "openrouter"
+            if self.is_openrouter
+            else ("exaone" if is_exaone_model(self.model_name) else "gemini")
+        )
         self._exaone_model_id, self.exaone_reasoning_effort = _parse_exaone_model_and_effort(
             self.model_name, raw_effort
         )
@@ -324,11 +393,17 @@ class AITextVerifier:
             self.exaone_base_url = settings.local_llm_base_url
             self.exaone_min_interval_sec = 0.0
             self.exaone_max_concurrency = max(1, int(settings.local_llm_parallel))
+        elif self.is_openrouter:
+            self._exaone_model_id = parse_openrouter_model_id(self.model_name)
+            self.exaone_base_url = self.openrouter_base_url
+            self.exaone_min_interval_sec = 0.0
+            self.exaone_max_concurrency = max(4, int(exaone_max_concurrency))
 
         self.mock_mode = (
             mock_mode
             or ("mock" in self.model_name.lower())
-            or (self.provider == "gemini" and self.api_key.upper() == "MOCK")
+            or (self.provider == "gemini" and (self.api_key or "").strip().upper() == "MOCK")
+            or (self.provider == "openrouter" and (self.openrouter_api_key or "").strip().upper() == "MOCK")
         )
 
         self.last_usage: Optional[Dict[str, int]] = None
@@ -429,9 +504,19 @@ class AITextVerifier:
             return wrapped
         return err
 
+    def _is_openai_compat(self) -> bool:
+        return self.provider in {"exaone", "openrouter"}
+
     def _ensure_exaone_key(self) -> str:
         if self.is_local:
             return "ollama"  # 로컬 서버는 키가 필요 없으며, 더미 Bearer 값만 전송
+        if self.is_openrouter:
+            key = (self.openrouter_api_key or "").strip()
+            if not key:
+                raise ValueError(
+                    "OPENROUTER_API_KEY가 설정되지 않았습니다. [⚙️ AI 모델 · 설정] 탭 또는 .env 파일에서 OpenRouter API 키를 설정해주세요."
+                )
+            return key
         key = (self.exaone_api_key or "").strip()
         if not key:
             raise ValueError(
@@ -484,12 +569,17 @@ class AITextVerifier:
                 payload["reasoning_effort"] = "none"
             else:
                 payload.pop("reasoning_effort", None)  # 비추론 로컬 모델에는 불필요
+        elif self.is_openrouter:
+            payload.pop("reasoning_effort", None)
+            provider_cfg = get_openrouter_provider_routing(self._exaone_model_id)
+            if provider_cfg is not None:
+                payload["provider"] = provider_cfg
         if include_response_format:
             payload["response_format"] = {"type": "json_object"}
         if stream:
             payload["stream"] = True
-            if self.is_local:
-                # 로컬 서버는 명시 요청 시에만 스트리밍 마지막 청크에 토큰 사용량을 포함
+            if self.is_local or self.is_openrouter:
+                # 로컬 서버/OpenRouter는 명시 요청 시 스트리밍 마지막 청크에 토큰 사용량을 포함
                 payload["stream_options"] = {"include_usage": True}
         return payload
 
@@ -576,6 +666,14 @@ class AITextVerifier:
         self.last_usage = usage_info
         return content, usage_info
 
+    def _build_openai_compat_headers(self, api_key: str) -> Dict[str, str]:
+        if self.is_openrouter:
+            return build_openrouter_headers(api_key)
+        return {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
     def _call_exaone_sync(
         self,
         system_prompt: str,
@@ -584,10 +682,7 @@ class AITextVerifier:
     ) -> Tuple[str, Dict[str, int]]:
         api_key = self._ensure_exaone_key()
         url = f"{self.exaone_base_url.rstrip('/')}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = self._build_openai_compat_headers(api_key)
         include_rf = True
         delay = 4.0
 
@@ -677,10 +772,7 @@ class AITextVerifier:
     ) -> Tuple[str, Dict[str, int]]:
         api_key = self._ensure_exaone_key()
         url = f"{self.exaone_base_url.rstrip('/')}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = self._build_openai_compat_headers(api_key)
         include_rf = True
         delay = 4.0
         sem, rate_lock = self._ensure_exaone_sync_primitives()
@@ -1134,22 +1226,55 @@ class AITextVerifier:
         usage_info: Dict[str, int],
     ) -> ArticleVerificationReport:
         cleaned_json = self._clean_json_text(raw_text or "{}")
-        if self.provider == "gemini":
-            try:
-                rep = ArticleVerificationReport.model_validate_json(cleaned_json)
-            except Exception:
-                parsed = json.loads(cleaned_json)
-                rep = ArticleVerificationReport.model_validate(
-                    self._normalize_report_dict(parsed, article)
-                )
+        parsed = json.loads(cleaned_json)
+        if self.provider == "gemini" and isinstance(parsed, dict) and parsed.get("verified_body_text"):
+            rep = ArticleVerificationReport.model_validate(parsed)
         else:
-            parsed = json.loads(cleaned_json)
             rep = ArticleVerificationReport.model_validate(
                 self._normalize_report_dict(parsed, article)
             )
         rep = self._normalize_report_texts(rep)
         rep.usage = usage_info
         return self._sanitize_report(rep, article)
+
+    def _build_gemini_verifier_config(
+        self,
+        system_instruction: str,
+        response_schema: Any = None,
+        max_output_tokens: int = 8192,
+    ) -> types.GenerateContentConfig:
+        """Gemini 2차 교열 호출용 config를 생성합니다 (Thinking 비활성화 및 ServiceTier 적용)."""
+        kwargs: Dict[str, Any] = {
+            "system_instruction": system_instruction,
+            "response_mime_type": "application/json",
+            "temperature": 0.1,
+            "max_output_tokens": max_output_tokens,
+        }
+        if response_schema is not None:
+            kwargs["response_schema"] = response_schema
+
+        tier = (getattr(settings, "service_tier", "flex") or "").strip().lower()
+        if tier and tier != "standard":
+            service_tier_cls = getattr(types, "ServiceTier", None)
+            if service_tier_cls is not None:
+                tier_enum = getattr(service_tier_cls, tier.upper(), None)
+                kwargs["service_tier"] = tier_enum if tier_enum is not None else tier
+            else:
+                kwargs["service_tier"] = tier
+
+        m_low = (self.model_name or "").lower()
+        thinking_cls = getattr(types, "ThinkingConfig", None)
+        if thinking_cls is not None:
+            if any(p in m_low for p in ("gemini-4-", "gemini-3.", "gemini-3-")):
+                level_enum_cls = getattr(types, "ThinkingLevel", None)
+                if level_enum_cls is not None:
+                    min_enum = getattr(level_enum_cls, "MINIMAL", None) or getattr(level_enum_cls, "LOW", None)
+                    if min_enum is not None:
+                        kwargs["thinking_config"] = thinking_cls(thinking_level=min_enum)
+            elif "gemini-2.5-" in m_low:
+                kwargs["thinking_config"] = thinking_cls(thinking_budget=0)
+
+        return types.GenerateContentConfig(**kwargs)
 
     def _mock_verify(self, article: Article) -> ArticleVerificationReport:
         # Mock 검증 시뮬레이션
@@ -1270,7 +1395,7 @@ class AITextVerifier:
                 f"{reference_text.strip()[:4000]}\n"
             )
 
-        if self.provider == "exaone":
+        if self._is_openai_compat():
             local_guard_hint = self._local_guard_hint()
             return f"""[검증 대상 기사]
 - 기사 ID: {article.id}
@@ -1303,8 +1428,8 @@ class AITextVerifier:
 [본문 원문]
 {article.body_text}{ref_block}
 
-위 기사의 OCR 텍스트를 철저히 검수하여 오탈자, 오독, 깨진 문자를 교정하고, 국한문 혼용 한자(漢字)에 문맥에 맞는 한글 독음을 괄호 병기하여(예: 總學生會 ➔ 總學生會(총학생회)) 정형화된 JSON 보고서로 응답하십시오.
-주의: 숫자, 통계치, 인명은 임의로 수정하지 마시고 본문 내용을 요약하거나 생략하지 마십시오. 의심되는 경우 needs_reinspection을 true로 설정하십시오."""
+위 기사의 OCR 텍스트에서 명백한 오탈자, 오독, 깨진 문자만 찾아 패치(corrections 스니펫) JSON(PatchArticleReport)으로 응답하십시오. (본문 전체 재출력 금지)
+주의: 옛 맞춤법·표현, 숫자, 통계치, 인명은 임의로 수정하지 마시고 의심되는 경우 needs_reinspection을 true로 설정하십시오."""
 
     @staticmethod
     def _extract_gemini_usage(response: Any) -> Dict[str, int]:
@@ -1340,7 +1465,7 @@ class AITextVerifier:
             article, page_context=page_context, reference_text=reference_text
         )
 
-        if self.provider == "exaone":
+        if self._is_openai_compat():
             sys_prompt = self._patch_system_prompt()
             raw_text, usage_info = self._call_exaone_sync(
                 system_prompt=sys_prompt,
@@ -1352,12 +1477,10 @@ class AITextVerifier:
         sys_prompt = self._effective_system_prompt()
 
         client = self._ensure_client()
-        config = types.GenerateContentConfig(
+        config = self._build_gemini_verifier_config(
             system_instruction=sys_prompt,
-            response_mime_type="application/json",
-            response_schema=ArticleVerificationReport,
-            temperature=0.1,
-            max_output_tokens=16384,
+            response_schema=PatchArticleReport,
+            max_output_tokens=4096,
         )
 
         response = None
@@ -1404,7 +1527,7 @@ class AITextVerifier:
             article, page_context=page_context, reference_text=reference_text
         )
 
-        if self.provider == "exaone":
+        if self._is_openai_compat():
             sys_prompt = self._patch_system_prompt()
             raw_text, usage_info = await self._call_exaone_async(
                 system_prompt=sys_prompt,
@@ -1416,12 +1539,10 @@ class AITextVerifier:
         sys_prompt = self._effective_system_prompt()
 
         client = self._ensure_client()
-        config = types.GenerateContentConfig(
+        config = self._build_gemini_verifier_config(
             system_instruction=sys_prompt,
-            response_mime_type="application/json",
-            response_schema=ArticleVerificationReport,
-            temperature=0.1,
-            max_output_tokens=16384,
+            response_schema=PatchArticleReport,
+            max_output_tokens=4096,
         )
 
         response = None
@@ -1658,6 +1779,8 @@ class AITextVerifier:
         page_id: str,
         page_context: str,
         ref_map: Dict[str, str],
+        captions_payload: Optional[List[Dict[str, Any]]] = None,
+        caption_entries_out: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Tuple[List[ArticleVerificationReport], Dict[str, int]]:
         articles_payload = []
         for a in chunk:
@@ -1672,17 +1795,23 @@ class AITextVerifier:
                 entry["pdf_digital_reference_text"] = ref_map[a.id].strip()[:2500]
             articles_payload.append(entry)
 
-        if self.provider == "exaone":
+        if self._is_openai_compat():
             local_guard_hint = self._local_guard_hint()
+            cap_section = ""
+            if captions_payload:
+                cap_section = (
+                    f"\n\n[사진·도표 캡션 목록 (결과 JSON의 captions 배열에 교정 패치 함께 반환)]\n"
+                    f"{json.dumps(captions_payload, ensure_ascii=False, indent=2)}"
+                )
             user_content = f"""[검증 대상 지면 컨텍스트]
 {page_context}
 총 기사 수: {len(chunk)}개
 
 [지면 내 기사 목록]
-{json.dumps(articles_payload, ensure_ascii=False, indent=2)}
+{json.dumps(articles_payload, ensure_ascii=False, indent=2)}{cap_section}
 
 위 각 기사의 OCR 텍스트에서 명백한 기계적 활자 오독·탈자·중복 오독만 찾아 패치 JSON 보고서로 일괄 응답하십시오.
-주의: 본문 재작성·한자 괄호 병기·옛 맞춤법/표준어/띄어쓰기 교정('잔듸', '-십시요', '-읍니다', '거치른', '굴르는', '히미한' 등) 및 숫자·연도·인명 수정을 절대 금지합니다.{local_guard_hint}{_EXAONE_PATCH_BATCH_SCHEMA_HINT}"""
+주의: 본문 재작성·옛 맞춤법/표준어/띄어쓰기 교정('잔듸', '-십시요', '-읍니다', '거치른', '굴르는', '히미한' 등) 및 숫자·연도·인명 수정을 절대 금지합니다.{local_guard_hint}{_EXAONE_PATCH_BATCH_SCHEMA_HINT}"""
 
             sys_prompt = self._patch_system_prompt()
             raw_text, usage_info = await self._call_exaone_async(
@@ -1692,6 +1821,12 @@ class AITextVerifier:
             )
             cleaned_json = self._clean_json_text(raw_text or "{}")
             parsed = json.loads(cleaned_json)
+            if caption_entries_out is not None and isinstance(parsed, dict):
+                raw_caps = parsed.get("captions")
+                if isinstance(raw_caps, list):
+                    for ce in raw_caps:
+                        if isinstance(ce, dict) and ce.get("asset_id"):
+                            caption_entries_out[str(ce["asset_id"])] = ce
             raw_reports = (
                 parsed.get("articles_reports")
                 or parsed.get("articles")
@@ -1722,27 +1857,29 @@ class AITextVerifier:
                 reports.append(self._sanitize_report(rep, target_art))
             return reports, usage_info
 
+        cap_section_gem = ""
+        if captions_payload:
+            cap_section_gem = (
+                f"\n\n[사진·도표 캡션 목록 (captions 필드에 asset_id별 패치 함께 응답, 기호 ◀▶▲▼ 유지)]\n"
+                f"{json.dumps(captions_payload, ensure_ascii=False, indent=2)}"
+            )
         user_content = f"""[검증 대상 지면 컨텍스트]
 {page_context}
 총 기사 수: {len(chunk)}개
 
 [지면 내 기사 목록]
-{json.dumps(articles_payload, ensure_ascii=False, indent=2)}
+{json.dumps(articles_payload, ensure_ascii=False, indent=2)}{cap_section_gem}
 
-위 지면의 모든 기사 OCR 텍스트를 철저히 검수하여 오탈자, 오독, 깨진 문자를 교정하고,
-국한문 혼용 한자(漢字)에 문맥에 맞는 한글 독음을 괄호 병기하여(예: 總學生會 ➔ 總學生會(총학생회))
-각 기사별 ArticleVerificationReport를 포함하는 PageVerificationSummary 규격의 JSON 보고서로 일괄 응답하십시오.
-주의: 숫자, 통계치, 인명은 임의로 수정하지 마시고 본문 내용을 요약하거나 생략하지 마십시오. 의심되는 경우 needs_reinspection을 true로 설정하십시오."""
+위 지면의 각 기사 OCR 텍스트에서 명백한 오탈자, 오독, 깨진 문자만 찾아 패치(corrections 스니펫) JSON(PatchPageSummary)으로 일괄 응답하십시오. (원문/본문 전체 재출력 금지)
+주의: 옛 맞춤법·표현, 숫자, 통계치, 인명은 임의로 수정하지 마시고 의심되는 경우 needs_reinspection을 true로 설정하십시오."""
 
         sys_prompt = self._effective_system_prompt()
 
         client = self._ensure_client()
-        config = types.GenerateContentConfig(
+        config = self._build_gemini_verifier_config(
             system_instruction=sys_prompt,
-            response_mime_type="application/json",
-            response_schema=PageVerificationSummary,
-            temperature=0.1,
-            max_output_tokens=65536,
+            response_schema=PatchPageSummary,
+            max_output_tokens=8192,
         )
 
         response = None
@@ -1766,25 +1903,45 @@ class AITextVerifier:
         usage_info = self._extract_gemini_usage(response)
 
         cleaned_json = self._clean_json_text(response.text or "{}")
-        try:
-            summary = PageVerificationSummary.model_validate_json(cleaned_json)
-        except Exception:
-            parsed = json.loads(cleaned_json)
-            summary = PageVerificationSummary.model_validate(parsed)
+        parsed = json.loads(cleaned_json)
+        if caption_entries_out is not None and isinstance(parsed, dict):
+            raw_caps = parsed.get("captions")
+            if isinstance(raw_caps, list):
+                for ce in raw_caps:
+                    if isinstance(ce, dict) and ce.get("asset_id"):
+                        caption_entries_out[str(ce["asset_id"])] = ce
 
+        raw_reports = (
+            parsed.get("articles_reports")
+            or parsed.get("articles")
+            or parsed.get("reports")
+            or []
+        ) if isinstance(parsed, dict) else []
         art_by_id = {a.id: a for a in chunk}
-        any_matched_id = any(r.article_id in art_by_id for r in summary.articles_reports)
+        any_matched_id = any(
+            isinstance(rd, dict) and str(rd.get("article_id") or "").strip() in art_by_id
+            for rd in raw_reports
+        )
         sanitized_reports: List[ArticleVerificationReport] = []
-        for r in summary.articles_reports:
-            target_art = art_by_id.get(r.article_id)
+        for r_dict in raw_reports:
+            if not isinstance(r_dict, dict):
+                continue
+            rid = str(r_dict.get("article_id") or "").strip()
+            target_art = art_by_id.get(rid)
             if target_art is None:
                 if len(chunk) == 1 and not any_matched_id:
                     target_art = chunk[0]
                 else:
-                    logger.warning(f"[AITextVerifier/Gemini] 알 수 없는 article_id={r.article_id!r} 응답 제외 (교차 오염 방지)")
+                    logger.warning(f"[AITextVerifier/Gemini] 알 수 없는 article_id={rid!r} 응답 제외 (교차 오염 방지)")
                     continue
+            if r_dict.get("verified_body_text"):
+                rep = ArticleVerificationReport.model_validate(r_dict)
+            else:
+                rep = ArticleVerificationReport.model_validate(
+                    self._normalize_report_dict(r_dict, target_art)
+                )
             sanitized_reports.append(
-                self._sanitize_report(self._normalize_report_texts(r), target_art)
+                self._sanitize_report(self._normalize_report_texts(rep), target_art)
             )
         return sanitized_reports, usage_info
 
@@ -1794,6 +1951,7 @@ class AITextVerifier:
         reference_texts: Optional[Dict[str, str]] = None,
         log_callback: Optional[Callable[[str], None]] = None,
         page_deadline_sec: Optional[float] = None,
+        include_captions: bool = False,
     ) -> Tuple[PageLayoutResult, PageVerificationSummary]:
         """
         [고속·저비용 최적화] 지면 내의 기사를 일괄(대용량 시 자동 청크 분할) 교열합니다.
@@ -1827,11 +1985,31 @@ class AITextVerifier:
         n_chunks = len(chunks)
         gemini_chunk_sem = asyncio.Semaphore(3) if self.provider != "exaone" else None
 
+        integrated_captions_payload: Optional[List[Dict[str, Any]]] = None
+        integrated_caption_entries: Dict[str, Dict[str, Any]] = {}
+        if include_captions and self.provider == "gemini":
+            cap_targets = [
+                va for va in (page_result.visual_assets or []) if (va.caption or "").strip()
+            ]
+            if cap_targets:
+                integrated_captions_payload = [
+                    {
+                        "asset_id": va.id,
+                        "asset_type": va.asset_type,
+                        "caption": (va.caption or "").strip(),
+                    }
+                    for va in cap_targets
+                ]
+
         async def _process_one_chunk(
             c_idx: int, chunk: List[Article]
         ) -> Tuple[int, List[ArticleVerificationReport], Dict[str, int]]:
             t0 = time.monotonic()
             chunk_usage = {"prompt_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+            chunk_kw: Dict[str, Any] = {}
+            if integrated_captions_payload and c_idx == n_chunks:
+                chunk_kw["captions_payload"] = integrated_captions_payload
+                chunk_kw["caption_entries_out"] = integrated_caption_entries
             try:
                 if gemini_chunk_sem is not None:
                     async with gemini_chunk_sem:
@@ -1840,6 +2018,7 @@ class AITextVerifier:
                             page_id=page_id,
                             page_context=page_context,
                             ref_map=ref_map,
+                            **chunk_kw,
                         )
                 else:
                     c_reports, c_usage = await self._verify_chunk_batch_async(
@@ -1847,6 +2026,7 @@ class AITextVerifier:
                         page_id=page_id,
                         page_context=page_context,
                         ref_map=ref_map,
+                        **chunk_kw,
                     )
                 for k in ("prompt_tokens", "output_tokens", "total_tokens"):
                     chunk_usage[k] += int(c_usage.get(k, 0) or 0)
@@ -1977,8 +2157,13 @@ class AITextVerifier:
             total_corrections=total_corrs,
             articles_reports=all_reports,
             total_usage=tot_usage,
+            captions_applied=bool(integrated_captions_payload),
         )
         updated_page_result = page_result.model_copy(update={"articles": updated_articles})
+        if integrated_caption_entries:
+            updated_page_result, _ = self._apply_caption_entries_to_page(
+                updated_page_result, integrated_caption_entries, log_callback=log_callback
+            )
         return updated_page_result, summary
 
     async def verify_page_captions_async(
@@ -2043,7 +2228,7 @@ class AITextVerifier:
 
         usage_info: Dict[str, int] = {"prompt_tokens": 0, "output_tokens": 0, "total_tokens": 0}
         try:
-            if self.provider == "exaone":
+            if self._is_openai_compat():
                 raw_text, usage_info = await self._call_exaone_async(
                     system_prompt=sys_prompt,
                     user_content=user_content,
@@ -2051,10 +2236,8 @@ class AITextVerifier:
                 )
             else:
                 client = self._ensure_client()
-                config = types.GenerateContentConfig(
+                config = self._build_gemini_verifier_config(
                     system_instruction=sys_prompt,
-                    response_mime_type="application/json",
-                    temperature=0.1,
                     max_output_tokens=4096,
                 )
                 response = None
@@ -2101,6 +2284,21 @@ class AITextVerifier:
                 if isinstance(entry, dict):
                     caption_entries[str(k_id)] = entry
 
+        updated_page, cap_stats = self._apply_caption_entries_to_page(
+            page_result, caption_entries, log_callback=log_callback
+        )
+        stats["corrected"] = cap_stats["corrected"]
+        stats["corrections"] = cap_stats["corrections"]
+        return updated_page, stats
+
+    def _apply_caption_entries_to_page(
+        self,
+        page_result: PageLayoutResult,
+        caption_entries: Dict[str, Dict[str, Any]],
+        log_callback: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[PageLayoutResult, Dict[str, int]]:
+        visuals = list(page_result.visual_assets or [])
+        targets = [(idx, va) for idx, va in enumerate(visuals) if (va.caption or "").strip()]
         marker_chars = ("◀", "▶", "▲", "▼", "●", "○", "◆", "◇", "※", "★", "☆")
         corrected_cnt = 0
         corrections_cnt = 0
@@ -2167,11 +2365,10 @@ class AITextVerifier:
                 corrected_cnt += 1
                 corrections_cnt += applied_here
 
-        stats["corrected"] = corrected_cnt
-        stats["corrections"] = corrections_cnt
         if log_callback and corrected_cnt > 0:
             log_callback(f"캡션 교열 완료: {corrected_cnt}/{len(targets)}건 보정 ({corrections_cnt}곳)")
 
+        out_stats = {"corrected": corrected_cnt, "corrections": corrections_cnt}
         if corrected_cnt == 0:
-            return page_result, stats
-        return page_result.model_copy(update={"visual_assets": updated_visuals}), stats
+            return page_result, out_stats
+        return page_result.model_copy(update={"visual_assets": updated_visuals}), out_stats

@@ -413,7 +413,7 @@ async def test_two_stage_analyze_page_async_usage_and_fallback(monkeypatch):
     monkeypatch.setattr(engine, "_call_generate_async", fake_call_fallback)
     fb_res = await engine.analyze_page_async(Image.new("RGB", (800, 1200), (255, 255, 255)))
     assert fb_res.articles[0].id == "art_fb"
-    assert fb_res._usage["prompt_tokens"] == 390
+    assert fb_res._usage["prompt_tokens"] == 350
 
 
 def test_reocr_guardrail_tightened_for_clean_long_article():
@@ -485,7 +485,7 @@ def test_refined_reocr_selection_permanent_error_boundary_and_stage1b_polygon():
         body_text="판독 불가 문자 ■■■ 포함 본문입니다.",
     )
     page = PageLayoutResult(articles=[dense_vert, multi_seg_vert])
-    assert [a.id for _, a, _ in identify_suspect_articles(page, mode="adaptive")] == ["art_l_vert"]
+    assert [a.id for _, a, _ in identify_suspect_articles(page, mode="adaptive")] == []
     assert identify_suspect_articles(page, mode="defect_only") == []
     assert [a.id for _, a, _ in identify_suspect_articles(PageLayoutResult(articles=[dense_vert, broken_art]), mode="defect_only")] == ["art_defect"]
 
@@ -670,6 +670,178 @@ def test_gemini_client_service_tier_flex_config():
         response_schema=DummySchema,
     )
     assert getattr(cfg_std, "service_tier", None) is None
+
+
+@pytest.mark.anyio
+async def test_unified_stage1_orthogonal_grounding_and_pdf_flash_routing(monkeypatch):
+    from types import SimpleNamespace
+    from gp_newspaper_ocr.engine.gemini_client import (
+        GroundedArticleBox,
+        GroundedSegmentBox,
+        GroundedStandaloneBox,
+        GroundedVisualItem,
+        Stage1LayoutBoxes,
+        Stage1VisualBoxes,
+        Stage2ArticleText,
+        Stage2PageTranscription,
+        _merge_stage1_and_stage2,
+    )
+
+    # 1. Stage-1 통합 visual_assets가 기사 본문 한가운데 찍힌 Stage-1B 가짜 사진 박스를 차단하고,
+    #    중복 masthead를 정규화하며, 사진 가장자리를 침범한 기사 세그먼트를 스냅하는지 검증
+    s1_layout = Stage1LayoutBoxes(
+        issue_date="1979-07-24",
+        page_num=1,
+        masthead="安東大學報",
+        articles=[
+            GroundedArticleBox(
+                id="art_01",
+                headline="대학교육 세미나",
+                segments=[
+                    # 좌측 상단 사진(img_01: xmin=48..401, ymin=100..203)의 우측 절반을 침범한 세그먼트(xmin=189..560)
+                    GroundedSegmentBox(seq=1, box_2d=[95, 189, 210, 560]),
+                ],
+            ),
+            GroundedArticleBox(
+                id="art_02",
+                headline="보육과 교육실습",
+                segments=[
+                    GroundedSegmentBox(seq=1, box_2d=[480, 480, 620, 660]),
+                ],
+            ),
+        ],
+        visual_assets=[
+            GroundedVisualItem(
+                box_2d=[100, 48, 203, 401],
+                asset_type="photo",
+                description="농촌 봉사활동 사진",
+            ),
+        ],
+        standalone_contents=[
+            GroundedStandaloneBox(id="masthead_01", content_type="masthead", box_2d=[54, 45, 80, 955]),
+            GroundedStandaloneBox(id="masthead_02", content_type="masthead", box_2d=[82, 886, 250, 955]),
+        ],
+    )
+    # Stage-1B가 art_02 텍스트 한가운데([490, 500, 600, 640])에 오탐한 가짜 사진 박스
+    s1_vis_hallucinated = Stage1VisualBoxes(
+        items=[
+            GroundedVisualItem(
+                box_2d=[490, 500, 600, 640],
+                asset_type="photo",
+                description="텍스트 위 오탐 박스",
+            ),
+        ]
+    )
+    s2_text = Stage2PageTranscription(
+        articles=[
+            Stage2ArticleText(id="art_01", headline="대학교육 세미나", body_text="세미나 본문"),
+            Stage2ArticleText(id="art_02", headline="보육과 교육실습", body_text="보육과 실습 본문"),
+        ]
+    )
+    merged = _merge_stage1_and_stage2(s1_layout, s1_vis_hallucinated, s2_text)
+    # 텍스트 위 오탐 사진 박스가 차단되어 실제 사진 1건만 남아야 함
+    assert len(merged.visual_assets) == 1
+    assert merged.visual_assets[0].box.xmin == 48.0
+    # 사진 우측(xmax=401)을 침범했던 art_01 세그먼트의 xmin이 401.0으로 깔끔히 스냅되어야 함
+    assert merged.articles[0].layout_segments[0].box.xmin == 401.0
+    # 중복 masthead 2건 중 세로 메인 제호 1건만 masthead로 남고 상단 얇은 헤더 바는 other로 정규화되어야 함
+    mh_list = [sc for sc in merged.standalone_contents if sc.content_type == "masthead"]
+    assert len(mh_list) == 1
+    assert mh_list[0].id == "masthead_02"
+
+    # 2. 일반 이미지(Stage1: Hydrogen, Stage2: Flash) vs PDF 기반 페이지(Stage1 & Stage2: Flash 자동 라우팅) 검증
+    engine = GeminiVisionEngine(
+        api_key="dummy-key",
+        model_name="gemini-4-hydrogen",
+        two_stage_grounding=True,
+        stage2_model="gemini-3.8-flash",
+        pdf_routing_model="gemini-3.8-flash",
+        auto_route_pdf_to_flash=True,
+    )
+    engine.mock_mode = False
+    monkeypatch.setattr(engine, "_ensure_client", lambda: object())
+
+    call_log = []
+
+    async def fake_gen_async(**kwargs):
+        schema = kwargs["response_schema"]
+        m_used = kwargs.get("model_override") or engine.model_name
+        t_used = kwargs.get("thinking_level_override")
+        call_log.append((schema.__name__, m_used, t_used))
+        meta = SimpleNamespace(prompt_token_count=100, candidates_token_count=50, thoughts_token_count=0, total_token_count=150)
+        if schema is Stage1LayoutBoxes:
+            return SimpleNamespace(
+                text=Stage1LayoutBoxes(
+                    articles=[GroundedArticleBox(id="art_01", headline="제목", segments=[GroundedSegmentBox(seq=1, box_2d=[100, 100, 300, 300])])]
+                ).model_dump_json(),
+                usage_metadata=meta,
+            )
+        if schema is Stage1VisualBoxes:
+            return SimpleNamespace(text=Stage1VisualBoxes(items=[]).model_dump_json(), usage_metadata=meta)
+        return SimpleNamespace(
+            text=Stage2PageTranscription(
+                articles=[Stage2ArticleText(id="art_01", headline="제목", body_text="본문")]
+            ).model_dump_json(),
+            usage_metadata=meta,
+        )
+
+    monkeypatch.setattr(engine, "_call_generate_async", fake_gen_async)
+
+    # 일반 스캔 이미지 호출: Stage1LayoutBoxes는 gemini-4-hydrogen, Stage2PageTranscription은 gemini-3.8-flash
+    call_log.clear()
+    await engine.analyze_page_async(Image.new("RGB", (600, 800), (255, 255, 255)), is_pdf_source=False)
+    s1_calls = [m for name, m, _ in call_log if name == "Stage1LayoutBoxes"]
+    s2_calls = [m for name, m, _ in call_log if name == "Stage2PageTranscription"]
+    s1b_thinking = [t for name, _, t in call_log if name == "Stage1VisualBoxes"]
+    assert s1_calls == ["gemini-4-hydrogen"]
+    assert s2_calls == ["gemini-3.8-flash"]
+    # Stage-1B는 좌표 검출 전용 경량 단계이므로 thinking='off'로 동작
+    assert s1b_thinking == ["off"]
+
+    # PDF 기반 페이지 호출: Stage1LayoutBoxes와 Stage2PageTranscription 모두 gemini-3.8-flash로 자동 라우팅
+    call_log.clear()
+    await engine.analyze_page_async(Image.new("RGB", (600, 800), (255, 255, 255)), is_pdf_source=True)
+    s1_pdf_calls = [m for name, m, _ in call_log if name == "Stage1LayoutBoxes"]
+    s2_pdf_calls = [m for name, m, _ in call_log if name == "Stage2PageTranscription"]
+    assert s1_pdf_calls == ["gemini-3.8-flash"]
+    assert s2_pdf_calls == ["gemini-3.8-flash"]
+
+
+def test_crop_merge_vertical_and_year_routing():
+    img = Image.new("RGB", (1000, 1000), color=(255, 255, 255))
+    art = Article(
+        id="art_l",
+        headline="L자형 기사",
+        layout_segments=[
+            LayoutSegment(seq=1, box=Box(ymin=100, xmin=500, ymax=350, xmax=800)),
+            LayoutSegment(seq=2, box=Box(ymin=400, xmin=100, ymax=600, xmax=800)),
+        ],
+        body_text="본문",
+    )
+    merged = crop_article_segments(img, art, padding_ratio=0.0, max_dimension=2048, merge_vertical=True)
+    assert len(merged) == 1
+    assert merged[0].size == (700, 466)  # width=max(300,700), height=250+16+200
+
+    engine = GeminiVisionEngine(api_key="dummy-key", model_name="gemini-4-hydrogen", pdf_routing_model="gemini-3.8-flash")
+    s1_old, _, _ = engine._resolve_page_models(is_pdf_source=False, issue_date="1985-05-01")
+    s1_new, s2_new, routed = engine._resolve_page_models(is_pdf_source=False, issue_date="1995-05-01")
+    assert s1_old == "gemini-4-hydrogen"
+    assert routed is True and s1_new == "gemini-3.8-flash" and s2_new == "gemini-3.8-flash"
+
+
+def test_reocr_patch_for_long_article():
+    from gp_newspaper_ocr.engine.gemini_client import ArticleReOCRPatchItem, ArticleReOCRPatchResult
+
+    long_body = ("학생회 정기 총회가 본관 대강당에서 열렸다. " * 12) + "이날 대합의 발전 방향을 논의했다."
+    art = Article(id="art_long", headline="총회", body_text=long_body)
+    assert GeminiVisionEngine._should_use_reocr_patch(art) is True
+    patch = ArticleReOCRPatchResult(
+        corrections=[ArticleReOCRPatchItem(original_snippet="대합의 발전", corrected_snippet="대학의 발전")]
+    )
+    updated = GeminiVisionEngine._apply_reocr_patch_result(art, patch)
+    assert "대학의 발전 방향" in updated.body_text
+    assert len(updated.body_text) == len(long_body)
+
 
 
 

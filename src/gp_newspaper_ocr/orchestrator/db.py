@@ -795,6 +795,31 @@ class CheckpointDatabase:
                 placeholders = ",".join("?" for _ in rids_rule5)
                 cursor = conn.execute(f"DELETE FROM page_tasks WHERE rowid IN ({placeholders})", tuple(rids_rule5))
                 deleted_count += cursor.rowcount
+
+            # 6. 동일 폴더에 개별 면 파일(2건 이상)이 존재하는 pending '통합본' 작업 정리
+            from gp_newspaper_ocr.config import settings
+            if getattr(settings, "skip_merged_pdf_when_pages_exist", True):
+                merged_pending = conn.execute("""
+                    SELECT rowid AS rid, file_path
+                    FROM page_tasks
+                    WHERE status = 'pending' AND file_path LIKE '%통합본%'
+                """).fetchall()
+                rids_rule6: List[int] = []
+                for mr in merged_pending:
+                    fp = Path(mr["file_path"]) if mr["file_path"] else None
+                    if fp and fp.parent.is_dir():
+                        sibling_cnt = sum(
+                            1 for sib in fp.parent.iterdir()
+                            if sib.is_file()
+                            and sib.suffix.lower() in {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".pdf"}
+                            and "통합본" not in sib.stem
+                        )
+                        if sibling_cnt >= 2:
+                            rids_rule6.append(int(mr["rid"]))
+                if rids_rule6:
+                    placeholders = ",".join("?" for _ in rids_rule6)
+                    cursor = conn.execute(f"DELETE FROM page_tasks WHERE rowid IN ({placeholders})", tuple(rids_rule6))
+                    deleted_count += cursor.rowcount
             conn.commit()
 
         return {"deleted_count": deleted_count}
@@ -886,7 +911,7 @@ class CheckpointDatabase:
                 p_tok = int(m_stats.get("prompt_tokens") or 0)
                 o_tok = int(m_stats.get("output_tokens") or 0)
                 t_tok = int(m_stats.get("total_tokens") or (p_tok + o_tok))
-                if "exaone" in low or "mock" in low or low.startswith("ollama/"):
+                if "exaone" in low or "mock" in low or low.startswith("ollama/") or low.endswith(":free"):
                     free_tokens += t_tok
                 else:
                     paid_prompt += p_tok

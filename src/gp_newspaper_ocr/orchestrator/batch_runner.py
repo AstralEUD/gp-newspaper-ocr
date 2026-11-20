@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import logging
 import random
 import re
@@ -10,7 +12,7 @@ from pathlib import Path
 from typing import Optional, Callable, List, Dict, Any
 from PIL import Image
 
-from gp_newspaper_ocr.config import settings
+from gp_newspaper_ocr.config import is_openrouter_model, settings
 from gp_newspaper_ocr.engine.gemini_client import (
     GeminiVisionEngine,
     format_exception_detail,
@@ -53,6 +55,8 @@ class BatchOrchestrator:
         output_dir: Optional[Path] = None,
         log_callback: Optional[Callable[[str], None]] = None,
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
+        openrouter_api_key: Optional[str] = None,
+        openrouter_base_url: Optional[str] = None,
     ):
         self.db = db
         self.engine = engine or GeminiVisionEngine()
@@ -65,6 +69,16 @@ class BatchOrchestrator:
         self.verifier_model = verifier_model or settings.verifier_model
         self.reocr_mode = (reocr_mode or settings.reocr_mode or "adaptive").strip().lower()
         self.exaone_api_key = exaone_api_key
+        self.openrouter_api_key = (
+            openrouter_api_key
+            if openrouter_api_key is not None
+            else getattr(self.engine, "openrouter_api_key", None)
+        )
+        self.openrouter_base_url = (
+            openrouter_base_url
+            if openrouter_base_url is not None
+            else getattr(self.engine, "openrouter_base_url", None)
+        )
         self.exaone_reasoning_effort = (
             exaone_reasoning_effort
             if exaone_reasoning_effort is not None
@@ -110,6 +124,9 @@ class BatchOrchestrator:
         fb = (getattr(settings, "verifier_fallback_model", "") or "").strip()
         if not fb or is_local_model(fb):
             return None
+        if is_openrouter_model(fb):
+            key = self.openrouter_api_key if self.openrouter_api_key is not None else getattr(settings, "openrouter_api_key", "")
+            return fb if (key or "").strip() else None
         if is_exaone_model(fb):
             key = self.exaone_api_key if self.exaone_api_key is not None else settings.exaone_api_key
             return fb if (key or "").strip() else None
@@ -205,6 +222,8 @@ class BatchOrchestrator:
         from gp_newspaper_ocr.engine.verifier import AITextVerifier
 
         eff_key = self.exaone_api_key if self.exaone_api_key is not None else settings.exaone_api_key
+        eff_or_key = self.openrouter_api_key if self.openrouter_api_key is not None else getattr(settings, "openrouter_api_key", "")
+        eff_or_url = self.openrouter_base_url if self.openrouter_base_url is not None else getattr(settings, "openrouter_base_url", None)
         self._fallback_verifier = AITextVerifier(
             api_key=self.engine.api_key,
             model_name=fallback_model,
@@ -213,6 +232,8 @@ class BatchOrchestrator:
             exaone_reasoning_effort=self.exaone_reasoning_effort or settings.exaone_reasoning_effort,
             custom_system_prompt=self.custom_verifier_prompt,
             exaone_max_concurrency=self.exaone_max_concurrency,
+            openrouter_api_key=eff_or_key,
+            openrouter_base_url=eff_or_url,
         )
         return self._fallback_verifier
 
@@ -221,12 +242,15 @@ class BatchOrchestrator:
         eff_verifier_model = self._effective_verifier_model()
         eff_effort = self.exaone_reasoning_effort or settings.exaone_reasoning_effort
         eff_exaone_key = self.exaone_api_key if self.exaone_api_key is not None else settings.exaone_api_key
+        eff_or_key = self.openrouter_api_key if self.openrouter_api_key is not None else getattr(settings, "openrouter_api_key", "")
+        eff_or_url = self.openrouter_base_url if self.openrouter_base_url is not None else getattr(settings, "openrouter_base_url", None)
         if (
             self._verifier is None
             or self._verifier.model_name != eff_verifier_model
             or self._verifier.exaone_reasoning_effort != eff_effort
             or getattr(self._verifier, "custom_system_prompt", None) != self.custom_verifier_prompt
             or getattr(self._verifier, "exaone_api_key", None) != eff_exaone_key
+            or getattr(self._verifier, "openrouter_api_key", None) != eff_or_key
         ):
             if self._verifier is not None:
                 self._retire_verifier(self._verifier)
@@ -239,6 +263,8 @@ class BatchOrchestrator:
                 exaone_reasoning_effort=eff_effort,
                 custom_system_prompt=self.custom_verifier_prompt,
                 exaone_max_concurrency=self.exaone_max_concurrency,
+                openrouter_api_key=eff_or_key,
+                openrouter_base_url=eff_or_url,
             )
         return self._verifier
 
@@ -256,6 +282,32 @@ class BatchOrchestrator:
         self._is_running = False
         self._stop_event.set()
         self.log("배치 작업 중지 신호가 전송되었습니다.")
+
+    def _vlm_cache_file(self, task: TaskRecord, skip_stage2: bool) -> Optional[Path]:
+        if not getattr(settings, "enable_vlm_result_cache", True) or self.engine.mock_mode:
+            return None
+        f_hash = getattr(task, "file_hash", None) or task.task_id
+        key_raw = f"{f_hash}|{self.engine.model_name}|{getattr(self.engine, 'two_stage_grounding', True)}|{skip_stage2}"
+        digest = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:24]
+        return self.output_dir / ".vlm_cache" / f"{digest}.json"
+
+    def _load_vlm_cache(self, cache_path: Optional[Path]) -> Optional[Any]:
+        if cache_path is None or not cache_path.exists():
+            return None
+        try:
+            from gp_newspaper_ocr.models.schemas import PageLayoutResult
+            return PageLayoutResult.model_validate_json(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    def _save_vlm_cache(self, cache_path: Optional[Path], page_result: Any) -> None:
+        if cache_path is None:
+            return
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(page_result.model_dump_json(indent=None), encoding="utf-8")
+        except Exception:
+            pass
 
     @staticmethod
     def _load_page_inputs_sync(file_path: Path, task: TaskRecord) -> tuple[Any, Any, Optional[Image.Image], int]:
@@ -368,9 +420,16 @@ class BatchOrchestrator:
                         elif embedded_images:
                             self.log(f"[{task.task_id}] PDF 내부 원본 임베드 이미지 {len(embedded_images)}건 자동 감지")
 
+                    is_pdf_file = file_path.suffix.lower() == ".pdf"
+                    is_digital_pdf = bool(is_pdf_file and probe is not None and not probe.is_scanned_page)
+                    if is_pdf_file and getattr(self.engine, "auto_route_pdf_to_flash", True):
+                        pdf_target_model = getattr(self.engine, "pdf_routing_model", "gemini-3.8-flash")
+                        if pdf_target_model != self.engine.model_name:
+                            self.log(f"[{task.task_id}] 📄 PDF 기반 페이지 감지 -> '{pdf_target_model}' 모델로 자동 라우팅합니다.")
+
                     from gp_newspaper_ocr.extractor.preprocessor import preprocess_for_ocr_and_archive
                     image_vlm, image_archive, applied_angle = await asyncio.to_thread(
-                        preprocess_for_ocr_and_archive, raw_image
+                        preprocess_for_ocr_and_archive, raw_image, is_digital_pdf=is_digital_pdf
                     )
 
                     # 2. Gemini VLM 호출 (1차 전체 지면 분석 + 경로/PDF 참고 힌트 전달)
@@ -386,38 +445,64 @@ class BatchOrchestrator:
                         if is_clean_extracted_text(probe.extracted_text):
                             digital_hint = probe.extracted_text
 
-                    page_result = await self.engine.analyze_page_async(
-                        image_vlm,
-                        system_instruction=self.custom_system_instruction,
-                        max_retries=1,
-                        page_hints=page_hints,
-                        digital_text_hint=digital_hint,
+                    skip_stage2_digital = bool(
+                        is_digital_pdf
+                        and digital_hint
+                        and getattr(settings, "skip_stage2_on_clean_digital_pdf", True)
                     )
+                    cache_path = self._vlm_cache_file(task, skip_stage2_digital)
+                    cached_page = await asyncio.to_thread(self._load_vlm_cache, cache_path)
+                    page_vlm_tokens = 0
+                    if cached_page is not None:
+                        page_result = cached_page
+                        self.log(f"[{task.task_id}] ⚡ VLM 캐시 적중 -> API 재호출 스킵")
+                    else:
+                        sig = inspect.signature(self.engine.analyze_page_async)
+                        analyze_kwargs: Dict[str, Any] = {
+                            "system_instruction": self.custom_system_instruction,
+                            "max_retries": 1,
+                            "page_hints": page_hints,
+                            "digital_text_hint": digital_hint,
+                        }
+                        if "is_pdf_source" in sig.parameters:
+                            analyze_kwargs["is_pdf_source"] = is_pdf_file
+                        if "skip_stage2" in sig.parameters and skip_stage2_digital:
+                            analyze_kwargs["skip_stage2"] = True
+
+                        page_result = await self.engine.analyze_page_async(
+                            image_vlm,
+                            **analyze_kwargs,
+                        )
+                        await asyncio.to_thread(self._save_vlm_cache, cache_path, page_result)
+
                     page_result.applied_deskew_angle = float(applied_angle)
 
-                    ubm = getattr(page_result, "_usage_by_model", None) or {}
-                    if ubm:
-                        for m_name, mu in ubm.items():
-                            c_type = "vlm_layout" if m_name == self.engine.model_name else "vlm_grounding_visual"
-                            self.db.record_usage(
-                                task_id=task.task_id,
-                                call_type=c_type,
-                                model=m_name,
-                                prompt_tokens=mu.get("prompt_tokens", 0),
-                                output_tokens=mu.get("output_tokens", 0),
-                                total_tokens=mu.get("total_tokens", 0),
-                            )
-                    else:
-                        u = getattr(page_result, "_usage", None) or getattr(self.engine, "last_usage", None)
-                        if u:
-                            self.db.record_usage(
-                                task_id=task.task_id,
-                                call_type="vlm_layout",
-                                model=self.engine.model_name,
-                                prompt_tokens=u.get("prompt_tokens", 0),
-                                output_tokens=u.get("output_tokens", 0),
-                                total_tokens=u.get("total_tokens", 0),
-                            )
+                    if cached_page is None:
+                        ubm = getattr(page_result, "_usage_by_model", None) or {}
+                        if ubm:
+                            for m_name, mu in ubm.items():
+                                c_type = "vlm_layout" if m_name == self.engine.model_name else "vlm_grounding_visual"
+                                page_vlm_tokens += int(mu.get("total_tokens", 0) or 0)
+                                self.db.record_usage(
+                                    task_id=task.task_id,
+                                    call_type=c_type,
+                                    model=m_name,
+                                    prompt_tokens=mu.get("prompt_tokens", 0),
+                                    output_tokens=mu.get("output_tokens", 0),
+                                    total_tokens=mu.get("total_tokens", 0),
+                                )
+                        else:
+                            u = getattr(page_result, "_usage", None) or getattr(self.engine, "last_usage", None)
+                            if u:
+                                page_vlm_tokens += int(u.get("total_tokens", 0) or 0)
+                                self.db.record_usage(
+                                    task_id=task.task_id,
+                                    call_type="vlm_layout",
+                                    model=self.engine.model_name,
+                                    prompt_tokens=u.get("prompt_tokens", 0),
+                                    output_tokens=u.get("output_tokens", 0),
+                                    total_tokens=u.get("total_tokens", 0),
+                                )
 
                     # 2-0. PDF 디지털 텍스트 레이어 품질 검증 및 참고 원문 수집
                     pdf_reference_texts: Dict[str, str] = {}
@@ -429,11 +514,59 @@ class BatchOrchestrator:
                                 pdf_idx,
                                 page_result,
                             )
+                            if skip_stage2_digital and page_result.articles:
+                                filled_cnt = sum(1 for a in page_result.articles if (a.body_text or "").strip())
+                                self.log(
+                                    f"[{task.task_id}] 📄 디지털 PDF Stage-2 스킵: "
+                                    f"텍스트 레이어 직접 추출 {filled_cnt}/{len(page_result.articles)}건"
+                                )
+                                if not self.engine.mock_mode:
+                                    for a_idx, art in enumerate(page_result.articles):
+                                        if not (art.body_text or "").strip() and art.layout_segments:
+                                            try:
+                                                new_art, ru = await self.engine.reocr_article_crop_async(
+                                                    image_vlm,
+                                                    art,
+                                                    page_context=f"{page_result.masthead or ''} {page_result.page_num or 1}면",
+                                                    reason="디지털 PDF 누락 구간 크롭 보완",
+                                                )
+                                                page_result.articles[a_idx] = new_art
+                                                if ru.get("total_tokens", 0) > 0:
+                                                    self.db.record_usage(
+                                                        task_id=task.task_id,
+                                                        call_type="vlm_precision_reocr",
+                                                        model=getattr(self.engine, "reocr_model", self.engine.model_name),
+                                                        prompt_tokens=ru.get("prompt_tokens", 0),
+                                                        output_tokens=ru.get("output_tokens", 0),
+                                                        total_tokens=ru.get("total_tokens", 0),
+                                                    )
+                                            except Exception:
+                                                pass
                         except Exception as d_err:
                             self.log(f"[{task.task_id}] PDF 디지털 텍스트 교차 추출 건너뜀: {d_err}")
 
-                    # 2-0.5. 1.5차 적응형 정밀 크롭 재독해 (고밀도 세로쓰기 / 판독불가 / 누락 의심 기사)
-                    if self.reocr_mode != "off" and not self.engine.mock_mode:
+                    needs_reinspection = False
+                    reinspection_reason = None
+                    verification_summary = None
+                    raw_page_result = page_result.model_copy(deep=True)
+                    max_budget = int(getattr(settings, "max_tokens_per_page", 0) or 0)
+                    run_local_verifier_first = (
+                        self.enable_ai_verification
+                        and not self.engine.mock_mode
+                        and is_local_model(self._effective_verifier_model())
+                    )
+
+                    async def _run_precision_reocr() -> None:
+                        nonlocal page_result, page_vlm_tokens, needs_reinspection, reinspection_reason
+                        if self.reocr_mode == "off" or self.engine.mock_mode:
+                            return
+                        if max_budget > 0 and page_vlm_tokens >= max_budget:
+                            needs_reinspection = True
+                            reinspection_reason = reinspection_reason or (
+                                f"지면당 토큰 예산 상한({max_budget:,}) 도달로 추가 재독해 생략"
+                            )
+                            self.log(f"[{task.task_id}] ⚠️ {reinspection_reason}")
+                            return
                         try:
                             page_result, reocr_stats = await self.engine.refine_page_articles_async(
                                 image_vlm,
@@ -447,6 +580,7 @@ class BatchOrchestrator:
                                 )
                             ru = reocr_stats.get("usage") or {}
                             if ru.get("total_tokens", 0) > 0:
+                                page_vlm_tokens += int(ru.get("total_tokens", 0) or 0)
                                 self.db.record_usage(
                                     task_id=task.task_id,
                                     call_type="vlm_precision_reocr",
@@ -458,23 +592,24 @@ class BatchOrchestrator:
                         except Exception as r_err:
                             self.log(f"[{task.task_id}] 정밀 크롭 재독해 경고(1차 결과 유지): {r_err}")
 
-                    raw_page_result = page_result.model_copy(deep=True)
-
-                    # 2-1. 2차 AI 사후 검증 및 오탈자/오독 자동 교열 (Gemini / K-EXAONE 2.5)
-                    needs_reinspection = False
-                    reinspection_reason = None
-                    verification_summary = None
+                    if not run_local_verifier_first:
+                        await _run_precision_reocr()
+                        raw_page_result = page_result.model_copy(deep=True)
 
                     if self.enable_ai_verification and not self.engine.mock_mode:
                         try:
                             verifier = self._get_verifier()
                             if not verifier.mock_mode:
-                                is_ex_ver = (
+                                is_or_ver = (
+                                    getattr(verifier, "provider", None) == "openrouter"
+                                    or is_openrouter_model(getattr(verifier, "model_name", ""))
+                                )
+                                is_ex_ver = (not is_or_ver) and (
                                     getattr(verifier, "provider", None) == "exaone"
                                     or is_exaone_model(getattr(verifier, "model_name", ""))
                                 )
                                 is_local_ver = is_local_model(getattr(verifier, "model_name", ""))
-                                ver_label = "로컬 GPU" if is_local_ver else "K-EXAONE"
+                                ver_label = "로컬 GPU" if is_local_ver else ("OpenRouter" if is_or_ver else "K-EXAONE")
                                 if is_ex_ver:
                                     eff_val = getattr(verifier, "exaone_reasoning_effort", "low")
                                     if (not is_local_ver) and eff_val != "low":
@@ -488,12 +623,15 @@ class BatchOrchestrator:
                                     )
                                 else:
                                     self.log(
-                                        f"[{task.task_id}] 2차 AI 텍스트 교열 중 (모델: {verifier.model_name}, 기사 {len(page_result.articles)}건)..."
+                                        f"[{task.task_id}] 2차 {ver_label if is_or_ver else 'AI'} 텍스트 교열 중 (모델: {verifier.model_name}, 기사 {len(page_result.articles)}건)..."
                                     )
                                 batch_kwargs: Dict[str, Any] = {
                                     "reference_texts": pdf_reference_texts or None,
                                     "log_callback": lambda m, _tid=task.task_id: self.log(f"[{_tid}] {m}"),
                                 }
+                                v_sig = inspect.signature(verifier.verify_page_articles_batch_async)
+                                if "include_captions" in v_sig.parameters:
+                                    batch_kwargs["include_captions"] = True
                                 if is_ex_ver and self.verifier_page_timeout_sec >= 30.0:
                                     batch_kwargs["page_deadline_sec"] = max(15.0, self.verifier_page_timeout_sec - 15.0)
 
@@ -541,7 +679,8 @@ class BatchOrchestrator:
                                         )
 
                                     if (
-                                        any((va.caption or "").strip() for va in (page_result.visual_assets or []))
+                                        not getattr(verification_summary, "_captions_applied", False)
+                                        and any((va.caption or "").strip() for va in (page_result.visual_assets or []))
                                         and hasattr(verifier, "verify_page_captions_async")
                                     ):
                                         try:
@@ -609,6 +748,9 @@ class BatchOrchestrator:
                             needs_reinspection = True
                             reinspection_reason = f"2차 AI 교열 경고(1차 OCR 원문 유지): {err_txt}"
                             self.log(f"[{task.task_id}] ⚠️ AI 검증 경고 (원문 유지): {err_txt}")
+
+                    if run_local_verifier_first:
+                        await _run_precision_reocr()
 
                     # 2-2. 한자-한글 독음 자동 병기 (예: 總學生會 -> 總學生會(총학생회), 유효 문맥 독음 보존)
                     from gp_newspaper_ocr.extractor.hanja_utils import annotate_page_hanja

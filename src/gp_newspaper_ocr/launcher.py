@@ -317,22 +317,6 @@ class ServeSupervisor:
         self._warm_up()
         return True
 
-    def _ensure_layout_model(self) -> None:
-        if not getattr(settings, "enable_local_layout_hint", False):
-            return
-        try:
-            from gp_newspaper_ocr.engine.local_layout import (
-                default_layout_model_path,
-                get_local_layout_detector,
-            )
-
-            path = default_layout_model_path()
-            if not path.exists():
-                logger.info("로컬 GPU 레이아웃 모델(DocLayout-YOLO ONNX, ~75MB) 다운로드 중...")
-                get_local_layout_detector(auto_download=True)._ensure_session()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("로컬 레이아웃 모델 준비 건너뜀: %s", exc)
-
     # -- Streamlit ------------------------------------------------------
     def _streamlit_env(self) -> Dict[str, str]:
         env = dict(os.environ)
@@ -432,7 +416,6 @@ class ServeSupervisor:
             llm_ready = self._setup_llm()
             if not llm_ready:
                 logger.warning("로컬 LLM 없이 UI 만 기동합니다 (교열은 폴백 모델 사용).")
-        self._ensure_layout_model()
         try:
             self._start_streamlit()
             fail_count = 0
