@@ -1099,6 +1099,7 @@ class GeminiVisionEngine:
         two_stage_grounding: Optional[bool] = None,
         visual_grounding_model: Optional[str] = None,
         reocr_model: Optional[str] = None,
+        service_tier: Optional[str] = None,
         enable_local_layout_hint: Optional[bool] = None,
         local_layout_detector: Optional[Any] = None,
     ):
@@ -1106,6 +1107,9 @@ class GeminiVisionEngine:
         self.model_name = model_name or settings.default_model
         self.thinking_level = (thinking_level if thinking_level is not None else settings.vlm_thinking_level).strip().lower()
         self.media_resolution = (media_resolution if media_resolution is not None else settings.vlm_media_resolution).strip().lower()
+        self.service_tier = (
+            service_tier if service_tier is not None else getattr(settings, "service_tier", "flex")
+        ).strip().lower()
         self.two_stage_grounding = (
             bool(two_stage_grounding)
             if two_stage_grounding is not None
@@ -1264,6 +1268,18 @@ class GeminiVisionEngine:
             kwargs["system_instruction"] = system_instruction
 
         if not strip_advanced:
+            # 0. Service Tier 적용 (Flex 50% 할인 모드, priority 등)
+            if self.service_tier and self.service_tier != "standard":
+                service_tier_cls = getattr(types, "ServiceTier", None)
+                if service_tier_cls is not None:
+                    tier_enum = getattr(service_tier_cls, self.service_tier.upper(), None)
+                    if tier_enum is not None:
+                        kwargs["service_tier"] = tier_enum
+                    else:
+                        kwargs["service_tier"] = self.service_tier
+                else:
+                    kwargs["service_tier"] = self.service_tier
+
             # 1. ThinkingConfig 적용 (Gemini 4 Hydrogen 등)
             raw_level = (
                 thinking_level_override if thinking_level_override is not None else self.thinking_level

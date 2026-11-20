@@ -67,6 +67,7 @@ VLM_THINKING_LEVELS = ["off", "low", "medium", "high", "xhigh"]
 VLM_MEDIA_RESOLUTIONS = ["low", "medium", "high", "ultra_high"]
 REOCR_MODES = ["adaptive", "defect_only", "all", "off"]
 EXAONE_REASONING_EFFORTS = ["low", "high", "max"]
+SERVICE_TIER_OPTIONS = ["flex", "standard", "priority"]
 
 
 class Settings(BaseModel):
@@ -123,6 +124,9 @@ class Settings(BaseModel):
     )
     vlm_media_resolution: str = Field(
         default_factory=lambda: os.getenv("VLM_MEDIA_RESOLUTION", "high")
+    )
+    service_tier: str = Field(
+        default_factory=lambda: os.getenv("SERVICE_TIER", "flex")
     )
     reocr_mode: str = Field(
         default_factory=lambda: os.getenv("REOCR_MODE", "adaptive")

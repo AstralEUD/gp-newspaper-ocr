@@ -29,6 +29,7 @@ from gp_newspaper_ocr.config import (
     REOCR_MODES,
     REOCR_MODEL_OPTIONS,
     EXAONE_REASONING_EFFORTS,
+    SERVICE_TIER_OPTIONS,
 )
 from gp_newspaper_ocr.orchestrator.db import CheckpointDatabase, make_task_id, parse_path_hints
 from gp_newspaper_ocr.orchestrator.scanner import (
@@ -437,6 +438,7 @@ with st.sidebar:
     curr_verifier_model = st.session_state.get("custom_verifier_model", settings.verifier_model)
     curr_thinking_level = st.session_state.get("custom_thinking_level", settings.vlm_thinking_level)
     curr_media_resolution = st.session_state.get("custom_media_resolution", settings.vlm_media_resolution)
+    curr_service_tier = st.session_state.get("custom_service_tier", settings.service_tier)
     curr_reocr_mode = st.session_state.get("custom_reocr_mode", settings.reocr_mode)
     curr_reocr_model = st.session_state.get("custom_reocr_model", settings.reocr_model)
     curr_exaone_effort = st.session_state.get("custom_exaone_effort", settings.exaone_reasoning_effort)
@@ -683,6 +685,15 @@ with st.sidebar:
                 help="신문 일괄 교열은 'low' 강력 권장 (high/max는 기사당 3~8분 소요되어 타임아웃 위험 높음)",
             )
 
+            tier_opts = list(SERVICE_TIER_OPTIONS)
+            tier_idx = tier_opts.index(curr_service_tier) if curr_service_tier in tier_opts else 0
+            service_tier_choice = st.selectbox(
+                "Gemini 서비스 티어 (과금 모드)",
+                options=tier_opts,
+                index=tier_idx,
+                help="flex: 50% 할인 모드 (대기 시간 약간 발생 가능, 대량 배치에 최적) | standard: 표준 즉시 처리 | priority: 우선 처리",
+            )
+
             workers = st.slider(
                 "배치 동시 작업자 수",
                 min_value=1,
@@ -741,6 +752,7 @@ with st.sidebar:
                 settings.reocr_mode = reocr_choice
                 settings.reocr_model = reocr_model_choice
                 settings.exaone_reasoning_effort = exaone_effort_choice
+                settings.service_tier = service_tier_choice
                 settings.max_concurrent_workers = workers
                 settings.padding_ratio = pad_ratio
                 settings.max_retries = int(retries)
@@ -757,6 +769,7 @@ with st.sidebar:
                 st.session_state["custom_reocr_mode"] = reocr_choice
                 st.session_state["custom_reocr_model"] = reocr_model_choice
                 st.session_state["custom_exaone_effort"] = exaone_effort_choice
+                st.session_state["custom_service_tier"] = service_tier_choice
                 st.session_state["custom_workers"] = workers
                 st.session_state["custom_local_layout_hint"] = bool(local_layout_hint_choice)
                 st.session_state["custom_padding_ratio"] = pad_ratio
@@ -776,6 +789,7 @@ with st.sidebar:
                     "EXAONE_REASONING_EFFORT": exaone_effort_choice,
                     "VLM_THINKING_LEVEL": thinking_choice,
                     "VLM_MEDIA_RESOLUTION": media_res_choice,
+                    "SERVICE_TIER": service_tier_choice,
                     "REOCR_MODE": reocr_choice,
                     "REOCR_MODEL": reocr_model_choice,
                     "DATASET_INPUT_DIR": str(settings.dataset_input_dir),
@@ -1113,6 +1127,7 @@ with tab_ingest:
                             mock_mode=use_mock_flag,
                             thinking_level=curr_thinking_level,
                             media_resolution=curr_media_resolution,
+                            service_tier=curr_service_tier,
                             reocr_model=curr_reocr_model,
                             enable_local_layout_hint=curr_local_layout_hint,
                         )
@@ -1580,6 +1595,7 @@ with tab_batch:
                 mock_mode=is_mock,
                 thinking_level=curr_thinking_level,
                 media_resolution=curr_media_resolution,
+                service_tier=curr_service_tier,
                 reocr_model=curr_reocr_model,
                 enable_local_layout_hint=curr_local_layout_hint,
             )

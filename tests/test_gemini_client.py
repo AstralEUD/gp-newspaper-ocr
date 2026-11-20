@@ -639,3 +639,37 @@ def test_caption_stage2_priority_reconciliation_and_corrupt_image_error():
     assert "교수와 학생 300여 명이 참석했다." in cleaned_body
 
 
+def test_gemini_client_service_tier_flex_config():
+    from google.genai import types
+    from gp_newspaper_ocr.engine.gemini_client import GeminiVisionEngine
+    from pydantic import BaseModel
+
+    class DummySchema(BaseModel):
+        msg: str
+
+    engine_flex = GeminiVisionEngine(mock_mode=True, service_tier="flex")
+    assert engine_flex.service_tier == "flex"
+    cfg_flex = engine_flex._build_generate_config(
+        system_instruction="sys",
+        response_schema=DummySchema,
+    )
+    assert getattr(cfg_flex, "service_tier", None) == types.ServiceTier.FLEX
+
+    # strip_advanced=True일 때는 기본 설정으로 생성
+    cfg_stripped = engine_flex._build_generate_config(
+        system_instruction="sys",
+        response_schema=DummySchema,
+        strip_advanced=True,
+    )
+    assert getattr(cfg_stripped, "service_tier", None) is None
+
+    # standard일 때는 service_tier 지정 안 함
+    engine_std = GeminiVisionEngine(mock_mode=True, service_tier="standard")
+    cfg_std = engine_std._build_generate_config(
+        system_instruction="sys",
+        response_schema=DummySchema,
+    )
+    assert getattr(cfg_std, "service_tier", None) is None
+
+
+
