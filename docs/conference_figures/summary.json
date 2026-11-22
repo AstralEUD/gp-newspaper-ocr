@@ -1,0 +1,44 @@
+[
+  {
+    "page_id": "1979-07-24_p03",
+    "raw_size": [
+      4547,
+      6540
+    ],
+    "grounding_size": [
+      1112,
+      1600
+    ],
+    "estimated_angle": -0.9,
+    "applied_angle": -0.9,
+    "articles": 8,
+    "visual_assets": 2,
+    "standalone": 6,
+    "crop_examples": [
+      "art_01 (segs=1, tiles=4)",
+      "art_02 (segs=1, tiles=2)",
+      "art_03 (segs=1, tiles=2)"
+    ]
+  },
+  {
+    "page_id": "1979-05-28_p01",
+    "raw_size": [
+      4016,
+      5860
+    ],
+    "grounding_size": [
+      1096,
+      1600
+    ],
+    "estimated_angle": 0.0,
+    "applied_angle": 0.0,
+    "articles": 17,
+    "visual_assets": 10,
+    "standalone": 5,
+    "crop_examples": [
+      "art_07 (segs=4, tiles=5)",
+      "art_01 (segs=3, tiles=5)",
+      "art_03 (segs=3, tiles=3)"
+    ]
+  }
+]

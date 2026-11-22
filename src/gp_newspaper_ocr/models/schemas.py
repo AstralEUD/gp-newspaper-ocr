@@ -199,6 +199,7 @@ class PageLayoutResult(BaseModel):
     )
     _usage: dict = PrivateAttr(default_factory=dict)
     _usage_by_model: dict = PrivateAttr(default_factory=dict)
+    _crop_stage2_applied: bool = PrivateAttr(default=False)
 
     @field_validator("issue_date", mode="before")
     @classmethod

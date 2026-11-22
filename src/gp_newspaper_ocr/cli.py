@@ -8,7 +8,15 @@ _src_dir = str(Path(__file__).resolve().parent.parent)
 if _src_dir not in sys.path:
     sys.path.insert(0, _src_dir)
 
-from gp_newspaper_ocr.config import DEFAULT_LOCAL_LLM_MODEL, has_vlm_credentials, is_openrouter_model, settings
+from gp_newspaper_ocr.config import (
+    DEFAULT_LOCAL_LLM_MODEL,
+    V2_PHASE_CHOICES,
+    V2_PROFILES,
+    V2_PROVIDERS,
+    has_vlm_credentials,
+    is_openrouter_model,
+    settings,
+)
 from gp_newspaper_ocr.orchestrator.db import CheckpointDatabase
 from gp_newspaper_ocr.orchestrator.scanner import scan_and_analyze_directory
 from gp_newspaper_ocr.orchestrator.batch_runner import BatchOrchestrator
@@ -120,6 +128,118 @@ def main():
     )
     run_parser.add_argument("--no-verify", action="store_true", help="2차 AI 텍스트 교열 비활성화 (1차+1.5차 OCR만 수행)")
     run_parser.add_argument("--mock", action="store_true", help="오프라인 모의 시뮬레이션 모드로 실행")
+    run_parser.add_argument(
+        "--pipeline",
+        type=str,
+        default="v1",
+        choices=["v1", "v2"],
+        help="파이프라인 버전 선택 (기본: v1, v2 지정 시 v2 순차 배치로 위임)",
+    )
+
+    # run-v2 명령어 (2x H100 순차 모델 교체 v2 배치 파이프라인)
+    run_v2_parser = subparsers.add_parser(
+        "run-v2",
+        help="v2 원격 GPU 클러스터(2x H100) 순차 모델 교체 파이프라인 실행",
+    )
+    run_v2_parser.add_argument(
+        "--profile",
+        type=str,
+        default=settings.v2_profile,
+        choices=V2_PROFILES,
+        help=f"v2 모델 프로파일 (기본: {settings.v2_profile})",
+    )
+    run_v2_parser.add_argument(
+        "--phase",
+        type=str,
+        default="all",
+        choices=V2_PHASE_CHOICES,
+        help="실행할 순차 단계 (all, 1a, 1b, 2a, 2b, 3, 기본: all)",
+    )
+    run_v2_parser.add_argument(
+        "--provider",
+        type=str,
+        default=settings.v2_provider,
+        choices=V2_PROVIDERS,
+        help=f"GPU 클라우드 공급자 (기본: {settings.v2_provider})",
+    )
+    run_v2_parser.add_argument(
+        "--endpoints",
+        type=str,
+        default=settings.v2_vllm_endpoints,
+        help="쉼표로 구분된 vLLM OpenAI 호환 엔드포인트 목록",
+    )
+    run_v2_parser.add_argument("--limit", type=int, default=None, help="단계별 처리할 최대 지면 수")
+    auto_stop_group = run_v2_parser.add_mutually_exclusive_group()
+    auto_stop_group.add_argument(
+        "--auto-stop",
+        dest="auto_stop",
+        action="store_true",
+        default=None,
+        help="배치 완료 후 원격 GPU 인스턴스 자동 중지",
+    )
+    auto_stop_group.add_argument(
+        "--no-auto-stop",
+        dest="auto_stop",
+        action="store_false",
+        help="배치 완료 후 원격 GPU 인스턴스 유지",
+    )
+    run_v2_parser.add_argument(
+        "--commercial",
+        action="store_true",
+        default=False,
+        help="상업적 라이선스 모드 활성화 (EXAONE -> HyperCLOVAX 자동 교체)",
+    )
+    run_v2_parser.add_argument("--mock", action="store_true", help="GPU 없이 오프라인 모의 시뮬레이션 모드로 실행")
+    run_v2_parser.add_argument(
+        "--real-stage1a",
+        action="store_true",
+        help="모의 모드에서도 Stage 1-A 실제 CV/레이아웃 검출기 실행",
+    )
+    run_v2_parser.add_argument(
+        "--external-vllm",
+        action="store_true",
+        help="이미 기동된 외부 vLLM 엔드포인트 사용 (서브프로세스 미생성)",
+    )
+
+    # v2-sync 명령어 (원격 GPU 데이터 동기화 · 사전 점검 · 상태 · 중지)
+    sync_parser = subparsers.add_parser(
+        "v2-sync",
+        help="원격 GPU 클러스터 데이터 동기화(push/pull) · 상태 조회 · 사전 점검 · 인스턴스 중지",
+    )
+    sync_parser.add_argument(
+        "action",
+        choices=["push", "pull", "status", "preflight", "stop-pod"],
+        help="수행할 원격 제어/동기화 동작",
+    )
+    sync_parser.add_argument(
+        "--provider",
+        type=str,
+        default=settings.v2_provider,
+        choices=V2_PROVIDERS,
+        help=f"GPU 클라우드 공급자 (기본: {settings.v2_provider})",
+    )
+    sync_parser.add_argument("--host", type=str, default=settings.v2_remote_host, help="원격 SSH 호스트/IP")
+    sync_parser.add_argument("--port", type=int, default=settings.v2_remote_port, help="원격 SSH 포트")
+    sync_parser.add_argument("--user", type=str, default=settings.v2_remote_user, help="원격 SSH 사용자")
+    sync_parser.add_argument("--ssh-key", type=str, default=settings.v2_remote_ssh_key, help="SSH 개인키 경로")
+    sync_parser.add_argument(
+        "--remote-dir",
+        type=str,
+        default=None,
+        help=f"원격 워크스페이스 디렉토리 (기본: {settings.v2_remote_workspace_dir})",
+    )
+    sync_parser.add_argument(
+        "--mirror-dir",
+        type=str,
+        default=None,
+        help="로컬 미러 동기화 디렉토리 (오프라인/테스트용)",
+    )
+    sync_parser.add_argument("--dry-run", action="store_true", help="실제 전송·중지 없이 계획만 확인")
+    sync_parser.add_argument(
+        "--cleanup-staging",
+        action="store_true",
+        help="완료된 지면의 중간 크롭(.v2_staging/*/crops) 정리",
+    )
 
     # stats 명령어
     subparsers.add_parser("stats", help="현재 데이터베이스 처리 상태 통계 출력")
@@ -422,6 +542,22 @@ def main():
         print(f"[검색 색인 완료] 총 {cnt}건의 기사가 FTS5 데이터베이스에 색인되었습니다.")
 
     elif args.command == "run":
+        if getattr(args, "pipeline", "v1") == "v2":
+            _execute_run_v2(
+                db=db,
+                profile_name=settings.v2_profile,
+                phase="all",
+                provider_name=settings.v2_provider,
+                endpoints_raw=settings.v2_vllm_endpoints,
+                limit=args.limit,
+                auto_stop=bool(settings.v2_auto_stop_instance),
+                commercial=bool(settings.v2_commercial_license),
+                mock_mode=bool(args.mock),
+                real_stage1a=False,
+                external_vllm=False,
+            )
+            return
+
         has_creds = has_vlm_credentials(args.model, settings.gemini_api_key, settings.openrouter_api_key)
         mock_mode = args.mock or (not has_creds)
         model_to_use = "mock" if mock_mode else args.model
@@ -459,6 +595,26 @@ def main():
         )
         asyncio.run(orchestrator.run_batch(limit=args.limit))
         print("[배치 완료]")
+
+    elif args.command == "run-v2":
+        eff_auto_stop = settings.v2_auto_stop_instance if args.auto_stop is None else bool(args.auto_stop)
+        eff_commercial = bool(args.commercial) or bool(settings.v2_commercial_license)
+        _execute_run_v2(
+            db=db,
+            profile_name=args.profile,
+            phase=args.phase,
+            provider_name=args.provider,
+            endpoints_raw=args.endpoints,
+            limit=args.limit,
+            auto_stop=eff_auto_stop,
+            commercial=eff_commercial,
+            mock_mode=bool(args.mock),
+            real_stage1a=bool(args.real_stage1a),
+            external_vllm=bool(args.external_vllm),
+        )
+
+    elif args.command == "v2-sync":
+        _execute_v2_sync(db=db, args=args)
 
     elif args.command == "build-site":
         out_dir = generate_static_archive_website(
@@ -500,6 +656,206 @@ def main():
         print(
             f"[워드클라우드 생성 완료] 대상 문서 {res.corpus_summary['filtered_docs']}건 | "
             f"핵심어 {len(res.term_stats)}개 | 출력: {out_dir}"
+        )
+
+
+def _execute_run_v2(
+    *,
+    db: CheckpointDatabase,
+    profile_name: str,
+    phase: str,
+    provider_name: str,
+    endpoints_raw: str,
+    limit: int | None,
+    auto_stop: bool,
+    commercial: bool,
+    mock_mode: bool,
+    real_stage1a: bool,
+    external_vllm: bool,
+) -> None:
+    """v2 순차 배치 파이프라인을 초기화하고 실행합니다."""
+    from gp_newspaper_ocr.v2.config_v2 import get_v2_profile
+    from gp_newspaper_ocr.v2.pipeline_runner import V2SequentialBatchOrchestrator
+    from gp_newspaper_ocr.v2.providers import get_cloud_provider
+
+    norm_provider = (provider_name or "runpod").strip().lower()
+    workspace_dir = str(Path.cwd()) if norm_provider == "local" else settings.v2_remote_workspace_dir
+    provider_kwargs = {
+        "workspace_dir": workspace_dir,
+        "execution_mode": settings.v2_execution_mode,
+        "ssh_host": settings.v2_remote_host or None,
+        "ssh_port": int(settings.v2_remote_port),
+        "ssh_user": settings.v2_remote_user,
+        "ssh_key_path": settings.v2_remote_ssh_key or None,
+    }
+    if norm_provider == "runpod" and settings.v2_runpod_pod_id:
+        provider_kwargs["pod_id"] = settings.v2_runpod_pod_id
+    elif norm_provider == "vastai" and settings.v2_vast_instance_id:
+        provider_kwargs["instance_id"] = settings.v2_vast_instance_id
+    elif norm_provider == "thunder" and settings.v2_thunder_instance_id:
+        provider_kwargs["instance_id"] = settings.v2_thunder_instance_id
+
+    parsed_eps = [e.strip() for e in (endpoints_raw or "").split(",") if e.strip()]
+    default_dual_eps = ["http://127.0.0.1:8000/v1", "http://127.0.0.1:8001/v1"]
+    explicit_endpoints = (
+        parsed_eps
+        if parsed_eps and parsed_eps != default_dual_eps
+        else None
+    )
+    if explicit_endpoints:
+        provider_kwargs["endpoints"] = explicit_endpoints
+
+    provider = get_cloud_provider(norm_provider, **provider_kwargs)
+    profile = get_v2_profile(profile_name, commercial_license=commercial)
+    is_single_gpu = any(sp.parallel_mode == "single" for sp in profile.stages.values())
+    endpoints = explicit_endpoints or provider.resolve_endpoints(
+        ports=(8000,) if is_single_gpu else (8000, 8001)
+    )
+    eff_external = bool(external_vllm) or (provider.execution_mode == "remote_tunnel")
+
+    orchestrator = V2SequentialBatchOrchestrator(
+        db=db,
+        profile_name=profile_name,
+        provider_name=norm_provider,
+        endpoints=endpoints,
+        external_managed=eff_external,
+        commercial_license=commercial,
+        auto_stop=auto_stop,
+        staging_root=settings.v2_staging_dir,
+        output_dir=settings.dataset_output_dir,
+        mock_mode=mock_mode,
+        real_stage1a=real_stage1a,
+        log_callback=print,
+        provider=provider,
+    )
+    print(
+        f"[v2 배치 시작] 프로파일: {orchestrator.profile.name} | 단계: {phase} | "
+        f"공급자: {provider_name} | 상업모드: {orchestrator.commercial_license} | Mock: {mock_mode}"
+    )
+    summary = asyncio.run(orchestrator.run_v2_batch(phase=phase, limit=limit))
+    print(f"[v2 배치 완료] 결과: {summary}")
+
+
+def _execute_v2_sync(*, db: CheckpointDatabase, args: argparse.Namespace) -> None:
+    """v2 원격 스토리지 동기화 및 GPU 클러스터 제어 명령을 실행합니다."""
+    from gp_newspaper_ocr.v2.config_v2 import get_v2_profile
+    from gp_newspaper_ocr.v2.providers import get_cloud_provider
+    from gp_newspaper_ocr.v2.storage_sync import RemoteStorageSync
+
+    parsed_env_eps = [e.strip() for e in (settings.v2_vllm_endpoints or "").split(",") if e.strip()]
+    default_dual_eps = ["http://127.0.0.1:8000/v1", "http://127.0.0.1:8001/v1"]
+    endpoints = (
+        parsed_env_eps
+        if parsed_env_eps and parsed_env_eps != default_dual_eps
+        else None
+    )
+    provider_kwargs = {
+        "execution_mode": settings.v2_execution_mode,
+        "endpoints": endpoints,
+        "ssh_host": args.host or None,
+        "ssh_port": int(args.port),
+        "ssh_user": args.user,
+        "ssh_key_path": args.ssh_key or None,
+    }
+    if args.provider == "runpod" and settings.v2_runpod_pod_id:
+        provider_kwargs["pod_id"] = settings.v2_runpod_pod_id
+    elif args.provider == "vastai" and settings.v2_vast_instance_id:
+        provider_kwargs["instance_id"] = settings.v2_vast_instance_id
+    elif args.provider == "thunder" and settings.v2_thunder_instance_id:
+        provider_kwargs["instance_id"] = settings.v2_thunder_instance_id
+
+    eff_remote_dir = args.remote_dir or (
+        str(Path.cwd()) if args.provider == "local" else settings.v2_remote_workspace_dir
+    )
+    provider_kwargs["workspace_dir"] = eff_remote_dir
+    provider = get_cloud_provider(args.provider, **provider_kwargs)
+    if endpoints is None and args.action == "preflight":
+        try:
+            prof = get_v2_profile(settings.v2_profile, commercial_license=bool(settings.v2_commercial_license))
+            if any(sp.parallel_mode == "single" for sp in prof.stages.values()):
+                provider.endpoints_override = provider.resolve_endpoints(ports=(8000,))
+        except ValueError:
+            pass
+
+    sync = RemoteStorageSync(
+        local_input_dir=settings.dataset_input_dir,
+        local_output_dir=settings.dataset_output_dir,
+        local_db_path=settings.checkpoint_db_path,
+        provider=provider,
+        remote_host=args.host or None,
+        remote_port=int(args.port),
+        remote_user=args.user,
+        ssh_key_path=args.ssh_key or None,
+        remote_workspace_dir=eff_remote_dir,
+        local_mirror_dir=Path(args.mirror_dir) if args.mirror_dir else None,
+    )
+
+    if args.action == "push":
+        res = sync.push_to_remote(dry_run=bool(args.dry_run))
+        print(
+            f"[v2-sync push] 전송 파일: {res.files_transferred}건 ({res.bytes_transferred:,} bytes) | "
+            f"DB 동기화: {res.db_synced} | 소요: {res.duration_sec:.2f}s"
+        )
+        for w in res.warnings:
+            print(f" - 경고: {w}")
+
+    elif args.action == "pull":
+        res = sync.pull_from_remote(dry_run=bool(args.dry_run))
+        print(
+            f"[v2-sync pull] 수신 파일: {res.files_transferred}건 ({res.bytes_transferred:,} bytes) | "
+            f"DB 동기화: {res.db_synced} | 소요: {res.duration_sec:.2f}s"
+        )
+        for w in res.warnings:
+            print(f" - 경고: {w}")
+
+    elif args.action == "status":
+        stats = db.get_stats()
+        v2_stats = db.get_v2_phase_stats()
+        print("\n================ v2 파이프라인 상태 ================")
+        print(f"전체 작업: {stats['total']} (완료 {stats['completed']}, 검수필요 {stats['needs_review']}, 실패 {stats['failed']})")
+        print(
+            "v2 단계별: "
+            + ", ".join(f"{k}={v}" for k, v in v2_stats.items())
+        )
+        print("===================================================\n")
+
+    elif args.action == "preflight":
+        report = asyncio.run(provider.preflight_check())
+        print(
+            f"[v2-sync preflight] provider={report.provider} | ok={report.ok} | "
+            f"gpus={report.gpu_count} ({', '.join(report.gpus) or 'none'}) | "
+            f"disk_free={report.disk_free_gb:.1f} GB | endpoints={report.endpoints}"
+        )
+        for w in report.warnings:
+            print(f" - 경고: {w}")
+        for err in report.errors:
+            print(f" - 오류: {err}")
+        if not report.ok:
+            sys.exit(1)
+
+    elif args.action == "stop-pod":
+        stopped, msg = asyncio.run(provider.auto_stop_instance(dry_run=bool(args.dry_run)))
+        print(f"[v2-sync stop-pod] stopped={stopped} | {msg}")
+        if not stopped:
+            sys.exit(1)
+
+    if args.cleanup_staging and not args.dry_run:
+        completed_tasks = db.get_tasks_by_status(["completed", "needs_review"], limit=100000)
+        completed_ids = []
+        for t in completed_tasks:
+            if not (t.status == "completed" or t.v2_phase == "completed"):
+                continue
+            raw_dir = (t.v2_staging_dir or "").strip()
+            if raw_dir:
+                dir_name = Path(raw_dir.replace("\\", "/")).name
+                if dir_name and dir_name not in {".", ".."}:
+                    completed_ids.append(dir_name)
+                    continue
+            completed_ids.append(t.task_id)
+        c_stats = sync.cleanup_completed_staging(settings.v2_staging_dir, completed_ids)
+        print(
+            f"[v2-sync cleanup] 정리 페이지: {c_stats['pages_cleaned']}건 | "
+            f"삭제 파일: {c_stats['files_removed']}개 | 절감: {c_stats['bytes_freed']:,} bytes"
         )
 
 

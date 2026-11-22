@@ -599,4 +599,7 @@ def render_deep_zoom_viewer(
 </body>
 </html>
 """
-    components.html(html_code, height=height + 70, scrolling=False)
+    if hasattr(st, "iframe"):
+        st.iframe(html_code, height=height + 70)
+    else:
+        components.html(html_code, height=height + 70, scrolling=False)

@@ -1,0 +1,520 @@
+"""v2 순차 배치용 vLLM Phase 수명주기(기동·헬스체크·종료·VRAM 해제) 관리 모듈."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+import httpx
+
+from gp_newspaper_ocr.v2.config_v2 import StageModelSpec
+
+logger = logging.getLogger(__name__)
+
+
+def _normalize_v1_endpoint(raw_url: str) -> str:
+    """엔드포인트 URL을 '/v1' 접미사 형식으로 정규화합니다."""
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        return "http://127.0.0.1:8000/v1"
+    if "://" not in cleaned:
+        cleaned = f"http://{cleaned}"
+    parsed = urlparse(cleaned)
+    if parsed.path in ("", "/"):
+        return f"{cleaned}/v1"
+    return cleaned
+
+
+def _endpoint_root(endpoint_v1: str) -> str:
+    """'/v1' 엔드포인트에서 '/health' 조회용 서버 루트 URL을 추출합니다."""
+    cleaned = endpoint_v1.rstrip("/")
+    if cleaned.endswith("/v1"):
+        return cleaned[:-3]
+    return cleaned
+
+
+def _query_gpu_memory_used_mb() -> Optional[List[int]]:
+    """nvidia-smi로 GPU별 사용 중 VRAM(MiB) 목록을 조회합니다(미설치/실패 시 None)."""
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        if res.returncode != 0:
+            return None
+        values: List[int] = []
+        for line in res.stdout.strip().splitlines():
+            line = line.strip()
+            if line:
+                values.append(int(float(line)))
+        return values or None
+    except Exception:
+        return None
+
+
+def _terminate_process_tree_sync(proc: subprocess.Popen[Any], grace_sec: float = 8.0) -> None:
+    """단일 프로세스 트리를 정상 종료(SIGTERM) 후 필요 시 강제 종료(SIGKILL/taskkill)합니다."""
+    if proc.poll() is not None:
+        return
+
+    try:
+        if sys.platform == "win32":
+            proc.terminate()
+            deadline = time.monotonic() + grace_sec
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.2)
+            if proc.poll() is None:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=15,
+                )
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+        else:
+            pgid = None
+            own_pgid = None
+            try:
+                pgid = os.getpgid(proc.pid)
+                own_pgid = os.getpgrp()
+            except OSError:
+                pgid = None
+
+            use_pgid = pgid is not None and own_pgid is not None and pgid != own_pgid
+            if use_pgid and pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    proc.terminate()
+            else:
+                proc.terminate()
+
+            deadline = time.monotonic() + grace_sec
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.2)
+
+            if proc.poll() is None:
+                if use_pgid and pgid is not None:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                else:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("vLLM 프로세스(pid=%s) 종료 중 경고: %s", getattr(proc, "pid", "?"), exc)
+
+
+class VLLMPhaseLifecycleManager:
+    """각 파이프라인 Phase에 필요한 vLLM 인스턴스를 기동하고 Phase 종료 시 VRAM을 완전히 해제합니다."""
+
+    def __init__(
+        self,
+        endpoints: Optional[List[str]] = None,
+        external_managed: bool = False,
+        mock_mode: bool = False,
+        base_ports: Tuple[int, int] = (8000, 8001),
+        startup_timeout_sec: float = 300.0,
+        hf_home: Optional[str] = None,
+        host: str = "127.0.0.1",
+        vllm_bin: str = "vllm",
+        poll_interval_sec: float = 2.0,
+        daemon_url: Optional[str] = None,
+    ) -> None:
+        self.endpoints: Optional[List[str]] = (
+            [_normalize_v1_endpoint(e) for e in endpoints if (e or "").strip()]
+            if endpoints
+            else None
+        )
+        self.external_managed = bool(external_managed)
+        self.mock_mode = bool(mock_mode)
+        p0 = int(base_ports[0])
+        p1 = int(base_ports[1]) if len(base_ports) > 1 else p0 + 1
+        self.base_ports = (p0, p1)
+        self.startup_timeout_sec = float(startup_timeout_sec)
+        self.hf_home = hf_home
+        self.host = host
+        self.vllm_bin = vllm_bin
+        self.poll_interval_sec = float(poll_interval_sec)
+        self.daemon_url: Optional[str] = (daemon_url or "").strip().rstrip("/") or None
+
+        self._processes: List[subprocess.Popen[Any]] = []
+        self._log_handles: List[Any] = []
+        self._active_endpoints: List[str] = []
+        self._current_spec: Optional[StageModelSpec] = None
+
+    @property
+    def active_endpoints(self) -> List[str]:
+        return list(self._active_endpoints)
+
+    @property
+    def current_spec(self) -> Optional[StageModelSpec]:
+        return self._current_spec
+
+    def _build_env(self, cuda_visible_devices: str) -> Dict[str, str]:
+        env: Dict[str, str] = {"CUDA_VISIBLE_DEVICES": cuda_visible_devices}
+        if self.hf_home:
+            env["HF_HOME"] = str(self.hf_home)
+        return env
+
+    def _build_single_command(
+        self,
+        spec: StageModelSpec,
+        port: int,
+        tensor_parallel_size: int = 1,
+    ) -> List[str]:
+        cmd: List[str] = [
+            self.vllm_bin,
+            "serve",
+            spec.repo_id,
+            "--host",
+            self.host,
+            "--port",
+            str(port),
+            "--gpu-memory-utilization",
+            str(spec.gpu_memory_utilization),
+            "--max-model-len",
+            str(spec.max_model_len),
+        ]
+        if tensor_parallel_size > 1:
+            cmd.extend(["--tensor-parallel-size", str(tensor_parallel_size)])
+
+        extra = list(spec.extra_vllm_args or [])
+
+        def _has_flag(flag: str) -> bool:
+            return any(a == flag or a.startswith(f"{flag}=") for a in extra)
+
+        if spec.dtype == "fp8":
+            cmd.extend(["--dtype", "auto"])
+            if "fp8" not in spec.repo_id.lower() and not _has_flag("--quantization"):
+                cmd.extend(["--quantization", "fp8"])
+        else:
+            cmd.extend(["--dtype", spec.dtype])
+
+        if not _has_flag("--trust-remote-code"):
+            cmd.append("--trust-remote-code")
+        if getattr(spec, "multimodal", True) and not _has_flag("--limit-mm-per-prompt"):
+            cmd.extend(["--limit-mm-per-prompt", '{"image": 10}'])
+        if extra:
+            cmd.extend(extra)
+        return cmd
+
+    @staticmethod
+    def _spec_reuse_key(spec: StageModelSpec) -> Tuple[Any, ...]:
+        return (
+            spec.repo_id,
+            spec.parallel_mode,
+            spec.dtype,
+            spec.max_model_len,
+            round(float(spec.gpu_memory_utilization), 3),
+            tuple(spec.extra_vllm_args or []),
+            bool(getattr(spec, "multimodal", True)),
+        )
+
+    def build_serve_commands(self, spec: StageModelSpec) -> List[Tuple[List[str], Dict[str, str]]]:
+        """StageModelSpec의 parallel_mode에 맞는 vLLM 실행 명령과 환경변수 목록을 생성합니다."""
+        if spec.parallel_mode == "local_cv":
+            return []
+        if spec.parallel_mode == "single":
+            return [
+                (self._build_single_command(spec, port=self.base_ports[0], tensor_parallel_size=1), self._build_env("0")),
+            ]
+        if spec.parallel_mode == "dp2":
+            return [
+                (self._build_single_command(spec, port=self.base_ports[0], tensor_parallel_size=1), self._build_env("0")),
+                (self._build_single_command(spec, port=self.base_ports[1], tensor_parallel_size=1), self._build_env("1")),
+            ]
+        if spec.parallel_mode == "tp2":
+            return [
+                (self._build_single_command(spec, port=self.base_ports[0], tensor_parallel_size=2), self._build_env("0,1")),
+            ]
+        raise ValueError(f"Unsupported parallel_mode: {spec.parallel_mode!r}")
+
+    def _resolve_target_endpoints(self, spec: StageModelSpec) -> List[str]:
+        if spec.parallel_mode == "local_cv":
+            return []
+        if (self.external_managed or self.mock_mode) and self.endpoints:
+            if spec.parallel_mode in ("tp2", "single"):
+                return list(self.endpoints[:1])
+            return list(self.endpoints[:2])
+        connect_host = "127.0.0.1" if self.host in ("0.0.0.0", "::", "") else self.host
+        if spec.parallel_mode in ("tp2", "single"):
+            return [f"http://{connect_host}:{self.base_ports[0]}/v1"]
+        return [
+            f"http://{connect_host}:{self.base_ports[0]}/v1",
+            f"http://{connect_host}:{self.base_ports[1]}/v1",
+        ]
+
+    async def _wait_for_endpoints_ready(self, endpoints: List[str], spec: StageModelSpec) -> None:
+        deadline = time.monotonic() + self.startup_timeout_sec
+        timeout = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
+        last_error = "timeout"
+
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            while time.monotonic() < deadline:
+                for idx, proc in enumerate(self._processes):
+                    rc = proc.poll()
+                    if rc is not None:
+                        raise RuntimeError(
+                            f"vLLM worker #{idx} ({spec.repo_id}) exited prematurely with code {rc}"
+                        )
+
+                all_ready = True
+                for ep in endpoints:
+                    root = _endpoint_root(ep)
+                    try:
+                        h_resp = await client.get(f"{root}/health")
+                        if h_resp.status_code != 200:
+                            all_ready = False
+                            last_error = f"{root}/health -> HTTP {h_resp.status_code}"
+                            break
+                        m_resp = await client.get(f"{ep}/models")
+                        if m_resp.status_code != 200:
+                            all_ready = False
+                            last_error = f"{ep}/models -> HTTP {m_resp.status_code}"
+                            break
+                        models_data = m_resp.json().get("data") or []
+                        if not models_data:
+                            all_ready = False
+                            last_error = f"{ep}/models returned empty model list"
+                            break
+                    except Exception as exc:  # noqa: BLE001
+                        all_ready = False
+                        last_error = f"{ep}: {type(exc).__name__}: {exc}"
+                        break
+
+                if all_ready:
+                    for idx, proc in enumerate(self._processes):
+                        rc = proc.poll()
+                        if rc is not None:
+                            raise RuntimeError(
+                                f"vLLM worker #{idx} ({spec.repo_id}) exited prematurely with code {rc}"
+                            )
+                    return
+                await asyncio.sleep(self.poll_interval_sec)
+
+        raise TimeoutError(
+            f"vLLM phase '{spec.stage_id}' ({spec.repo_id}) failed to become ready within "
+            f"{self.startup_timeout_sec:.1f}s (last error: {last_error})"
+        )
+
+    async def start_phase_servers(self, spec: StageModelSpec) -> List[str]:
+        """지정된 Phase의 vLLM 서버를 기동(또는 외부/모의 엔드포인트 반환)하고 준비 완료될 때까지 대기합니다."""
+        if (
+            not self.mock_mode
+            and not self.external_managed
+            and self._current_spec is not None
+            and self._processes
+            and all(proc.poll() is None for proc in self._processes)
+            and self._spec_reuse_key(self._current_spec) == self._spec_reuse_key(spec)
+        ):
+            logger.info(
+                "[v2-vllm] Reusing active vLLM worker(s) for %s (%s)",
+                spec.stage_id,
+                spec.repo_id,
+            )
+            self._current_spec = spec
+            return list(self._active_endpoints)
+
+        if self._processes or self._active_endpoints or self._log_handles:
+            await self.stop_current_phase()
+
+        target_endpoints = self._resolve_target_endpoints(spec)
+        if spec.parallel_mode == "local_cv":
+            self._current_spec = spec
+            self._active_endpoints = []
+            return []
+
+        if self.mock_mode:
+            self._current_spec = spec
+            self._active_endpoints = list(target_endpoints)
+            return list(target_endpoints)
+
+        if self.external_managed:
+            if self.daemon_url:
+                daemon_payload = {
+                    "stage_id": spec.stage_id,
+                    "role": spec.role,
+                    "repo_id": spec.repo_id,
+                    "parallel_mode": spec.parallel_mode,
+                    "dtype": spec.dtype,
+                    "max_model_len": spec.max_model_len,
+                    "gpu_memory_utilization": spec.gpu_memory_utilization,
+                    "temperature": spec.temperature,
+                    "guided_json": bool(spec.guided_json),
+                    "multimodal": bool(getattr(spec, "multimodal", True)),
+                    "extra_vllm_args": list(spec.extra_vllm_args or []),
+                }
+                try:
+                    async with httpx.AsyncClient(timeout=self.startup_timeout_sec) as client:
+                        resp = await client.post(
+                            f"{self.daemon_url}/phase/start",
+                            json=daemon_payload,
+                        )
+                    body: Dict[str, Any] = {}
+                    try:
+                        parsed_body = resp.json()
+                        if isinstance(parsed_body, dict):
+                            body = parsed_body
+                    except Exception:
+                        pass
+                    if resp.status_code >= 400 or body.get("status") == "error":
+                        err_detail = str(body.get("error") or resp.text or f"HTTP {resp.status_code}")
+                        raise RuntimeError(
+                            f"RemoteControlDaemon /phase/start failed ({resp.status_code}): {err_detail}"
+                        )
+                    if resp.status_code == 200 and body.get("status") == "ok":
+                        logger.info(
+                            "[v2-vllm] RemoteControlDaemon started phase %s (%s)",
+                            spec.stage_id,
+                            spec.repo_id,
+                        )
+                except RuntimeError:
+                    raise
+                except (httpx.TransportError, OSError) as exc:
+                    logger.warning(
+                        "[v2-vllm] RemoteControlDaemon (%s) unreachable (%s); "
+                        "falling back to manual external endpoints %s",
+                        self.daemon_url,
+                        exc,
+                        target_endpoints,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "[v2-vllm] RemoteControlDaemon /phase/start warning (%s); "
+                        "falling back to manual external endpoints %s",
+                        exc,
+                        target_endpoints,
+                    )
+            self._current_spec = spec
+            self._active_endpoints = list(target_endpoints)
+            return list(target_endpoints)
+
+        commands = self.build_serve_commands(spec)
+        log_dir = Path(tempfile.gettempdir()) / "gp_newspaper_ocr_vllm_logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            for idx, (cmd, env_overrides) in enumerate(commands):
+                proc_env = {**os.environ, **env_overrides}
+                log_path = log_dir / f"{spec.stage_id}_worker{idx}_{os.getpid()}.log"
+                log_fh = open(log_path, "a", encoding="utf-8")
+                self._log_handles.append(log_fh)
+
+                popen_kwargs: Dict[str, Any] = {
+                    "env": proc_env,
+                    "stdout": log_fh,
+                    "stderr": subprocess.STDOUT,
+                }
+                if sys.platform == "win32":
+                    popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+                else:
+                    popen_kwargs["start_new_session"] = True
+
+                logger.info(
+                    "[v2-vllm] Launching %s worker #%d: CUDA_VISIBLE_DEVICES=%s port=%s",
+                    spec.stage_id,
+                    idx,
+                    env_overrides.get("CUDA_VISIBLE_DEVICES", ""),
+                    self.base_ports[idx] if idx < len(self.base_ports) else self.base_ports[0],
+                )
+                proc = subprocess.Popen(cmd, **popen_kwargs)
+                self._processes.append(proc)
+
+            await self._wait_for_endpoints_ready(target_endpoints, spec)
+            self._current_spec = spec
+            self._active_endpoints = list(target_endpoints)
+            return list(target_endpoints)
+        except BaseException:
+            await self.stop_current_phase()
+            raise
+
+    async def stop_current_phase(self) -> None:
+        """현재 실행 중인 vLLM 프로세스 트리를 종료하고 GPU VRAM 해제를 확인합니다."""
+        self._active_endpoints = []
+        self._current_spec = None
+
+        if self.mock_mode:
+            self._close_log_handles()
+            return
+        if self.external_managed:
+            self._close_log_handles()
+            if self.daemon_url:
+                try:
+                    async with httpx.AsyncClient(timeout=30.0) as client:
+                        await client.post(f"{self.daemon_url}/phase/stop")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[v2-vllm] RemoteControlDaemon /phase/stop warning: %s", exc)
+            return
+
+        procs = list(self._processes)
+        self._processes.clear()
+
+        try:
+            for idx, proc in enumerate(procs):
+                try:
+                    await asyncio.to_thread(_terminate_process_tree_sync, proc)
+                except BaseException:
+                    for rem in procs[idx + 1 :]:
+                        _terminate_process_tree_sync(rem)
+                    raise
+        finally:
+            self._close_log_handles()
+
+        if procs:
+            await self._verify_vram_released()
+
+    def _close_log_handles(self) -> None:
+        for fh in self._log_handles:
+            try:
+                fh.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._log_handles.clear()
+
+    async def _verify_vram_released(self, wait_sec: float = 6.0) -> None:
+        """프로세스 종료 후 nvidia-smi를 통해 GPU VRAM 점유 해제를 확인합니다(실패 시 안전 무시)."""
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            mem_used = await asyncio.to_thread(_query_gpu_memory_used_mb)
+            if mem_used is None:
+                return
+            if all(mb < 2048 for mb in mem_used):
+                logger.info("[v2-vllm] GPU VRAM released (used MiB: %s)", mem_used)
+                return
+            await asyncio.sleep(0.5)
+
+    @asynccontextmanager
+    async def phase_context(self, spec: StageModelSpec) -> AsyncIterator[List[str]]:
+        """Phase 시작과 자동 종료(VRAM 해제)를 보장하는 비동기 컨텍스트 매니저."""
+        endpoints = await self.start_phase_servers(spec)
+        try:
+            yield endpoints
+        finally:
+            await self.stop_current_phase()
+
+    async def __aenter__(self) -> VLLMPhaseLifecycleManager:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.stop_current_phase()

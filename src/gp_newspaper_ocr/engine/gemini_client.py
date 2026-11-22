@@ -8,6 +8,7 @@ import inspect
 import io
 import json
 import logging
+import math
 import random
 import re
 import time
@@ -37,12 +38,18 @@ from gp_newspaper_ocr.engine.openrouter import (
     to_gemini_compatible_response,
 )
 from gp_newspaper_ocr.engine.prompts import (
+    ARTICLE_REOCR_FRESH_USER_PROMPT_TEMPLATE,
     ARTICLE_REOCR_PATCH_USER_PROMPT_TEMPLATE,
     ARTICLE_REOCR_SYSTEM_INSTRUCTION,
     ARTICLE_REOCR_USER_PROMPT_TEMPLATE,
     STAGE1_LAYOUT_SYSTEM_INSTRUCTION,
     STAGE1_LAYOUT_USER_PROMPT,
     STAGE1_VISUAL_PROMPT,
+    STAGE2_CROP_ARTICLE_USER_PROMPT_TEMPLATE,
+    STAGE2_CROP_CAPTIONS_USER_PROMPT_TEMPLATE,
+    STAGE2_CROP_CHUNK_USER_PROMPT_TEMPLATE,
+    STAGE2_CROP_STANDALONE_USER_PROMPT_TEMPLATE,
+    STAGE2_CROP_SYSTEM_INSTRUCTION,
     STAGE2_TRANSCRIPTION_SYSTEM_INSTRUCTION,
     STAGE2_TRANSCRIPTION_USER_PROMPT_NO_VISUALS_TEMPLATE,
     STAGE2_TRANSCRIPTION_USER_PROMPT_TEMPLATE,
@@ -228,6 +235,50 @@ class Stage2PageTranscription(BaseModel):
             return v
         m = re.search(r"\d+", str(v))
         return int(m.group(0)) if m else None
+
+
+class Stage2CropArticleResult(BaseModel):
+    """기사별 고배율 크롭 Stage-2 전사 결과 스키마"""
+
+    headline: str = "(제목 없음)"
+    subtitle: Optional[str] = None
+    byline: Optional[str] = None
+    category: Optional[str] = None
+    text_direction: Optional[Literal["horizontal", "vertical"]] = None
+    body_text: str = ""
+    continuation: Optional[ContinuationInfo] = None
+    unreadable_count: int = 0
+
+    @field_validator("text_direction", mode="before")
+    @classmethod
+    def _norm_dir(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        s = str(v).lower().strip()
+        if not s:
+            return None
+        return "vertical" if ("vertical" in s or "세로" in s or "종" in s) else "horizontal"
+
+
+class Stage2CropChunkResult(BaseModel):
+    """다중 타일 대형 기사의 후속 청크 전사 결과 스키마"""
+
+    body_text: str = ""
+    continuation: Optional[ContinuationInfo] = None
+    unreadable_count: int = 0
+
+
+class Stage2CropStandaloneResult(BaseModel):
+    """독립 지면 요소(광고·공고·제호) 고배율 크롭 전사 결과 스키마"""
+
+    title: Optional[str] = None
+    body_text: Optional[str] = None
+
+
+class Stage2CropCaptionsBatch(BaseModel):
+    """시각 자산 주변 여백 확장 크롭 배치의 캡션 전사 결과 스키마"""
+
+    visual_captions: List[Stage2VisualCaption] = Field(default_factory=list)
 
 
 def _box_from_box2d(box_2d: Optional[List[Union[int, float]]]) -> Optional[Box]:
@@ -1012,13 +1063,19 @@ def identify_suspect_articles(
         if body and re.search(r"(.{8,40}?)\1{2,}", body):
             reasons.append("반복 루프 의심")
 
-        # 3. 세그먼트 면적 대비 본문 길이 급감(누락 의심)
+        # 3. 세그먼트 면적 대비 본문 길이 급감 및 환각 의심 감지
         if area_ratio >= 0.025 and len(body) < 60:
             reasons.append("면적 대비 텍스트 밀도 이상")
+        if re.search(r"\[사진\s*[=:：]", body):
+            reasons.append("환각 사진태그 의심")
+        if area_ratio >= 0.08 and len(body) < area_ratio * 2800:
+            reasons.append("면적 대비 본문 밀도 급감(누락/환각 의심)")
 
-        # 4. 고밀도 세로쓰기(종서) 중 저밀도 위험 기사 선별 (defect_only 모드에서는 생략)
+        # 4. 고밀도 세로쓰기(종서) 중 저밀도 위험 기사 선별 (defect_only 및 이미 크롭 Stage-2를 거친 경우 생략)
+        crop_s2_done = bool(getattr(page_result, "_crop_stage2_applied", False))
         if (
             eff_mode != "defect_only"
+            and not crop_s2_done
             and art.text_direction == "vertical"
             and len(body) >= 150
             and len(body) < area_ratio * 2800
@@ -1312,13 +1369,207 @@ def crop_article_segments(
     return crops
 
 
+def _find_ink_valley(profile: np.ndarray, nominal: int, search_radius: int) -> int:
+    """명목 절단 위치 주변에서 잉크 밀도가 가장 낮은 행/열(공백/괘선 골짜기) 인덱스를 찾습니다."""
+    n = int(len(profile))
+    if n <= 0:
+        return 0
+    nom = max(0, min(n - 1, int(nominal)))
+    lo = max(0, nom - max(0, int(search_radius)))
+    hi = min(n - 1, nom + max(0, int(search_radius)))
+    window = profile[lo : hi + 1]
+    min_val = float(window.min())
+    best_offset = min(
+        (k for k, v in enumerate(window) if float(v) <= min_val + 1e-6),
+        key=lambda k: abs((lo + k) - nom),
+    )
+    return lo + int(best_offset)
+
+
+def _subtile_segment_crop(
+    crop: Image.Image,
+    text_direction: str = "vertical",
+    max_tile_w: int = 1850,
+    max_tile_h: int = 1650,
+    target_w: int = 1550,
+    target_h: int = 1350,
+    overlap_px: int = 28,
+) -> List[Image.Image]:
+    """
+    크기가 큰 단일 세그먼트 크롭을 실제 읽기 순서에 맞추어 1~2MP 타일들로 분할합니다.
+    - 세로쓰기(vertical): 상단 행 밴드 -> 하단 행 밴드 순으로, 각 밴드 내에서는 우측 열 -> 좌측 열 순
+    - 가로쓰기(horizontal): 상단 행 밴드 -> 하단 행 밴드 순으로, 각 밴드 내에서는 좌측 열 -> 우측 열 순
+    """
+    w, h = crop.size
+    if w <= max_tile_w and h <= max_tile_h and (w * h) <= 2_400_000:
+        return [crop]
+
+    gray = np.asarray(crop.convert("L"), dtype=np.float32)
+    sample = gray[::4, ::4] if gray.size > 4096 else gray
+    bg = float(np.clip(np.percentile(sample, 92), 160.0, 248.0))
+    ink_mask = (bg - gray) > max(26.0, bg * 0.16)
+
+    oversize_area = (w * h) > 2_400_000
+    n_rows = math.ceil(h / target_h) if (h > max_tile_h or (oversize_area and w <= max_tile_w and h >= w)) else 1
+    row_cuts: List[int] = [0]
+    if n_rows > 1:
+        row_ink = ink_mask.mean(axis=1)
+        search_r_y = max(20, int((h / n_rows) * 0.18))
+        for r_i in range(1, n_rows):
+            nom = int(round(h * r_i / n_rows))
+            cut = _find_ink_valley(row_ink, nom, search_r_y)
+            cut = max(row_cuts[-1] + 50, min(h - 50, cut))
+            if cut > row_cuts[-1]:
+                row_cuts.append(cut)
+    row_cuts.append(h)
+
+    is_vertical = (text_direction or "vertical").strip().lower() == "vertical"
+    tiles: List[Image.Image] = []
+    n_row_bands = len(row_cuts) - 1
+    for r_idx in range(n_row_bands):
+        y0 = max(0, row_cuts[r_idx] - (overlap_px if r_idx > 0 else 0))
+        y1 = min(h, row_cuts[r_idx + 1] + (overlap_px if r_idx + 1 < n_row_bands else 0))
+        band_ink = ink_mask[y0:y1, :]
+
+        n_cols = math.ceil(w / target_w) if (w > max_tile_w or (oversize_area and h <= max_tile_h and w > h)) else 1
+        col_cuts: List[int] = [0]
+        if n_cols > 1:
+            col_ink = band_ink.mean(axis=0)
+            search_r_x = max(20, int((w / n_cols) * 0.18))
+            for c_i in range(1, n_cols):
+                nom = int(round(w * c_i / n_cols))
+                cut = _find_ink_valley(col_ink, nom, search_r_x)
+                cut = max(col_cuts[-1] + 50, min(w - 50, cut))
+                if cut > col_cuts[-1]:
+                    col_cuts.append(cut)
+        col_cuts.append(w)
+
+        n_col_bands = len(col_cuts) - 1
+        col_order = range(n_col_bands - 1, -1, -1) if is_vertical else range(n_col_bands)
+        for c_idx in col_order:
+            x0 = max(0, col_cuts[c_idx] - (overlap_px if c_idx > 0 else 0))
+            x1 = min(w, col_cuts[c_idx + 1] + (overlap_px if c_idx + 1 < n_col_bands else 0))
+            tile = crop.crop((x0, y0, x1, y1))
+            t_max = max(tile.width, tile.height)
+            if t_max > 1850:
+                scale = 1850.0 / t_max
+                tile = tile.resize(
+                    (max(1, int(tile.width * scale)), max(1, int(tile.height * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+            tiles.append(tile)
+
+    return tiles
+
+
+def crop_article_for_verbatim_ocr(
+    raw_image: Image.Image,
+    segments: List[Box],
+    text_direction: str = "vertical",
+    padding_ratio: float = 0.025,
+) -> List[Image.Image]:
+    """
+    Stage-1 기사 세그먼트(Box 목록)를 원본 고해상도 이미지에서 잘라내고,
+    필요 시 읽기 순서(세로쓰기: 상→하, 우→좌 / 가로쓰기: 상→하, 좌→우)대로 타일 분할하여 반환합니다.
+    """
+    if not segments:
+        return []
+    rgb_img = raw_image.convert("RGB") if raw_image.mode != "RGB" else raw_image
+    w, h = rgb_img.size
+    tiles: List[Image.Image] = []
+    for box in segments:
+        if box is None:
+            continue
+        left, top, right, bottom = denormalize_box(box, w, h, padding_ratio=padding_ratio)
+        if (right - left) < 20 or (bottom - top) < 20:
+            continue
+        seg_crop = rgb_img.crop((left, top, right, bottom))
+        tiles.extend(_subtile_segment_crop(seg_crop, text_direction=text_direction))
+    return tiles
+
+
+def _crop_visual_for_caption(
+    raw_image: Image.Image,
+    box: Optional[Box],
+    max_dimension: int = 1024,
+) -> Optional[Image.Image]:
+    """시각 자산 주변의 캡션 영역(하단/상단/좌우)을 포함해 확대 크롭합니다."""
+    if box is None:
+        return None
+    bw = max(1.0, box.xmax - box.xmin)
+    bh = max(1.0, box.ymax - box.ymin)
+    pad_side = min(30.0, max(12.0, bw * 0.10))
+    pad_top = min(40.0, max(14.0, bh * 0.25))
+    pad_bottom = min(120.0, max(35.0, bh * 0.35))
+    expanded = Box(
+        ymin=max(0.0, box.ymin - pad_top),
+        xmin=max(0.0, box.xmin - pad_side),
+        ymax=min(1000.0, box.ymax + pad_bottom),
+        xmax=min(1000.0, box.xmax + pad_side),
+    )
+    rgb_img = raw_image.convert("RGB") if raw_image.mode != "RGB" else raw_image
+    w, h = rgb_img.size
+    left, top, right, bottom = denormalize_box(expanded, w, h, padding_ratio=0.0)
+    if (right - left) < 20 or (bottom - top) < 20:
+        return None
+    crop = rgb_img.crop((left, top, right, bottom))
+    cur_max = max(crop.width, crop.height)
+    if cur_max > max_dimension:
+        scale = max_dimension / cur_max
+        crop = crop.resize(
+            (max(1, int(crop.width * scale)), max(1, int(crop.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    return crop
+
+
+def _stitch_chunk_texts(chunks: List[str]) -> str:
+    """연속 타일 청크에서 전사된 본문 텍스트를 겹침 경계 중복 제거와 함께 결합합니다."""
+    parts = [c.strip() for c in chunks if c and c.strip()]
+    if not parts:
+        return ""
+    acc = parts[0]
+    for nxt in parts[1:]:
+        merged = False
+        max_exact = min(80, len(acc), len(nxt))
+        for k in range(max_exact, 5, -1):
+            if acc.endswith(nxt[:k]):
+                rem = nxt[k:].lstrip()
+                acc = f"{acc}{rem}" if not rem or acc.endswith(("\n", " ")) else f"{acc}\n{rem}"
+                merged = True
+                break
+        if merged:
+            continue
+
+        tail = acc[-140:]
+        head = nxt[:140]
+        acc_nws = "".join(ch for ch in tail if not ch.isspace())
+        nxt_chars = [(i, ch) for i, ch in enumerate(head) if not ch.isspace()]
+        nxt_nws = "".join(ch for _, ch in nxt_chars)
+        max_nws = min(60, len(acc_nws), len(nxt_nws))
+        for k in range(max_nws, 5, -1):
+            if acc_nws.endswith(nxt_nws[:k]):
+                cut_pos = nxt_chars[k - 1][0] + 1
+                rem = nxt[cut_pos:].lstrip()
+                acc = f"{acc.rstrip()}\n{rem}" if rem else acc.rstrip()
+                merged = True
+                break
+        if not merged:
+            acc = f"{acc.rstrip()}\n{nxt.lstrip()}"
+    return acc.strip()
+
+
 class GeminiVisionEngine:
     """Gemini 4 Hydrogen 등 VLM을 호출하여 신문 지면 레이아웃 분석 및 구조화 데이터를 추출하는 엔진."""
 
     # 고밀도 1970~80년대 세로쓰기 신문 + Gemini 4 Thinking 응답을 고려한 HTTP 타임아웃 (300초 = 300,000ms)
-    DEFAULT_TIMEOUT_MS = 300000
+    DEFAULT_TIMEOUT_MS = 120000
     # API 전송 시 안정적인 처리를 위한 최대 해상도 상한 (가로/세로 최대 4096px - 고밀도 한자 판독성 보존)
     MAX_IMAGE_DIMENSION = 4096
+    # 고배율 크롭 Stage-2 활성화 최소 원본 해상도, 호출당 최대 타일 수, 기사 동시성
+    CROP_STAGE2_MIN_IMAGE_DIM = 1800
+    MAX_TILES_PER_STAGE2_CALL = 3
+    STAGE2_CROP_CONCURRENCY = 3
 
     def __init__(
         self,
@@ -1336,6 +1587,8 @@ class GeminiVisionEngine:
         auto_route_pdf_to_flash: Optional[bool] = None,
         openrouter_api_key: Optional[str] = None,
         openrouter_base_url: Optional[str] = None,
+        crop_stage2: Optional[bool] = None,
+        crop_stage2_min_dim: Optional[int] = None,
     ):
         self.api_key = api_key if api_key is not None else settings.gemini_api_key
         self.openrouter_api_key = (
@@ -1355,6 +1608,16 @@ class GeminiVisionEngine:
             bool(two_stage_grounding)
             if two_stage_grounding is not None
             else bool(getattr(settings, "enable_two_stage_grounding", True))
+        )
+        self.crop_stage2 = (
+            bool(crop_stage2)
+            if crop_stage2 is not None
+            else bool(getattr(settings, "enable_crop_stage2", True))
+        )
+        self.crop_stage2_min_dim = (
+            int(crop_stage2_min_dim)
+            if crop_stage2_min_dim is not None
+            else self.CROP_STAGE2_MIN_IMAGE_DIM
         )
         raw_vg = (
             visual_grounding_model
@@ -1444,22 +1707,22 @@ class GeminiVisionEngine:
             raise TypeError(f"지원하지 않는 이미지 입력 타입: {type(image_input)}")
         return img.convert("RGB") if img.mode != "RGB" else img
 
-    def _load_image(self, image_input: Union[Image.Image, Path, str]) -> Image.Image:
-        """입력된 경로 또는 이미지를 PIL Image(RGB)로 통일하고, 초고해상도인 경우 최적 크기로 조정합니다."""
-        img = self._ensure_rgb_image(image_input)
-
-        # 최대 변 길이가 MAX_IMAGE_DIMENSION을 초과할 경우 비율 유지 축소
-        max_dim = max(img.width, img.height)
+    def _downscale_for_page_vlm(self, image: Image.Image) -> Image.Image:
+        """초고해상도 전체 지면 이미지를 API 안정 상한(MAX_IMAGE_DIMENSION)으로 비율 유지 축소합니다."""
+        max_dim = max(image.width, image.height)
         if max_dim > self.MAX_IMAGE_DIMENSION:
             scale = self.MAX_IMAGE_DIMENSION / max_dim
-            new_w = int(img.width * scale)
-            new_h = int(img.height * scale)
+            new_w = int(image.width * scale)
+            new_h = int(image.height * scale)
             logger.info(
-                f"[GeminiVisionEngine] 이미지 최적화 축소: {img.width}x{img.height} -> {new_w}x{new_h}"
+                f"[GeminiVisionEngine] 이미지 최적화 축소: {image.width}x{image.height} -> {new_w}x{new_h}"
             )
-            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            return image.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        return image
 
-        return img
+    def _load_image(self, image_input: Union[Image.Image, Path, str]) -> Image.Image:
+        """입력된 경로 또는 이미지를 PIL Image(RGB)로 통일하고, 초고해상도인 경우 최적 크기로 조정합니다."""
+        return self._downscale_for_page_vlm(self._ensure_rgb_image(image_input))
 
     @staticmethod
     def _supports_thinking(model_name: str) -> bool:
@@ -1652,6 +1915,23 @@ class GeminiVisionEngine:
             if thoughts_tok:
                 usage_info["thoughts_tokens"] = thoughts_tok
         return usage_info
+
+    @staticmethod
+    def _extract_response_text(response: Any) -> str:
+        """Gemini 응답 객체에서 본문 텍스트를 안전하게 추출합니다 (MAX_TOKENS로 인한 빈 response.text 보호)."""
+        raw = getattr(response, "text", None)
+        if raw:
+            return raw
+        # thinking 토큰으로 인해 max_output_tokens가 소진되어 response.text 접근 시 빈 문자열이 되는 경우 보호
+        candidates = getattr(response, "candidates", None) or []
+        if candidates:
+            c0 = candidates[0]
+            content = getattr(c0, "content", None)
+            parts = getattr(content, "parts", None) or []
+            text_parts = [p.text for p in parts if getattr(p, "text", None)]
+            if text_parts:
+                return "".join(text_parts)
+        return ""
 
     def _clean_json_text(self, text: str) -> str:
         """응답 텍스트에서 마크다운 코드 블록(```json ... ```)을 제거합니다."""
@@ -1850,6 +2130,7 @@ class GeminiVisionEngine:
                     config=config,
                 )
             except Exception as e:
+                err_str = str(e).lower()
                 if cached_name is not None and is_unsupported_feature_error(e):
                     sys_hash = hashlib.sha256((system_instruction or "").encode("utf-8")).hexdigest()[:16]
                     self._prompt_cache_disabled.add((eff_model, sys_hash))
@@ -1944,6 +2225,7 @@ class GeminiVisionEngine:
                     config=config,
                 )
             except Exception as e:
+                err_str = str(e).lower()
                 if cached_name is not None and is_unsupported_feature_error(e):
                     sys_hash = hashlib.sha256((system_instruction or "").encode("utf-8")).hexdigest()[:16]
                     self._prompt_cache_disabled.add((eff_model, sys_hash))
@@ -1971,7 +2253,7 @@ class GeminiVisionEngine:
         usage_info = self._extract_usage(response)
         self.last_usage = usage_info
 
-        raw_text = response.text or ""
+        raw_text = self._extract_response_text(response)
         cleaned_json = self._clean_json_text(raw_text)
 
         try:
@@ -2026,6 +2308,7 @@ class GeminiVisionEngine:
                 system_instruction=sys_inst,
                 response_schema=PageLayoutResult,
                 max_retries=max(1, max_retries - 1),
+                temperature=0.0,
                 model_override=model_override,
             )
             parsed = self._parse_page_layout_response(resp)
@@ -2058,6 +2341,7 @@ class GeminiVisionEngine:
                 system_instruction=sys_inst,
                 response_schema=PageLayoutResult,
                 max_retries=max(1, max_retries - 1),
+                temperature=0.0,
                 model_override=model_override,
             )
             parsed = self._parse_page_layout_response(resp)
@@ -2073,12 +2357,12 @@ class GeminiVisionEngine:
 
     @staticmethod
     def _prepare_stage1_images(image: Image.Image) -> Tuple[Image.Image, Image.Image]:
-        """Stage-1A(레이아웃, <=2400px)와 Stage-1B(시각자산, <=1536px) 그라운딩용 이미지를 생성합니다."""
-        return _resize_for_grounding(image, 2400), _resize_for_grounding(image, 1536)
+        """Stage-1A(레이아웃, <=2800px)와 Stage-1B(시각자산, <=1536px) 그라운딩용 이미지를 생성합니다."""
+        return _resize_for_grounding(image, 2800), _resize_for_grounding(image, 1536)
 
     def _parse_schema_response(self, response: Any, schema_cls: Any) -> Tuple[Any, Dict[str, int]]:
         usage = self._extract_usage(response)
-        raw_text = response.text or "{}"
+        raw_text = self._extract_response_text(response) or "{}"
         cleaned = self._clean_json_text(raw_text)
         try:
             obj = schema_cls.model_validate_json(cleaned)
@@ -2197,6 +2481,7 @@ class GeminiVisionEngine:
         usage: Dict[str, int],
         usage_by_model: Optional[Dict[str, Dict[str, int]]] = None,
         prepared_visuals: Optional[List[ImageAsset]] = None,
+        crop_stage2_applied: bool = False,
     ) -> PageLayoutResult:
         merged = _merge_stage1_and_stage2(
             stage1_layout,
@@ -2208,9 +2493,495 @@ class GeminiVisionEngine:
         merged = normalize_page_ocr_text(merged)
         merged._usage = usage
         merged._usage_by_model = dict(usage_by_model or {})
+        merged._crop_stage2_applied = bool(crop_stage2_applied)
         self.last_usage = usage
         self.last_usage_by_model = dict(usage_by_model or {})
         return merged
+
+    @staticmethod
+    def _build_crop_chunk_prompt(
+        g_art: GroundedArticleBox,
+        chunk_idx: int,
+        total_chunks: int,
+        tile_count: int,
+        page_ctx: str,
+        prev_tail: str = "",
+    ) -> str:
+        chunk_info = f"구간 {chunk_idx + 1}/{total_chunks} (총 {tile_count}장 타일)"
+        hl_hint = (g_art.headline or "").strip() or "(표제 힌트 없음)"
+        if chunk_idx == 0:
+            return STAGE2_CROP_ARTICLE_USER_PROMPT_TEMPLATE.format(
+                article_id=g_art.id,
+                headline_hint=hl_hint,
+                text_direction=g_art.text_direction,
+                tile_count=tile_count,
+                chunk_info=chunk_info,
+                page_context=page_ctx or "미상",
+            )
+        return STAGE2_CROP_CHUNK_USER_PROMPT_TEMPLATE.format(
+            article_id=g_art.id,
+            headline_hint=hl_hint,
+            text_direction=g_art.text_direction,
+            tile_count=tile_count,
+            chunk_info=chunk_info,
+            prev_tail=prev_tail or "(없음)",
+        )
+
+    @staticmethod
+    def _assemble_crop_article_text(
+        g_art: GroundedArticleBox,
+        first_res: Stage2CropArticleResult,
+        chunk_results: List[Stage2CropChunkResult],
+    ) -> Stage2ArticleText:
+        bodies = [first_res.body_text or ""]
+        bodies.extend(ch.body_text or "" for ch in chunk_results)
+        stitched_body = _stitch_chunk_texts(bodies)
+
+        raw_hl = (first_res.headline or "").strip()
+        headline = raw_hl if (raw_hl and raw_hl != "(제목 없음)") else ((g_art.headline or "").strip() or "(제목 없음)")
+
+        cont = first_res.continuation
+        if (cont is None or cont.direction == "none") and chunk_results:
+            for ch in reversed(chunk_results):
+                if ch.continuation and ch.continuation.direction != "none":
+                    cont = ch.continuation
+                    break
+
+        return Stage2ArticleText(
+            id=g_art.id,
+            headline=headline,
+            subtitle=first_res.subtitle,
+            byline=first_res.byline,
+            category=first_res.category,
+            text_direction=first_res.text_direction or g_art.text_direction,
+            body_text=stitched_body,
+            continuation=cont,
+        )
+
+    def _prepare_stage2_crop_jobs(
+        self,
+        raw_image: Image.Image,
+        stage1_layout: Stage1LayoutBoxes,
+        prepared_visuals: Optional[List[ImageAsset]],
+    ) -> Tuple[
+        str,
+        List[Tuple[GroundedArticleBox, List[List[Image.Image]]]],
+        List[Tuple[GroundedStandaloneBox, List[Image.Image]]],
+        List[Tuple[List[Image.Image], str]],
+    ]:
+        page_ctx = " ".join(
+            p for p in (stage1_layout.masthead or "", stage1_layout.issue_date or "", f"{stage1_layout.page_num or 1}면") if p
+        ).strip()
+        article_jobs: List[Tuple[GroundedArticleBox, List[List[Image.Image]]]] = []
+        for g_art in stage1_layout.articles:
+            seg_boxes = [
+                b
+                for s in sorted(g_art.segments, key=lambda x: x.seq)
+                for b in (_box_from_box2d(s.box_2d),)
+                if b is not None
+            ]
+            tiles = crop_article_for_verbatim_ocr(
+                raw_image,
+                seg_boxes,
+                text_direction=g_art.text_direction,
+            )
+            chunks = (
+                [tiles[i : i + self.MAX_TILES_PER_STAGE2_CALL] for i in range(0, len(tiles), self.MAX_TILES_PER_STAGE2_CALL)]
+                if tiles
+                else []
+            )
+            article_jobs.append((g_art, chunks))
+
+        standalone_jobs: List[Tuple[GroundedStandaloneBox, List[Image.Image]]] = []
+        for g_sc in stage1_layout.standalone_contents:
+            box = _box_from_box2d(g_sc.box_2d)
+            if box is None:
+                continue
+            sc_tiles = crop_article_for_verbatim_ocr(
+                raw_image,
+                [box],
+                text_direction="horizontal",
+                padding_ratio=0.015,
+            )[:4]
+            if sc_tiles:
+                standalone_jobs.append((g_sc, sc_tiles))
+
+        caption_pairs: List[Tuple[ImageAsset, Image.Image]] = []
+        for va in prepared_visuals or []:
+            v_crop = _crop_visual_for_caption(raw_image, va.box)
+            if v_crop is not None:
+                caption_pairs.append((va, v_crop))
+
+        caption_batches: List[Tuple[List[Image.Image], str]] = []
+        cap_batch_size = 8
+        for i in range(0, len(caption_pairs), cap_batch_size):
+            batch = caption_pairs[i : i + cap_batch_size]
+            imgs = [im for _, im in batch]
+            outline = [
+                {"id": va.id, "asset_type": va.asset_type, "draft_caption": va.caption}
+                for va, _ in batch
+            ]
+            caption_batches.append((imgs, json.dumps(outline, ensure_ascii=False)))
+
+        return page_ctx, article_jobs, standalone_jobs, caption_batches
+
+    @staticmethod
+    def _stage2_crop_system_instruction(system_instruction: Optional[str]) -> str:
+        if system_instruction and system_instruction.strip() != SYSTEM_INSTRUCTION.strip():
+            return f"{STAGE2_CROP_SYSTEM_INSTRUCTION}\n\n[사용자 추가 지침]\n{system_instruction}"
+        return STAGE2_CROP_SYSTEM_INSTRUCTION
+
+    def _run_stage2_crop_transcription_sync(
+        self,
+        client: Optional[genai.Client],
+        raw_image: Image.Image,
+        stage1_layout: Stage1LayoutBoxes,
+        prepared_visuals: Optional[List[ImageAsset]],
+        system_instruction: Optional[str],
+        max_retries: int,
+        eff_s2_model: str,
+    ) -> Tuple[Stage2PageTranscription, Dict[str, int]]:
+        page_ctx, article_jobs, standalone_jobs, caption_batches = self._prepare_stage2_crop_jobs(
+            raw_image, stage1_layout, prepared_visuals
+        )
+        s2_sys = self._stage2_crop_system_instruction(system_instruction)
+        s2_thinking = "off" if self.thinking_level == "off" else "low"
+        total_usage: Dict[str, int] = {}
+
+        articles_out: List[Stage2ArticleText] = []
+        for g_art, tile_chunks in article_jobs:
+            if not tile_chunks:
+                articles_out.append(
+                    Stage2ArticleText(
+                        id=g_art.id,
+                        headline=g_art.headline or "(제목 없음)",
+                        text_direction=g_art.text_direction,
+                        body_text="",
+                    )
+                )
+                continue
+            try:
+                prompt0 = self._build_crop_chunk_prompt(g_art, 0, len(tile_chunks), len(tile_chunks[0]), page_ctx)
+                resp0 = self._call_generate_sync(
+                    client=client,
+                    images=tile_chunks[0],
+                    user_prompt=prompt0,
+                    system_instruction=s2_sys,
+                    response_schema=Stage2CropArticleResult,
+                    max_retries=max_retries,
+                    thinking_level_override=s2_thinking,
+                    media_resolution_override="high",
+                    temperature=0.0,
+                    model_override=eff_s2_model,
+                    max_output_tokens=16384,
+                )
+                first_res, u0 = self._parse_schema_response(resp0, Stage2CropArticleResult)
+                total_usage = _sum_usage_dicts(total_usage, u0)
+
+                chunk_results: List[Stage2CropChunkResult] = []
+                prev_tail = (first_res.body_text or "")[-200:]
+                for c_idx, ch_tiles in enumerate(tile_chunks[1:], start=1):
+                    try:
+                        c_prompt = self._build_crop_chunk_prompt(
+                            g_art, c_idx, len(tile_chunks), len(ch_tiles), page_ctx, prev_tail=prev_tail
+                        )
+                        c_resp = self._call_generate_sync(
+                            client=client,
+                            images=ch_tiles,
+                            user_prompt=c_prompt,
+                            system_instruction=s2_sys,
+                            response_schema=Stage2CropChunkResult,
+                            max_retries=max_retries,
+                            thinking_level_override=s2_thinking,
+                            media_resolution_override="high",
+                            temperature=0.0,
+                            model_override=eff_s2_model,
+                            max_output_tokens=16384,
+                        )
+                        ch_res, uc = self._parse_schema_response(c_resp, Stage2CropChunkResult)
+                        total_usage = _sum_usage_dicts(total_usage, uc)
+                        chunk_results.append(ch_res)
+                        if ch_res.body_text:
+                            prev_tail = ch_res.body_text[-200:]
+                    except Exception as ch_err:
+                        if is_permanent_api_error(ch_err):
+                            raise
+                        logger.warning(
+                            f"[CropStage2] 기사 '{g_art.id}' 청크 {c_idx + 1}/{len(tile_chunks)} 실패(선행 구간 유지): {format_exception_detail(ch_err)}"
+                        )
+
+                articles_out.append(self._assemble_crop_article_text(g_art, first_res, chunk_results))
+            except Exception as art_err:
+                if is_permanent_api_error(art_err):
+                    raise
+                logger.warning(f"[CropStage2] 기사 '{g_art.id}' 크롭 전사 실패: {format_exception_detail(art_err)}")
+
+        standalones_out: List[Stage2StandaloneText] = []
+        for g_sc, sc_tiles in standalone_jobs:
+            try:
+                sc_prompt = STAGE2_CROP_STANDALONE_USER_PROMPT_TEMPLATE.format(
+                    standalone_id=g_sc.id,
+                    content_type=g_sc.content_type,
+                    title_hint=g_sc.title or "(제목 없음)",
+                )
+                sc_resp = self._call_generate_sync(
+                    client=client,
+                    images=sc_tiles,
+                    user_prompt=sc_prompt,
+                    system_instruction=s2_sys,
+                    response_schema=Stage2CropStandaloneResult,
+                    max_retries=max_retries,
+                    thinking_level_override="off",
+                    media_resolution_override="high",
+                    temperature=0.0,
+                    model_override=eff_s2_model,
+                    max_output_tokens=8192,
+                )
+                sc_res, u_sc = self._parse_schema_response(sc_resp, Stage2CropStandaloneResult)
+                total_usage = _sum_usage_dicts(total_usage, u_sc)
+                standalones_out.append(
+                    Stage2StandaloneText(id=g_sc.id, title=sc_res.title, body_text=sc_res.body_text)
+                )
+            except Exception as sc_err:
+                if is_permanent_api_error(sc_err):
+                    raise
+                logger.warning(f"[CropStage2] 독립요소 '{g_sc.id}' 크롭 전사 실패: {format_exception_detail(sc_err)}")
+
+        captions_out: List[Stage2VisualCaption] = []
+        for cap_imgs, outline_json in caption_batches:
+            try:
+                cap_prompt = STAGE2_CROP_CAPTIONS_USER_PROMPT_TEMPLATE.format(
+                    visuals_outline_json=outline_json
+                )
+                cap_resp = self._call_generate_sync(
+                    client=client,
+                    images=cap_imgs,
+                    user_prompt=cap_prompt,
+                    system_instruction=s2_sys,
+                    response_schema=Stage2CropCaptionsBatch,
+                    max_retries=max_retries,
+                    thinking_level_override="off",
+                    media_resolution_override="high",
+                    temperature=0.0,
+                    model_override=eff_s2_model,
+                    max_output_tokens=4096,
+                )
+                cap_res, u_cap = self._parse_schema_response(cap_resp, Stage2CropCaptionsBatch)
+                total_usage = _sum_usage_dicts(total_usage, u_cap)
+                captions_out.extend(cap_res.visual_captions)
+            except Exception as cap_err:
+                if is_permanent_api_error(cap_err):
+                    raise
+                logger.warning(f"[CropStage2] 시각자산 캡션 배치 전사 실패: {format_exception_detail(cap_err)}")
+
+        return (
+            Stage2PageTranscription(
+                issue_date=stage1_layout.issue_date,
+                page_num=stage1_layout.page_num,
+                issue_number=stage1_layout.issue_number,
+                masthead=stage1_layout.masthead,
+                articles=articles_out,
+                standalone_contents=standalones_out,
+                visual_captions=captions_out,
+                scan_quality_notes=stage1_layout.scan_quality_notes,
+            ),
+            total_usage,
+        )
+
+    async def _run_stage2_crop_transcription_async(
+        self,
+        client: Optional[genai.Client],
+        raw_image: Image.Image,
+        stage1_layout: Stage1LayoutBoxes,
+        prepared_visuals: Optional[List[ImageAsset]],
+        system_instruction: Optional[str],
+        max_retries: int,
+        eff_s2_model: str,
+    ) -> Tuple[Stage2PageTranscription, Dict[str, int]]:
+        page_ctx, article_jobs, standalone_jobs, caption_batches = await asyncio.to_thread(
+            self._prepare_stage2_crop_jobs, raw_image, stage1_layout, prepared_visuals
+        )
+        s2_sys = self._stage2_crop_system_instruction(system_instruction)
+        s2_thinking = "off" if self.thinking_level == "off" else "low"
+        sem = asyncio.Semaphore(self.STAGE2_CROP_CONCURRENCY)
+
+        async def _run_article(
+            g_art: GroundedArticleBox, tile_chunks: List[List[Image.Image]]
+        ) -> Tuple[Optional[Stage2ArticleText], Dict[str, int]]:
+            if not tile_chunks:
+                return (
+                    Stage2ArticleText(
+                        id=g_art.id,
+                        headline=g_art.headline or "(제목 없음)",
+                        text_direction=g_art.text_direction,
+                        body_text="",
+                    ),
+                    {},
+                )
+            u_acc: Dict[str, int] = {}
+            async with sem:
+                try:
+                    prompt0 = self._build_crop_chunk_prompt(
+                        g_art, 0, len(tile_chunks), len(tile_chunks[0]), page_ctx
+                    )
+                    resp0 = await self._call_generate_async(
+                        client=client,
+                        images=tile_chunks[0],
+                        user_prompt=prompt0,
+                        system_instruction=s2_sys,
+                        response_schema=Stage2CropArticleResult,
+                        max_retries=max_retries,
+                        thinking_level_override=s2_thinking,
+                        media_resolution_override="high",
+                        temperature=0.0,
+                        model_override=eff_s2_model,
+                        max_output_tokens=16384,
+                    )
+                    first_res, u0 = self._parse_schema_response(resp0, Stage2CropArticleResult)
+                    u_acc = _sum_usage_dicts(u_acc, u0)
+
+                    chunk_results: List[Stage2CropChunkResult] = []
+                    prev_tail = (first_res.body_text or "")[-200:]
+                    for c_idx, ch_tiles in enumerate(tile_chunks[1:], start=1):
+                        try:
+                            c_prompt = self._build_crop_chunk_prompt(
+                                g_art, c_idx, len(tile_chunks), len(ch_tiles), page_ctx, prev_tail=prev_tail
+                            )
+                            c_resp = await self._call_generate_async(
+                                client=client,
+                                images=ch_tiles,
+                                user_prompt=c_prompt,
+                                system_instruction=s2_sys,
+                                response_schema=Stage2CropChunkResult,
+                                max_retries=max_retries,
+                                thinking_level_override=s2_thinking,
+                                media_resolution_override="high",
+                                temperature=0.0,
+                                model_override=eff_s2_model,
+                                max_output_tokens=16384,
+                            )
+                            ch_res, uc = self._parse_schema_response(c_resp, Stage2CropChunkResult)
+                            u_acc = _sum_usage_dicts(u_acc, uc)
+                            chunk_results.append(ch_res)
+                            if ch_res.body_text:
+                                prev_tail = ch_res.body_text[-200:]
+                        except Exception as ch_err:
+                            if is_permanent_api_error(ch_err):
+                                raise
+                            logger.warning(
+                                f"[CropStage2] 비동기 기사 '{g_art.id}' 청크 {c_idx + 1}/{len(tile_chunks)} 실패(선행 구간 유지): {format_exception_detail(ch_err)}"
+                            )
+
+                    return self._assemble_crop_article_text(g_art, first_res, chunk_results), u_acc
+                except Exception as art_err:
+                    if is_permanent_api_error(art_err):
+                        raise
+                    logger.warning(
+                        f"[CropStage2] 비동기 기사 '{g_art.id}' 크롭 전사 실패: {format_exception_detail(art_err)}"
+                    )
+                    return None, u_acc
+
+        async def _run_standalone(
+            g_sc: GroundedStandaloneBox, sc_tiles: List[Image.Image]
+        ) -> Tuple[Optional[Stage2StandaloneText], Dict[str, int]]:
+            async with sem:
+                try:
+                    sc_prompt = STAGE2_CROP_STANDALONE_USER_PROMPT_TEMPLATE.format(
+                        standalone_id=g_sc.id,
+                        content_type=g_sc.content_type,
+                        title_hint=g_sc.title or "(제목 없음)",
+                    )
+                    sc_resp = await self._call_generate_async(
+                        client=client,
+                        images=sc_tiles,
+                        user_prompt=sc_prompt,
+                        system_instruction=s2_sys,
+                        response_schema=Stage2CropStandaloneResult,
+                        max_retries=max_retries,
+                        thinking_level_override="off",
+                        media_resolution_override="high",
+                        temperature=0.0,
+                        model_override=eff_s2_model,
+                        max_output_tokens=8192,
+                    )
+                    sc_res, u_sc = self._parse_schema_response(sc_resp, Stage2CropStandaloneResult)
+                    return Stage2StandaloneText(id=g_sc.id, title=sc_res.title, body_text=sc_res.body_text), u_sc
+                except Exception as sc_err:
+                    if is_permanent_api_error(sc_err):
+                        raise
+                    logger.warning(
+                        f"[CropStage2] 비동기 독립요소 '{g_sc.id}' 크롭 전사 실패: {format_exception_detail(sc_err)}"
+                    )
+                    return None, {}
+
+        async def _run_caption_batch(
+            cap_imgs: List[Image.Image], outline_json: str
+        ) -> Tuple[List[Stage2VisualCaption], Dict[str, int]]:
+            async with sem:
+                try:
+                    cap_prompt = STAGE2_CROP_CAPTIONS_USER_PROMPT_TEMPLATE.format(
+                        visuals_outline_json=outline_json
+                    )
+                    cap_resp = await self._call_generate_async(
+                        client=client,
+                        images=cap_imgs,
+                        user_prompt=cap_prompt,
+                        system_instruction=s2_sys,
+                        response_schema=Stage2CropCaptionsBatch,
+                        max_retries=max_retries,
+                        thinking_level_override="off",
+                        media_resolution_override="high",
+                        temperature=0.0,
+                        model_override=eff_s2_model,
+                        max_output_tokens=4096,
+                    )
+                    cap_res, u_cap = self._parse_schema_response(cap_resp, Stage2CropCaptionsBatch)
+                    return list(cap_res.visual_captions), u_cap
+                except Exception as cap_err:
+                    if is_permanent_api_error(cap_err):
+                        raise
+                    logger.warning(
+                        f"[CropStage2] 비동기 시각자산 캡션 배치 전사 실패: {format_exception_detail(cap_err)}"
+                    )
+                    return [], {}
+
+        art_res_list, sc_res_list, cap_res_list = await asyncio.gather(
+            asyncio.gather(*[_run_article(g_art, chs) for g_art, chs in article_jobs]),
+            asyncio.gather(*[_run_standalone(g_sc, tiles) for g_sc, tiles in standalone_jobs]),
+            asyncio.gather(*[_run_caption_batch(imgs, o_json) for imgs, o_json in caption_batches]),
+        )
+
+        total_usage: Dict[str, int] = {}
+        articles_out: List[Stage2ArticleText] = []
+        for art_obj, u in art_res_list:
+            total_usage = _sum_usage_dicts(total_usage, u)
+            if art_obj is not None:
+                articles_out.append(art_obj)
+
+        standalones_out: List[Stage2StandaloneText] = []
+        for sc_obj, u in sc_res_list:
+            total_usage = _sum_usage_dicts(total_usage, u)
+            if sc_obj is not None:
+                standalones_out.append(sc_obj)
+
+        captions_out: List[Stage2VisualCaption] = []
+        for caps, u in cap_res_list:
+            total_usage = _sum_usage_dicts(total_usage, u)
+            captions_out.extend(caps)
+
+        return (
+            Stage2PageTranscription(
+                issue_date=stage1_layout.issue_date,
+                page_num=stage1_layout.page_num,
+                issue_number=stage1_layout.issue_number,
+                masthead=stage1_layout.masthead,
+                articles=articles_out,
+                standalone_contents=standalones_out,
+                visual_captions=captions_out,
+                scan_quality_notes=stage1_layout.scan_quality_notes,
+            ),
+            total_usage,
+        )
 
     def _run_visual_grounding_sync(
         self,
@@ -2308,6 +3079,7 @@ class GeminiVisionEngine:
             system_instruction=sys_inst,
             response_schema=PageLayoutResult,
             max_retries=max_retries,
+            temperature=0.0,
             model_override=eff_model,
             max_output_tokens=32768,
         )
@@ -2361,6 +3133,7 @@ class GeminiVisionEngine:
             system_instruction=sys_inst,
             response_schema=PageLayoutResult,
             max_retries=max_retries,
+            temperature=0.0,
             model_override=eff_model,
             max_output_tokens=32768,
         )
@@ -2392,7 +3165,7 @@ class GeminiVisionEngine:
 
     def _analyze_page_two_stage_sync(
         self,
-        client: genai.Client,
+        client: Optional[genai.Client],
         image: Image.Image,
         system_instruction: Optional[str],
         max_retries: int,
@@ -2400,12 +3173,25 @@ class GeminiVisionEngine:
         s1_model: Optional[str] = None,
         s2_model: Optional[str] = None,
         skip_stage2: bool = False,
+        raw_image: Optional[Image.Image] = None,
     ) -> PageLayoutResult:
         eff_s1_model = s1_model or self.model_name
         eff_s2_model = s2_model or self.stage2_model or self.model_name
+        eff_raw = raw_image if raw_image is not None else image
         layout_img, vis_img = self._prepare_stage1_images(image)
         prior_usage: Dict[str, int] = {}
         usage_by_model: Dict[str, Dict[str, int]] = {}
+
+        s1_thinking = self.thinking_level if self.thinking_level in {"low", "medium", "high", "xhigh"} else "low"
+        s1_media_res = (
+            "ultra_high"
+            if (
+                max(eff_raw.size) >= 3000
+                and self.media_resolution in {"high", "ultra_high"}
+                and "gemini-4-" in eff_s1_model.lower()
+            )
+            else "high"
+        )
 
         try:
             s1_layout_resp = self._call_generate_sync(
@@ -2415,11 +3201,11 @@ class GeminiVisionEngine:
                 system_instruction=STAGE1_LAYOUT_SYSTEM_INSTRUCTION,
                 response_schema=Stage1LayoutBoxes,
                 max_retries=max_retries,
-                thinking_level_override=None,
-                media_resolution_override="high",
+                thinking_level_override=s1_thinking,
+                media_resolution_override=s1_media_res,
                 temperature=0.0,
                 model_override=eff_s1_model,
-                max_output_tokens=16384,
+                max_output_tokens=32768,
             )
             stage1_layout, u1a = self._parse_schema_response(s1_layout_resp, Stage1LayoutBoxes)
             prior_usage = _sum_usage_dicts(prior_usage, u1a)
@@ -2472,6 +3258,42 @@ class GeminiVisionEngine:
                 prepared_visuals=prepared_visuals,
             )
 
+        partial_crop_text: Optional[Stage2PageTranscription] = None
+        use_crop_s2 = bool(
+            self.crop_stage2
+            and max(eff_raw.size) >= self.crop_stage2_min_dim
+            and any(a.segments for a in stage1_layout.articles)
+        )
+        if use_crop_s2:
+            try:
+                stage2_crop_text, u2_crop = self._run_stage2_crop_transcription_sync(
+                    client=client,
+                    raw_image=eff_raw,
+                    stage1_layout=stage1_layout,
+                    prepared_visuals=prepared_visuals,
+                    system_instruction=system_instruction,
+                    max_retries=max_retries,
+                    eff_s2_model=eff_s2_model,
+                )
+                prior_usage = _sum_usage_dicts(prior_usage, u2_crop)
+                usage_by_model = self._accumulate_model_usage(usage_by_model, eff_s2_model, u2_crop)
+                cov_err = self._validate_stage2_coverage(stage1_layout, stage2_crop_text)
+                if cov_err:
+                    partial_crop_text = stage2_crop_text
+                    raise ValueError(cov_err)
+                return self._finalize_two_stage_result(
+                    image, stage1_layout, stage1_visuals, stage2_crop_text, prior_usage,
+                    usage_by_model=usage_by_model,
+                    prepared_visuals=prepared_visuals,
+                    crop_stage2_applied=True,
+                )
+            except Exception as crop_err:
+                if is_permanent_api_error(crop_err):
+                    raise
+                logger.warning(
+                    f"[TwoStage] 크롭 Stage-2 실패 -> 전체 지면 Stage-2 폴백: {format_exception_detail(crop_err)}"
+                )
+
         s2_prompt = self._build_stage2_prompt(
             stage1_layout, hint_block, prepared_visuals=prepared_visuals
         )
@@ -2490,7 +3312,7 @@ class GeminiVisionEngine:
                 response_schema=Stage2PageTranscription,
                 max_retries=max_retries,
                 thinking_level_override=s2_thinking,
-                temperature=0.1,
+                temperature=0.0,
                 model_override=eff_s2_model,
             )
             stage2_text, u2 = self._parse_schema_response(s2_resp, Stage2PageTranscription)
@@ -2502,11 +3324,15 @@ class GeminiVisionEngine:
         except Exception as s2_err:
             if is_permanent_api_error(s2_err):
                 raise
-            logger.warning(f"[TwoStage] Stage-2 원문 전사 폴백 ({format_exception_detail(s2_err)})")
-            return self._analyze_page_single_pass_sync(
-                client, image, None, system_instruction, max_retries, hint_block,
-                prior_usage=prior_usage, prior_usage_by_model=usage_by_model,
-                model_override=eff_s2_model,
+            logger.warning(
+                f"[TwoStage] Stage-2 원문 전사 실패 -> Stage-1 레이아웃 좌표 보존 후 부분/빈 전사 반환 ({format_exception_detail(s2_err)})"
+            )
+            preserved_s2 = partial_crop_text if (partial_crop_text and partial_crop_text.articles) else Stage2PageTranscription()
+            return self._finalize_two_stage_result(
+                image, stage1_layout, stage1_visuals, preserved_s2, prior_usage,
+                usage_by_model=usage_by_model,
+                prepared_visuals=prepared_visuals,
+                crop_stage2_applied=bool(partial_crop_text and partial_crop_text.articles),
             )
 
         return self._finalize_two_stage_result(
@@ -2517,7 +3343,7 @@ class GeminiVisionEngine:
 
     async def _analyze_page_two_stage_async(
         self,
-        client: genai.Client,
+        client: Optional[genai.Client],
         image: Image.Image,
         system_instruction: Optional[str],
         max_retries: int,
@@ -2525,12 +3351,25 @@ class GeminiVisionEngine:
         s1_model: Optional[str] = None,
         s2_model: Optional[str] = None,
         skip_stage2: bool = False,
+        raw_image: Optional[Image.Image] = None,
     ) -> PageLayoutResult:
         eff_s1_model = s1_model or self.model_name
         eff_s2_model = s2_model or self.stage2_model or self.model_name
+        eff_raw = raw_image if raw_image is not None else image
         layout_img, vis_img = self._prepare_stage1_images(image)
         prior_usage: Dict[str, int] = {}
         usage_by_model: Dict[str, Dict[str, int]] = {}
+
+        s1_thinking = self.thinking_level if self.thinking_level in {"low", "medium", "high", "xhigh"} else "low"
+        s1_media_res = (
+            "ultra_high"
+            if (
+                max(eff_raw.size) >= 3000
+                and self.media_resolution in {"high", "ultra_high"}
+                and "gemini-4-" in eff_s1_model.lower()
+            )
+            else "high"
+        )
 
         try:
             resp_s1a = await self._call_generate_async(
@@ -2540,11 +3379,11 @@ class GeminiVisionEngine:
                 system_instruction=STAGE1_LAYOUT_SYSTEM_INSTRUCTION,
                 response_schema=Stage1LayoutBoxes,
                 max_retries=max_retries,
-                thinking_level_override=None,
-                media_resolution_override="high",
+                thinking_level_override=s1_thinking,
+                media_resolution_override=s1_media_res,
                 temperature=0.0,
                 model_override=eff_s1_model,
-                max_output_tokens=16384,
+                max_output_tokens=32768,
             )
             stage1_layout, u1a = self._parse_schema_response(resp_s1a, Stage1LayoutBoxes)
             prior_usage = _sum_usage_dicts(prior_usage, u1a)
@@ -2600,6 +3439,42 @@ class GeminiVisionEngine:
                 prepared_visuals=prepared_visuals,
             )
 
+        partial_crop_text: Optional[Stage2PageTranscription] = None
+        use_crop_s2 = bool(
+            self.crop_stage2
+            and max(eff_raw.size) >= self.crop_stage2_min_dim
+            and any(a.segments for a in stage1_layout.articles)
+        )
+        if use_crop_s2:
+            try:
+                stage2_crop_text, u2_crop = await self._run_stage2_crop_transcription_async(
+                    client=client,
+                    raw_image=eff_raw,
+                    stage1_layout=stage1_layout,
+                    prepared_visuals=prepared_visuals,
+                    system_instruction=system_instruction,
+                    max_retries=max_retries,
+                    eff_s2_model=eff_s2_model,
+                )
+                prior_usage = _sum_usage_dicts(prior_usage, u2_crop)
+                usage_by_model = self._accumulate_model_usage(usage_by_model, eff_s2_model, u2_crop)
+                cov_err = self._validate_stage2_coverage(stage1_layout, stage2_crop_text)
+                if cov_err:
+                    partial_crop_text = stage2_crop_text
+                    raise ValueError(cov_err)
+                return self._finalize_two_stage_result(
+                    image, stage1_layout, stage1_visuals, stage2_crop_text, prior_usage,
+                    usage_by_model=usage_by_model,
+                    prepared_visuals=prepared_visuals,
+                    crop_stage2_applied=True,
+                )
+            except Exception as crop_err:
+                if is_permanent_api_error(crop_err):
+                    raise
+                logger.warning(
+                    f"[TwoStage] 비동기 크롭 Stage-2 실패 -> 전체 지면 Stage-2 폴백: {format_exception_detail(crop_err)}"
+                )
+
         s2_prompt = self._build_stage2_prompt(
             stage1_layout, hint_block, prepared_visuals=prepared_visuals
         )
@@ -2618,7 +3493,7 @@ class GeminiVisionEngine:
                 response_schema=Stage2PageTranscription,
                 max_retries=max_retries,
                 thinking_level_override=s2_thinking,
-                temperature=0.1,
+                temperature=0.0,
                 model_override=eff_s2_model,
             )
             stage2_text, u2 = self._parse_schema_response(s2_resp, Stage2PageTranscription)
@@ -2630,11 +3505,15 @@ class GeminiVisionEngine:
         except Exception as s2_err:
             if is_permanent_api_error(s2_err):
                 raise
-            logger.warning(f"[TwoStage] 비동기 Stage-2 원문 전사 폴백 ({format_exception_detail(s2_err)})")
-            return await self._analyze_page_single_pass_async(
-                client, image, None, system_instruction, max_retries, hint_block,
-                prior_usage=prior_usage, prior_usage_by_model=usage_by_model,
-                model_override=eff_s2_model,
+            logger.warning(
+                f"[TwoStage] 비동기 Stage-2 원문 전사 실패 -> Stage-1 레이아웃 좌표 보존 후 부분/빈 전사 반환 ({format_exception_detail(s2_err)})"
+            )
+            preserved_s2 = partial_crop_text if (partial_crop_text and partial_crop_text.articles) else Stage2PageTranscription()
+            return self._finalize_two_stage_result(
+                image, stage1_layout, stage1_visuals, preserved_s2, prior_usage,
+                usage_by_model=usage_by_model,
+                prepared_visuals=prepared_visuals,
+                crop_stage2_applied=bool(partial_crop_text and partial_crop_text.articles),
             )
 
         return self._finalize_two_stage_result(
@@ -2668,7 +3547,8 @@ class GeminiVisionEngine:
             issue_date=(page_hints or {}).get("issue_date"),
         )
         client = self._ensure_client_for_models(s1_model, s2_model, self.visual_grounding_model)
-        image = self._load_image(image_input)
+        raw_image = self._ensure_rgb_image(image_input)
+        image = self._downscale_for_page_vlm(raw_image)
         base_hint_block = _build_hint_block(page_hints=page_hints, digital_text_hint=digital_text_hint)
 
         if (self.two_stage_grounding or skip_stage2) and custom_prompt is None:
@@ -2681,6 +3561,7 @@ class GeminiVisionEngine:
                 s1_model=s1_model,
                 s2_model=s2_model,
                 skip_stage2=skip_stage2,
+                raw_image=raw_image,
             )
 
         return self._analyze_page_single_pass_sync(
@@ -2723,7 +3604,8 @@ class GeminiVisionEngine:
             issue_date=(page_hints or {}).get("issue_date"),
         )
         client = self._ensure_client_for_models(s1_model, s2_model, self.visual_grounding_model)
-        image = await asyncio.to_thread(self._load_image, image_input)
+        raw_image = await asyncio.to_thread(self._ensure_rgb_image, image_input)
+        image = await asyncio.to_thread(self._downscale_for_page_vlm, raw_image)
         base_hint_block = _build_hint_block(page_hints=page_hints, digital_text_hint=digital_text_hint)
 
         if (self.two_stage_grounding or skip_stage2) and custom_prompt is None:
@@ -2736,6 +3618,7 @@ class GeminiVisionEngine:
                 s1_model=s1_model,
                 s2_model=s2_model,
                 skip_stage2=skip_stage2,
+                raw_image=raw_image,
             )
 
         return await self._analyze_page_single_pass_async(
@@ -2751,11 +3634,13 @@ class GeminiVisionEngine:
     def _apply_reocr_guardrail(
         self,
         article: Article,
-        reocr_res: ArticleReOCRResult,
+        reocr_res: Union[ArticleReOCRResult, Stage2CropArticleResult],
+        fresh_mode: bool = False,
     ) -> Tuple[Article, bool]:
         """
         재독해 결과를 1차 기사에 반영하기 전 안전 가드레일을 적용합니다.
         본문이 비어 있거나, 기존 본문 대비 과도 축소(크롭 여백 잘림)가 감지되면 1차 원문을 보존합니다.
+        (fresh_mode=True 인 환각/밀도이상 재추출 시에는 초안 길이 대비 축소 거부를 비활성화)
         """
         new_body = (reocr_res.body_text or "").strip()
         orig_body = (article.body_text or "").strip()
@@ -2763,16 +3648,17 @@ class GeminiVisionEngine:
         if not new_body:
             return article, False
 
-        has_corruption = (
-            bool(re.search(r"(.{8,40}?)\1{2,}", orig_body))
-            or any(m in orig_body for m in ("[판독불가]", "□", "■", "\ufffd"))
-        )
-        min_keep_ratio = 0.50 if (len(orig_body) < 120 or has_corruption) else 0.72
-        if len(orig_body) >= 80 and len(new_body) < int(len(orig_body) * min_keep_ratio):
-            logger.warning(
-                f"[PrecisionReOCR] 기사 '{article.id}' 재독해 본문 급감({len(orig_body)} -> {len(new_body)}자, 기준 {min_keep_ratio:.0%}) 감지 — 1차 원문 유지"
+        if not fresh_mode:
+            has_corruption = (
+                bool(re.search(r"(.{8,40}?)\1{2,}", orig_body))
+                or any(m in orig_body for m in ("[판독불가]", "□", "■", "\ufffd"))
             )
-            return article, False
+            min_keep_ratio = 0.50 if (len(orig_body) < 120 or has_corruption) else 0.72
+            if len(orig_body) >= 80 and len(new_body) < int(len(orig_body) * min_keep_ratio):
+                logger.warning(
+                    f"[PrecisionReOCR] 기사 '{article.id}' 재독해 본문 급감({len(orig_body)} -> {len(new_body)}자, 기준 {min_keep_ratio:.0%}) 감지 — 1차 원문 유지"
+                )
+                return article, False
 
         updated = article.model_copy(
             update={
@@ -2795,9 +3681,17 @@ class GeminiVisionEngine:
         return res, usage
 
     @staticmethod
-    def _should_use_reocr_patch(article: Article) -> bool:
+    def _should_use_reocr_patch(article: Article, reason: str = "") -> bool:
+        if any(kw in (reason or "") for kw in ("밀도", "환각", "반복 루프", "잘림", "과소", "누락")):
+            return False
         body = (article.body_text or "").strip()
         return len(body) >= 300 and body.count("[판독불가]") <= 5
+
+    @staticmethod
+    def _needs_fresh_reocr(article: Article, reason: str = "") -> bool:
+        if not (article.body_text or "").strip():
+            return True
+        return any(kw in (reason or "") for kw in ("밀도", "환각", "반복 루프"))
 
     @staticmethod
     def _apply_reocr_patch_result(
@@ -2820,6 +3714,73 @@ class GeminiVisionEngine:
             }
         )
 
+    def _prepare_reocr_request(
+        self,
+        rgb_img: Image.Image,
+        article: Article,
+        page_context: str,
+        reason: str,
+    ) -> Tuple[List[Image.Image], bool, bool, str, str, str, Any, int, str]:
+        pad = 0.04 if ("잘림" in reason or "과소" in reason) else 0.028
+        use_patch = self._should_use_reocr_patch(article, reason=reason)
+        fresh_mode = (not use_patch) and self._needs_fresh_reocr(article, reason=reason)
+        area_ratio = _calc_segments_area_ratio(article)
+        seg_boxes = [
+            s.box
+            for s in sorted(article.layout_segments or [], key=lambda x: x.seq)
+            if s.box
+        ]
+        if fresh_mode or area_ratio >= 0.15 or len(seg_boxes) > 2:
+            crops = crop_article_for_verbatim_ocr(
+                rgb_img,
+                seg_boxes,
+                text_direction=article.text_direction,
+                padding_ratio=pad,
+            )
+        else:
+            crops = crop_article_segments(
+                rgb_img, article, padding_ratio=pad, max_dimension=2048, merge_vertical=True
+            )
+
+        crop_res = "ultra_high" if self.media_resolution == "ultra_high" else "high"
+        reocr_thinking = "off" if self.thinking_level == "off" else "low"
+
+        if use_patch:
+            prompt = ARTICLE_REOCR_PATCH_USER_PROMPT_TEMPLATE.format(
+                article_id=article.id,
+                page_context=page_context or "미상",
+                text_direction=article.text_direction,
+                reocr_reason=reason or "정밀 판독",
+                draft_headline=article.headline,
+                draft_subtitle=article.subtitle or "(없음)",
+                draft_byline=article.byline or "(미상)",
+                draft_body=article.body_text or "(비어 있음)",
+            )
+            return crops, True, False, prompt, crop_res, reocr_thinking, ArticleReOCRPatchResult, 4096, ARTICLE_REOCR_SYSTEM_INSTRUCTION
+
+        if fresh_mode:
+            prompt = ARTICLE_REOCR_FRESH_USER_PROMPT_TEMPLATE.format(
+                article_id=article.id,
+                page_context=page_context or "미상",
+                text_direction=article.text_direction,
+                reocr_reason=reason or "환각/누락 의심 재추출",
+                draft_headline=article.headline,
+            )
+            return crops, False, True, prompt, crop_res, reocr_thinking, ArticleReOCRResult, 16384, STAGE2_CROP_SYSTEM_INSTRUCTION
+
+        prompt = ARTICLE_REOCR_USER_PROMPT_TEMPLATE.format(
+            article_id=article.id,
+            page_context=page_context or "미상",
+            text_direction=article.text_direction,
+            reocr_reason=reason or "정밀 판독",
+            draft_headline=article.headline,
+            draft_subtitle=article.subtitle or "(없음)",
+            draft_byline=article.byline or "(미상)",
+            draft_body=article.body_text or "(비어 있음)",
+        )
+        reocr_max_tok = max(4096, min(16384, len(article.body_text or "") * 3 + 1024))
+        return crops, False, False, prompt, crop_res, reocr_thinking, ArticleReOCRResult, reocr_max_tok, ARTICLE_REOCR_SYSTEM_INSTRUCTION
+
     def reocr_article_crop(
         self,
         image_input: Union[Image.Image, Path, str],
@@ -2832,39 +3793,78 @@ class GeminiVisionEngine:
             return article, {}
 
         rgb_img = self._ensure_rgb_image(image_input)
-        pad = 0.04 if ("잘림" in reason or "과소" in reason) else 0.028
-        crops = crop_article_segments(
-            rgb_img, article, padding_ratio=pad, max_dimension=2048, merge_vertical=True
+        crops, use_patch, fresh_mode, prompt, crop_res, reocr_thinking, reocr_schema, reocr_max_tok, sys_inst = (
+            self._prepare_reocr_request(rgb_img, article, page_context, reason)
         )
         if not crops:
             return article, {}
 
         client = self._ensure_client_for_models(self.reocr_model)
-        use_patch = self._should_use_reocr_patch(article)
-        tpl = ARTICLE_REOCR_PATCH_USER_PROMPT_TEMPLATE if use_patch else ARTICLE_REOCR_USER_PROMPT_TEMPLATE
-        prompt = tpl.format(
-            article_id=article.id,
-            page_context=page_context or "미상",
-            text_direction=article.text_direction,
-            reocr_reason=reason or "정밀 판독",
-            draft_headline=article.headline,
-            draft_subtitle=article.subtitle or "(없음)",
-            draft_byline=article.byline or "(미상)",
-            draft_body=article.body_text or "(비어 있음)",
-        )
-        crop_res = "ultra_high" if self.media_resolution == "ultra_high" else "high"
-        reocr_thinking = "off" if self.thinking_level == "off" else "low"
-        reocr_schema = ArticleReOCRPatchResult if use_patch else ArticleReOCRResult
-        reocr_max_tok = 4096 if use_patch else max(4096, min(16384, len(article.body_text or "") * 3 + 1024))
+        if not use_patch and len(crops) > 4:
+            # 5장 이상 대형 타일은 3장씩 청크 분할 전사하여 하단 누락 방지
+            g_art = GroundedArticleBox(
+                id=article.id,
+                headline=article.headline,
+                text_direction=article.text_direction,
+            )
+            chunks = [crops[i : i + self.MAX_TILES_PER_STAGE2_CALL] for i in range(0, len(crops), self.MAX_TILES_PER_STAGE2_CALL)]
+            p0 = self._build_crop_chunk_prompt(g_art, 0, len(chunks), len(chunks[0]), page_context)
+            r0 = self._call_generate_sync(
+                client=client,
+                images=chunks[0],
+                user_prompt=p0,
+                system_instruction=STAGE2_CROP_SYSTEM_INSTRUCTION,
+                response_schema=Stage2CropArticleResult,
+                max_retries=2,
+                thinking_level_override=reocr_thinking,
+                media_resolution_override=crop_res,
+                temperature=0.0,
+                model_override=self.reocr_model,
+                max_output_tokens=16384,
+            )
+            first_res, total_u = self._parse_schema_response(r0, Stage2CropArticleResult)
+            ch_results: List[Stage2CropChunkResult] = []
+            prev_tail = (first_res.body_text or "")[-200:]
+            for c_idx, ch_tiles in enumerate(chunks[1:], start=1):
+                pc = self._build_crop_chunk_prompt(g_art, c_idx, len(chunks), len(ch_tiles), page_context, prev_tail=prev_tail)
+                rc = self._call_generate_sync(
+                    client=client,
+                    images=ch_tiles,
+                    user_prompt=pc,
+                    system_instruction=STAGE2_CROP_SYSTEM_INSTRUCTION,
+                    response_schema=Stage2CropChunkResult,
+                    max_retries=2,
+                    thinking_level_override=reocr_thinking,
+                    media_resolution_override=crop_res,
+                    temperature=0.0,
+                    model_override=self.reocr_model,
+                    max_output_tokens=16384,
+                )
+                ch_res, uc = self._parse_schema_response(rc, Stage2CropChunkResult)
+                total_u = _sum_usage_dicts(total_u, uc)
+                ch_results.append(ch_res)
+                if ch_res.body_text:
+                    prev_tail = ch_res.body_text[-200:]
+            stitched = self._assemble_crop_article_text(g_art, first_res, ch_results)
+            merged_reocr = ArticleReOCRResult(
+                headline=stitched.headline,
+                subtitle=stitched.subtitle,
+                byline=stitched.byline,
+                body_text=stitched.body_text,
+            )
+            updated_art, _ = self._apply_reocr_guardrail(article, merged_reocr, fresh_mode=fresh_mode)
+            return updated_art, total_u
+
         response = self._call_generate_sync(
             client=client,
-            images=crops,
+            images=crops[:4],
             user_prompt=prompt,
-            system_instruction=ARTICLE_REOCR_SYSTEM_INSTRUCTION,
+            system_instruction=sys_inst,
             response_schema=reocr_schema,
             max_retries=2,
             thinking_level_override=reocr_thinking,
             media_resolution_override=crop_res,
+            temperature=0.0,
             model_override=self.reocr_model,
             max_output_tokens=reocr_max_tok,
         )
@@ -2872,7 +3872,7 @@ class GeminiVisionEngine:
             patch_res, usage = self._parse_schema_response(response, ArticleReOCRPatchResult)
             return self._apply_reocr_patch_result(article, patch_res), usage
         reocr_res, usage = self._parse_reocr_response(response)
-        updated_art, _ = self._apply_reocr_guardrail(article, reocr_res)
+        updated_art, _ = self._apply_reocr_guardrail(article, reocr_res, fresh_mode=fresh_mode)
         return updated_art, usage
 
     async def reocr_article_crop_async(
@@ -2887,39 +3887,77 @@ class GeminiVisionEngine:
             return article, {}
 
         rgb_img = self._ensure_rgb_image(image_input)
-        pad = 0.04 if ("잘림" in reason or "과소" in reason) else 0.028
-        crops = crop_article_segments(
-            rgb_img, article, padding_ratio=pad, max_dimension=2048, merge_vertical=True
+        crops, use_patch, fresh_mode, prompt, crop_res, reocr_thinking, reocr_schema, reocr_max_tok, sys_inst = (
+            self._prepare_reocr_request(rgb_img, article, page_context, reason)
         )
         if not crops:
             return article, {}
 
         client = self._ensure_client_for_models(self.reocr_model)
-        use_patch = self._should_use_reocr_patch(article)
-        tpl = ARTICLE_REOCR_PATCH_USER_PROMPT_TEMPLATE if use_patch else ARTICLE_REOCR_USER_PROMPT_TEMPLATE
-        prompt = tpl.format(
-            article_id=article.id,
-            page_context=page_context or "미상",
-            text_direction=article.text_direction,
-            reocr_reason=reason or "정밀 판독",
-            draft_headline=article.headline,
-            draft_subtitle=article.subtitle or "(없음)",
-            draft_byline=article.byline or "(미상)",
-            draft_body=article.body_text or "(비어 있음)",
-        )
-        crop_res = "ultra_high" if self.media_resolution == "ultra_high" else "high"
-        reocr_thinking = "off" if self.thinking_level == "off" else "low"
-        reocr_schema = ArticleReOCRPatchResult if use_patch else ArticleReOCRResult
-        reocr_max_tok = 4096 if use_patch else max(4096, min(16384, len(article.body_text or "") * 3 + 1024))
+        if not use_patch and len(crops) > 4:
+            g_art = GroundedArticleBox(
+                id=article.id,
+                headline=article.headline,
+                text_direction=article.text_direction,
+            )
+            chunks = [crops[i : i + self.MAX_TILES_PER_STAGE2_CALL] for i in range(0, len(crops), self.MAX_TILES_PER_STAGE2_CALL)]
+            p0 = self._build_crop_chunk_prompt(g_art, 0, len(chunks), len(chunks[0]), page_context)
+            r0 = await self._call_generate_async(
+                client=client,
+                images=chunks[0],
+                user_prompt=p0,
+                system_instruction=STAGE2_CROP_SYSTEM_INSTRUCTION,
+                response_schema=Stage2CropArticleResult,
+                max_retries=2,
+                thinking_level_override=reocr_thinking,
+                media_resolution_override=crop_res,
+                temperature=0.0,
+                model_override=self.reocr_model,
+                max_output_tokens=16384,
+            )
+            first_res, total_u = self._parse_schema_response(r0, Stage2CropArticleResult)
+            ch_results: List[Stage2CropChunkResult] = []
+            prev_tail = (first_res.body_text or "")[-200:]
+            for c_idx, ch_tiles in enumerate(chunks[1:], start=1):
+                pc = self._build_crop_chunk_prompt(g_art, c_idx, len(chunks), len(ch_tiles), page_context, prev_tail=prev_tail)
+                rc = await self._call_generate_async(
+                    client=client,
+                    images=ch_tiles,
+                    user_prompt=pc,
+                    system_instruction=STAGE2_CROP_SYSTEM_INSTRUCTION,
+                    response_schema=Stage2CropChunkResult,
+                    max_retries=2,
+                    thinking_level_override=reocr_thinking,
+                    media_resolution_override=crop_res,
+                    temperature=0.0,
+                    model_override=self.reocr_model,
+                    max_output_tokens=16384,
+                )
+                ch_res, uc = self._parse_schema_response(rc, Stage2CropChunkResult)
+                total_u = _sum_usage_dicts(total_u, uc)
+                ch_results.append(ch_res)
+                if ch_res.body_text:
+                    prev_tail = ch_res.body_text[-200:]
+            stitched = self._assemble_crop_article_text(g_art, first_res, ch_results)
+            merged_reocr = ArticleReOCRResult(
+                headline=stitched.headline,
+                subtitle=stitched.subtitle,
+                byline=stitched.byline,
+                body_text=stitched.body_text,
+            )
+            updated_art, _ = self._apply_reocr_guardrail(article, merged_reocr, fresh_mode=fresh_mode)
+            return updated_art, total_u
+
         response = await self._call_generate_async(
             client=client,
-            images=crops,
+            images=crops[:4],
             user_prompt=prompt,
-            system_instruction=ARTICLE_REOCR_SYSTEM_INSTRUCTION,
+            system_instruction=sys_inst,
             response_schema=reocr_schema,
             max_retries=2,
             thinking_level_override=reocr_thinking,
             media_resolution_override=crop_res,
+            temperature=0.0,
             model_override=self.reocr_model,
             max_output_tokens=reocr_max_tok,
         )
@@ -2927,7 +3965,7 @@ class GeminiVisionEngine:
             patch_res, usage = self._parse_schema_response(response, ArticleReOCRPatchResult)
             return self._apply_reocr_patch_result(article, patch_res), usage
         reocr_res, usage = self._parse_reocr_response(response)
-        updated_art, _ = self._apply_reocr_guardrail(article, reocr_res)
+        updated_art, _ = self._apply_reocr_guardrail(article, reocr_res, fresh_mode=fresh_mode)
         return updated_art, usage
 
     def refine_page_articles(

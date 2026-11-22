@@ -76,6 +76,8 @@ docs/_build/
 .pybuilder/
 target/
 
+.agents/
+
 # Jupyter Notebook
 .ipynb_checkpoints
 

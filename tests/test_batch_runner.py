@@ -492,3 +492,44 @@ async def test_exaone_page_gate_prevents_queue_wait_from_consuming_page_timeout_
     assert (out_dir / "1979-05-28_p01" / "page_meta.json").exists()
     assert (out_dir / "1979-07-24_p01" / "page_meta.json").exists()
     assert not (out_dir / "1979년_7월_24일_p01").exists()
+
+
+def test_vlm_cache_key_sensitive_to_thinking_resolution_and_crop_stage2(tmp_path: Path):
+    from gp_newspaper_ocr.orchestrator.db import TaskRecord
+
+    db = CheckpointDatabase(tmp_path / "state.sqlite")
+    task = TaskRecord(
+        task_id="1980.04.14(4호)_2면",
+        file_path=str(tmp_path / "2면.jpg"),
+        issue_date="1980-04-14",
+        page_num=2,
+        status="pending",
+        retry_count=0,
+        error_message=None,
+        created_at="2026-11-21T00:00:00+09:00",
+        updated_at="2026-11-21T00:00:00+09:00",
+        output_dir=None,
+        review_notes=None,
+        file_hash="abc123def456",
+    )
+
+    def _cache_for(**engine_kwargs):
+        eng = GeminiVisionEngine(
+            api_key="real-key",
+            model_name="gemini-4-hydrogen",
+            mock_mode=False,
+            **engine_kwargs,
+        )
+        eng.mock_mode = False
+        orch = BatchOrchestrator(db=db, engine=eng, output_dir=tmp_path)
+        return orch._vlm_cache_file(task, skip_stage2=False)
+
+    base = _cache_for(thinking_level="medium", media_resolution="high", stage2_model="gemini-3.8-flash", crop_stage2=True)
+    diff_think = _cache_for(thinking_level="low", media_resolution="high", stage2_model="gemini-3.8-flash", crop_stage2=True)
+    diff_res = _cache_for(thinking_level="medium", media_resolution="ultra_high", stage2_model="gemini-3.8-flash", crop_stage2=True)
+    diff_s2 = _cache_for(thinking_level="medium", media_resolution="high", stage2_model="gemini-4-hydrogen", crop_stage2=True)
+    diff_crop = _cache_for(thinking_level="medium", media_resolution="high", stage2_model="gemini-3.8-flash", crop_stage2=False)
+
+    paths = [base, diff_think, diff_res, diff_s2, diff_crop]
+    assert all(p is not None for p in paths)
+    assert len({str(p) for p in paths}) == 5

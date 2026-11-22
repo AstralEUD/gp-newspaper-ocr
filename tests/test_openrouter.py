@@ -156,6 +156,12 @@ def test_openrouter_sync_400_fallback_and_429_retry(monkeypatch):
 
 @pytest.mark.anyio
 async def test_gemini_vision_engine_openrouter_two_stage_without_gemini_key(monkeypatch):
+    from gp_newspaper_ocr.config import settings
+
+    monkeypatch.setattr(settings, "pipeline_version", "v1")
+    monkeypatch.setattr(settings, "stage2_model", "gemini-3.8-flash")
+    monkeypatch.setattr(settings, "reocr_model", "gemini-3.8-flash")
+    monkeypatch.setattr(settings, "visual_grounding_model", "gemini-3.8-flash")
     engine = GeminiVisionEngine(
         api_key="",
         model_name="openrouter/google/gemini-4-hydrogen",
@@ -370,6 +376,11 @@ def test_ui_ai_settings_tab_renders_and_switches_presets(tmp_path, monkeypatch):
     saved_settings = settings.model_copy(deep=True)
     app_path = Path(__file__).resolve().parent.parent / "src" / "gp_newspaper_ocr" / "ui" / "app.py"
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(settings, "pipeline_version", "v1")
+    monkeypatch.setattr(settings, "default_model", "gemini-4-hydrogen")
+    monkeypatch.setattr(settings, "stage2_model", "gemini-3.8-flash")
+    monkeypatch.setattr(settings, "reocr_model", "gemini-3.8-flash")
+    monkeypatch.setattr(settings, "visual_grounding_model", "gemini-3.8-flash")
     monkeypatch.setattr(settings, "dataset_input_dir", tmp_path / "input")
     monkeypatch.setattr(settings, "dataset_output_dir", tmp_path / "output")
     monkeypatch.setattr(settings, "checkpoint_db_path", tmp_path / "output" / "state.sqlite")

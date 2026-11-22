@@ -164,6 +164,8 @@ class TaskRecord(BaseModel):
     created_at: str
     updated_at: str
     output_dir: Optional[str] = None
+    v2_phase: str = "pending"
+    v2_staging_dir: Optional[str] = None
 
 
 import zoneinfo
@@ -228,10 +230,29 @@ class CheckpointDatabase:
                 conn.execute("ALTER TABLE page_tasks ADD COLUMN review_notes TEXT")
             if "file_hash" not in cols:
                 conn.execute("ALTER TABLE page_tasks ADD COLUMN file_hash TEXT")
+            if "v2_phase" not in cols:
+                conn.execute(
+                    "ALTER TABLE page_tasks ADD COLUMN v2_phase TEXT NOT NULL DEFAULT 'pending'"
+                )
+            if "v2_staging_dir" not in cols:
+                conn.execute("ALTER TABLE page_tasks ADD COLUMN v2_staging_dir TEXT")
 
             # 대용량 배치 중복 제거 및 조회 가속 인덱스
             conn.execute("CREATE INDEX IF NOT EXISTS idx_file_hash ON page_tasks(file_hash)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_issue_date_page ON page_tasks(issue_date, page_num)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_v2_phase ON page_tasks(v2_phase)")
+
+            # 기존 v1에서 실제 산출물까지 완료된 지면은 v2_phase='completed'로 정합성 보정
+            conn.execute(
+                """
+                UPDATE page_tasks
+                SET v2_phase = 'completed'
+                WHERE status = 'completed'
+                  AND coalesce(v2_phase, 'pending') = 'pending'
+                  AND output_dir IS NOT NULL
+                  AND output_dir != ''
+                """
+            )
 
             # API 사용량(토큰) 기록 테이블
             conn.execute("""
@@ -824,6 +845,155 @@ class CheckpointDatabase:
 
         return {"deleted_count": deleted_count}
 
+    # ------------------------------------------------------------------
+    # v2 순차 배치 단계 관리
+    # ------------------------------------------------------------------
+    def get_tasks_for_v2_phase(
+        self,
+        target_phase: str,
+        limit: Optional[int] = None,
+    ) -> List[TaskRecord]:
+        """v2 파이프라인의 특정 단계('1a', '1b', '2a', '2b', '3') 실행 대상 작업을 조회합니다."""
+        phase_key = str(target_phase).strip().lower()
+        phase_map = {
+            "1a": "pending",
+            "1b": "stage1a_done",
+            "2a": "stage1b_done",
+            "2b": "stage2a_done",
+            "3": "stage2b_done",
+        }
+        if phase_key not in phase_map:
+            raise ValueError(f"Unsupported v2 target_phase: {target_phase!r}")
+
+        required_v2_phase = phase_map[phase_key]
+        query = (
+            "SELECT * FROM page_tasks "
+            "WHERE coalesce(v2_phase, 'pending') = ? "
+            "AND status NOT IN ('completed', 'needs_review', 'failed', 'processing') "
+            "ORDER BY created_at ASC"
+        )
+
+        params: Tuple[Any, ...] = (required_v2_phase,)
+        if limit is not None:
+            query += " LIMIT ?"
+            params = (required_v2_phase, max(0, int(limit)))
+
+        with self._connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [TaskRecord(**dict(r)) for r in rows]
+
+    def set_v2_phase_status(
+        self,
+        task_id: str,
+        v2_phase: str,
+        staging_dir: Optional[str] = None,
+    ) -> None:
+        """지정 작업의 v2 단계 상태(v2_phase) 및 스테이징 디렉토리 경로를 갱신합니다."""
+        now = _now()
+        with self._connection() as conn:
+            conn.execute(
+                """
+                UPDATE page_tasks
+                SET v2_phase = ?,
+                    v2_staging_dir = coalesce(?, v2_staging_dir),
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (v2_phase, staging_dir, now, task_id),
+            )
+            conn.commit()
+
+    def get_v2_phase_stats(self) -> Dict[str, int]:
+        """v2 단계별(v2_phase) 작업 건수 통계를 반환합니다."""
+        stats: Dict[str, int] = {
+            "pending": 0,
+            "stage1a_done": 0,
+            "stage1b_done": 0,
+            "stage2a_done": 0,
+            "stage2b_done": 0,
+            "completed": 0,
+        }
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT coalesce(v2_phase, 'pending') AS v2_phase, COUNT(*) AS count "
+                "FROM page_tasks GROUP BY coalesce(v2_phase, 'pending')"
+            ).fetchall()
+            for r in rows:
+                stats[str(r["v2_phase"])] = int(r["count"])
+        return stats
+
+    def reset_v2_phase(
+        self,
+        from_phase: Optional[str] = None,
+        to_phase: str = "pending",
+        task_ids: Optional[List[str]] = None,
+    ) -> int:
+        """지정된 v2 단계 또는 task_id 목록의 v2_phase를 목표 단계로 재설정합니다."""
+        valid_phases = {
+            "pending",
+            "stage1a_done",
+            "stage1b_done",
+            "stage2a_done",
+            "stage2b_done",
+            "completed",
+        }
+        norm_to = str(to_phase).strip() if to_phase is not None else ""
+        if norm_to not in valid_phases:
+            raise ValueError(
+                f"Unsupported v2 to_phase: {to_phase!r}. Must be one of {sorted(valid_phases)}"
+            )
+
+        clean_ids = [str(tid).strip() for tid in (task_ids or []) if str(tid).strip()]
+        if task_ids is not None and not clean_ids:
+            return 0
+
+        where_clauses: List[str] = []
+        where_params: List[Any] = []
+        if clean_ids:
+            placeholders = ",".join("?" for _ in clean_ids)
+            where_clauses.append(f"task_id IN ({placeholders})")
+            where_params.extend(clean_ids)
+        if from_phase is not None:
+            norm_from = str(from_phase).strip()
+            if norm_from and norm_from.lower() != "all":
+                where_clauses.append("coalesce(v2_phase, 'pending') = ?")
+                where_params.append(norm_from)
+
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        now = _now()
+
+        with self._connection() as conn:
+            if norm_to != "completed":
+                cursor = conn.execute(
+                    f"""
+                    UPDATE page_tasks
+                    SET v2_phase = ?,
+                        status = CASE
+                            WHEN status IN ('completed', 'needs_review', 'failed', 'processing') THEN 'pending'
+                            ELSE status
+                        END,
+                        error_message = CASE
+                            WHEN status IN ('completed', 'needs_review', 'failed', 'processing') THEN NULL
+                            ELSE error_message
+                        END,
+                        updated_at = ?
+                    {where_sql}
+                    """,
+                    (norm_to, now, *where_params),
+                )
+            else:
+                cursor = conn.execute(
+                    f"""
+                    UPDATE page_tasks
+                    SET v2_phase = ?,
+                        updated_at = ?
+                    {where_sql}
+                    """,
+                    (norm_to, now, *where_params),
+                )
+            conn.commit()
+            return int(cursor.rowcount)
+
 
     # ------------------------------------------------------------------
     # API 사용량
@@ -911,7 +1081,13 @@ class CheckpointDatabase:
                 p_tok = int(m_stats.get("prompt_tokens") or 0)
                 o_tok = int(m_stats.get("output_tokens") or 0)
                 t_tok = int(m_stats.get("total_tokens") or (p_tok + o_tok))
-                if "exaone" in low or "mock" in low or low.startswith("ollama/") or low.endswith(":free"):
+                if (
+                    "exaone" in low
+                    or "mock" in low
+                    or low.startswith("ollama/")
+                    or low.endswith(":free")
+                    or low.startswith(("qwen/", "paddlepaddle/", "lgai-exaone/", "naver-hyperclovax/"))
+                ):
                     free_tokens += t_tok
                 else:
                     paid_prompt += p_tok

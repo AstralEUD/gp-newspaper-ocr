@@ -19,6 +19,8 @@ dependencies = [
     "pypdfium2>=4.0.0",
     "hanja>=0.15.0",
     "tzdata>=2024.1",
+    "starlette>=0.36.0",
+    "uvicorn>=0.27.0",
 ]
 
 [project.optional-dependencies]

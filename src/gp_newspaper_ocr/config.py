@@ -102,6 +102,11 @@ REOCR_MODES = ["adaptive", "defect_only", "all", "off"]
 EXAONE_REASONING_EFFORTS = ["low", "high", "max"]
 SERVICE_TIER_OPTIONS = ["flex", "standard", "priority"]
 
+V2_PROFILES = ["v2-100k", "v2-50k", "v2-commercial", "v2-24g"]
+V2_PROVIDERS = ["runpod", "vastai", "thunder", "local"]
+V2_EXECUTION_MODES = ["on_pod", "remote_tunnel"]
+V2_PHASE_CHOICES = ["all", "1a", "1b", "2a", "2b", "3"]
+
 
 def is_openrouter_model(model_name: Optional[str]) -> bool:
     """OpenRouter 통합 API를 사용하는 모델인지 판별합니다 ('openrouter/' 접두사 또는 'vendor/model' 형식)."""
@@ -247,6 +252,9 @@ class Settings(BaseModel):
     enable_two_stage_grounding: bool = Field(
         default_factory=lambda: os.getenv("ENABLE_TWO_STAGE_GROUNDING", "true").lower() in {"1", "true", "yes"}
     )
+    enable_crop_stage2: bool = Field(
+        default_factory=lambda: os.getenv("ENABLE_CROP_STAGE2", "true").lower() in {"1", "true", "yes"}
+    )
     # 2차 AI 교열 지면당 최대 대기 시간(초) 및 EXAONE 단일 요청 읽기 타임아웃(초)
     verifier_page_timeout_sec: float = Field(
         default_factory=lambda: float(os.getenv("VERIFIER_PAGE_TIMEOUT_SEC", "360"))
@@ -298,6 +306,58 @@ class Settings(BaseModel):
     )
     max_tokens_per_page: int = Field(
         default_factory=lambda: int(os.getenv("MAX_TOKENS_PER_PAGE", "80000"))
+    )
+    # v2 원격 GPU 클러스터(2x H100) 순차 배치 파이프라인 설정 (기본값 v1 유지)
+    pipeline_version: str = Field(
+        default_factory=lambda: os.getenv("PIPELINE_VERSION", "v1")
+    )
+    v2_profile: str = Field(
+        default_factory=lambda: os.getenv("V2_PROFILE", "v2-100k")
+    )
+    v2_provider: str = Field(
+        default_factory=lambda: os.getenv("V2_PROVIDER", "runpod")
+    )
+    v2_execution_mode: str = Field(
+        default_factory=lambda: os.getenv("V2_EXECUTION_MODE", "on_pod")
+    )
+    v2_vllm_endpoints: str = Field(
+        default_factory=lambda: os.getenv(
+            "V2_VLLM_ENDPOINTS",
+            "http://127.0.0.1:8000/v1,http://127.0.0.1:8001/v1",
+        )
+    )
+    v2_staging_dir: Path = Field(
+        default_factory=lambda: Path(os.getenv("V2_STAGING_DIR", "./output_dataset/.v2_staging"))
+    )
+    v2_remote_host: str = Field(
+        default_factory=lambda: os.getenv("V2_REMOTE_HOST", "")
+    )
+    v2_remote_port: int = Field(
+        default_factory=lambda: int(os.getenv("V2_REMOTE_PORT", "22"))
+    )
+    v2_remote_user: str = Field(
+        default_factory=lambda: os.getenv("V2_REMOTE_USER", "root")
+    )
+    v2_remote_ssh_key: str = Field(
+        default_factory=lambda: os.getenv("V2_REMOTE_SSH_KEY", "")
+    )
+    v2_remote_workspace_dir: str = Field(
+        default_factory=lambda: os.getenv("V2_REMOTE_WORKSPACE_DIR", "/workspace/gp-newspaper-ocr")
+    )
+    v2_runpod_pod_id: str = Field(
+        default_factory=lambda: os.getenv("RUNPOD_POD_ID", "")
+    )
+    v2_vast_instance_id: str = Field(
+        default_factory=lambda: os.getenv("VAST_INSTANCE_ID", "")
+    )
+    v2_thunder_instance_id: str = Field(
+        default_factory=lambda: os.getenv("THUNDER_INSTANCE_ID", "")
+    )
+    v2_auto_stop_instance: bool = Field(
+        default_factory=lambda: os.getenv("V2_AUTO_STOP_INSTANCE", "true").lower() in {"1", "true", "yes"}
+    )
+    v2_commercial_license: bool = Field(
+        default_factory=lambda: os.getenv("V2_COMMERCIAL_LICENSE", "false").lower() in {"1", "true", "yes"}
     )
 
     def ensure_directories(self) -> None:

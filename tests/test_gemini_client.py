@@ -843,5 +843,302 @@ def test_reocr_patch_for_long_article():
     assert len(updated.body_text) == len(long_body)
 
 
+def test_crop_article_for_verbatim_ocr_subtiling_reading_order():
+    from PIL import ImageDraw
+    from gp_newspaper_ocr.engine.gemini_client import crop_article_for_verbatim_ocr
+
+    # 1. 작은 세그먼트(800x600)는 분할 없이 단일 타일로 유지
+    small_img = Image.new("RGB", (2000, 2000), (255, 255, 255))
+    small_tiles = crop_article_for_verbatim_ocr(
+        small_img,
+        [Box(ymin=100, xmin=100, ymax=400, xmax=500)],
+        text_direction="vertical",
+        padding_ratio=0.0,
+    )
+    assert len(small_tiles) == 1
+    assert small_tiles[0].size == (800, 600)
+
+    # 2. 2800x2400 대형 단일 세그먼트 -> 2x2=4 타일 분할 및 읽기 순서(종서 우->좌 vs 횡서 좌->우) 검증
+    big_img = Image.new("RGB", (2800, 2400), (255, 255, 255))
+    draw = ImageDraw.Draw(big_img)
+    # Top-Left: Green, Top-Right: Red, Bottom-Left: Yellow, Bottom-Right: Blue
+    draw.rectangle([300, 250, 800, 650], fill=(40, 220, 40))      # TL
+    draw.rectangle([2000, 250, 2500, 650], fill=(220, 40, 40))    # TR
+    draw.rectangle([300, 1750, 800, 2150], fill=(220, 220, 40))   # BL
+    draw.rectangle([2000, 1750, 2500, 2150], fill=(40, 40, 220))  # BR
+
+    def _dom_color(tile: Image.Image) -> str:
+        import numpy as np
+
+        arr = np.asarray(tile.resize((80, 80))).reshape(-1, 3)
+        r = int(((arr[:, 0] > 180) & (arr[:, 1] < 100) & (arr[:, 2] < 100)).sum())
+        g = int(((arr[:, 1] > 180) & (arr[:, 0] < 100) & (arr[:, 2] < 100)).sum())
+        b = int(((arr[:, 2] > 180) & (arr[:, 0] < 100) & (arr[:, 1] < 100)).sum())
+        y = int(((arr[:, 0] > 180) & (arr[:, 1] > 180) & (arr[:, 2] < 100)).sum())
+        counts = {"R": r, "G": g, "B": b, "Y": y}
+        return max(counts, key=counts.get)
+
+    full_box = [Box(ymin=0, xmin=0, ymax=1000, xmax=1000)]
+    vert_tiles = crop_article_for_verbatim_ocr(big_img, full_box, text_direction="vertical", padding_ratio=0.0)
+    assert len(vert_tiles) == 4
+    assert [_dom_color(t) for t in vert_tiles] == ["R", "G", "B", "Y"]
+
+    horiz_tiles = crop_article_for_verbatim_ocr(big_img, full_box, text_direction="horizontal", padding_ratio=0.0)
+    assert len(horiz_tiles) == 4
+    assert [_dom_color(t) for t in horiz_tiles] == ["G", "R", "Y", "B"]
+
+
+def test_stitch_chunk_texts_overlap_dedup():
+    from gp_newspaper_ocr.engine.gemini_client import _stitch_chunk_texts
+
+    # 1. 정확히 겹치는 경계 문구 제거
+    out1 = _stitch_chunk_texts([
+        "첫 번째 문단에서 우리는 대학의 자유와 진리를 논하였다.",
+        "우리는 대학의 자유와 진리를 논하였다. 이어지는 두 번째 문단이다.",
+    ])
+    assert out1.count("우리는 대학의 자유와 진리를 논하였다.") == 1
+    assert "두 번째 문단이다." in out1
+
+    # 2. 줄바꿈/공백 차이가 있는 겹침 경계 제거
+    out2 = _stitch_chunk_texts([
+        "民族의 自主性을 確立하고 民主主義를",
+        "自主性을\n確立하고 民主主義를 發展시키기 위함이다.",
+    ])
+    assert out2.count("自主性을") == 1
+    assert "發展시키기 위함이다." in out2
+
+    # 3. 겹침이 없는 일반 청크 결합
+    out3 = _stitch_chunk_texts(["상단 단락 내용입니다.", "하단 단락 내용입니다."])
+    assert out3 == "상단 단락 내용입니다.\n하단 단락 내용입니다."
+
+
+@pytest.mark.anyio
+async def test_two_stage_crop_transcription_async_and_sync(monkeypatch):
+    from types import SimpleNamespace
+    from gp_newspaper_ocr.engine.gemini_client import (
+        GroundedArticleBox,
+        GroundedSegmentBox,
+        GroundedStandaloneBox,
+        GroundedVisualItem,
+        Stage1LayoutBoxes,
+        Stage2CropArticleResult,
+        Stage2CropCaptionsBatch,
+        Stage2CropChunkResult,
+        Stage2CropStandaloneResult,
+        Stage2VisualCaption,
+    )
+
+    engine = GeminiVisionEngine(
+        api_key="dummy-key",
+        model_name="gemini-4-hydrogen",
+        stage2_model="gemini-3.8-flash",
+        two_stage_grounding=True,
+        crop_stage2=True,
+        thinking_level="low",
+        media_resolution="high",
+    )
+    engine.mock_mode = False
+    monkeypatch.setattr(engine, "_ensure_client", lambda: object())
+
+    # 3100x4100 고해상도 지면 시뮬레이션 (Stage-1A ultra_high + Crop Stage-2 + 다중 청크 트리거)
+    big_page = Image.new("RGB", (3100, 4100), (250, 248, 240))
+    call_records = []
+
+    def _build_fake_resp(kwargs):
+        schema = kwargs["response_schema"]
+        call_records.append(
+            (
+                schema.__name__,
+                kwargs.get("model_override") or engine.model_name,
+                kwargs.get("thinking_level_override"),
+                kwargs.get("media_resolution_override"),
+                kwargs.get("temperature"),
+                len(kwargs.get("images") or []),
+            )
+        )
+        meta = SimpleNamespace(
+            prompt_token_count=100, candidates_token_count=40, thoughts_token_count=10, total_token_count=150
+        )
+        if schema is Stage1LayoutBoxes:
+            payload = Stage1LayoutBoxes(
+                issue_date="1980-04-14",
+                page_num=2,
+                masthead="安東大學報",
+                articles=[
+                    GroundedArticleBox(
+                        id="art_01",
+                        headline="대형 학술 논문",
+                        text_direction="vertical",
+                        # 3100x4100 전체 영역 -> 4+ 타일 -> 청크 2회 호출 유발
+                        segments=[GroundedSegmentBox(seq=1, box_2d=[50, 50, 950, 950])],
+                    )
+                ],
+                visual_assets=[
+                    GroundedVisualItem(box_2d=[200, 400, 350, 550], asset_type="photo", description="인물 사진")
+                ],
+                standalone_contents=[
+                    GroundedStandaloneBox(id="ad_01", content_type="advertisement", title="하닉사", box_2d=[800, 50, 950, 400])
+                ],
+            ).model_dump_json()
+            return SimpleNamespace(text=payload, usage_metadata=meta)
+        if schema is Stage2CropArticleResult:
+            return SimpleNamespace(
+                text=Stage2CropArticleResult(
+                    headline="대형 학술 논문",
+                    text_direction="vertical",
+                    body_text="첫 청크에서 판독된 본문 앞부분입니다.",
+                ).model_dump_json(),
+                usage_metadata=meta,
+            )
+        if schema is Stage2CropChunkResult:
+            return SimpleNamespace(
+                text=Stage2CropChunkResult(
+                    body_text="판독된 본문 앞부분입니다. 이어지는 후속 청크 본문입니다.",
+                ).model_dump_json(),
+                usage_metadata=meta,
+            )
+        if schema is Stage2CropStandaloneResult:
+            return SimpleNamespace(
+                text=Stage2CropStandaloneResult(title="하닉사", body_text="안동 시청앞 칼라의 집").model_dump_json(),
+                usage_metadata=meta,
+            )
+        if schema is Stage2CropCaptionsBatch:
+            return SimpleNamespace(
+                text=Stage2CropCaptionsBatch(
+                    visual_captions=[
+                        Stage2VisualCaption(id="img_01", caption="▲ 조동걸 교수", description_ko="인물 증명사진")
+                    ]
+                ).model_dump_json(),
+                usage_metadata=meta,
+            )
+        raise AssertionError(f"예기치 않은 스키마 호출: {schema.__name__}")
+
+    async def fake_async(**kwargs):
+        return _build_fake_resp(kwargs)
+
+    def fake_sync(**kwargs):
+        return _build_fake_resp(kwargs)
+
+    monkeypatch.setattr(engine, "_call_generate_async", fake_async)
+    monkeypatch.setattr(engine, "_call_generate_sync", fake_sync)
+
+    # 1. 비동기 경로 검증
+    res_async = await engine.analyze_page_async(big_page)
+    assert res_async._crop_stage2_applied is True
+    assert len(res_async.articles) == 1
+    assert "첫 청크에서 판독된 본문 앞부분입니다." in res_async.articles[0].body_text
+    assert "이어지는 후속 청크 본문입니다." in res_async.articles[0].body_text
+    assert res_async.standalone_contents[0].body_text == "안동 시청앞 칼라의 집"
+    assert res_async.visual_assets[0].caption == "▲ 조동걸 교수"
+
+    # Stage-1A thinking_level 유지 확인 및 Stage-2 크롭 호출 temperature=0.0 확인
+    s1_recs = [r for r in call_records if r[0] == "Stage1LayoutBoxes"]
+    assert s1_recs[0][2] == "low"
+    assert s1_recs[0][3] == "ultra_high"
+    s2_recs = [r for r in call_records if r[0].startswith("Stage2Crop")]
+    assert any(r[0] == "Stage2CropChunkResult" for r in s2_recs)
+    assert all(r[4] == 0.0 for r in s2_recs)
+    assert all(r[5] <= 3 for r in s2_recs if r[0] in {"Stage2CropArticleResult", "Stage2CropChunkResult"})
+    # 총 호출(Stage1A + CropArt + CropChunk + Standalone + Caption = 5건) x 150 tokens = 750
+    assert res_async._usage["total_tokens"] == len(call_records) * 150
+
+    # 2. 동기 경로 검증
+    call_records.clear()
+    res_sync = engine.analyze_page(big_page)
+    assert res_sync._crop_stage2_applied is True
+    assert "이어지는 후속 청크 본문입니다." in res_sync.articles[0].body_text
+    assert res_sync._usage["total_tokens"] == len(call_records) * 150
+
+
+@pytest.mark.anyio
+async def test_hallucination_density_detection_and_fresh_reocr(monkeypatch):
+    from types import SimpleNamespace
+
+    # 1. defect_only 모드에서도 [사진=...] 환각 태그와 대형 기사 심각 저밀도 탐지
+    distinct_body = (
+        "안동대학 사학과가 주관한 지역 문화유산 학술대회에서 발표된 주요 논문들은 일제강점기 민족운동의 흐름을 "
+        "다각도로 조명하였다. 첫째 분과에서는 근대 교육기관의 설립 과정과 지식인들의 계몽 활동을 고찰하였고, "
+        "둘째 분과에서는 농촌 사회의 경제적 변동과 협동조합 운동의 전개를 실증 자료를 토대로 분석하였다. "
+        "셋째 분과에서는 지역 언론과 청년 단체의 문예 운동이 민중 의식 성장에 미친 영향을 상세히 논의하였다. "
+        "이어진 종합 토론에서는 사료 발굴의 시급성과 후속 연구 과제가 폭넓게 제시되었다."
+    )  # ~290자, 비반복
+    large_hallucinated = Article(
+        id="art_halluc",
+        headline="일제하의 한국적 지성",
+        text_direction="vertical",
+        layout_segments=[LayoutSegment(seq=1, box=Box(ymin=100, xmin=100, ymax=800, xmax=800))],  # area=0.49
+        body_text=distinct_body + " 추가 분석 내용은 본문 중간에 요약되어 정리되었다.",  # ~317자 (< 0.49*2800=1372)
+    )
+    fake_tag_art = Article(
+        id="art_tag",
+        headline="하계방학 시작돼",
+        text_direction="vertical",
+        layout_segments=[LayoutSegment(seq=1, box=Box(ymin=100, xmin=810, ymax=300, xmax=950))],  # area=0.028
+        body_text="하계방학이 시작되었다. [사진=캠퍼스를 떠나는 학생들] 즐거운 방학을 보내자.",
+    )
+    non_loop_vert_text = (
+        "안동대학보는 개교 이래 학내의 다양한 학술 행사와 학생 자치 활동 소식을 성실히 기록하여 전달해 왔다. "
+        "이번 호에서는 도서관 신축 공사의 진행 경과와 더불어 각 단과대학별 하계 농촌봉사활동 계획을 함께 소개하며 "
+        "대학생들의 학문적 정진과 지역 사회 봉사의 의미를 되새겼다."
+    )  # 153자, 비반복
+    normal_crop_vert = Article(
+        id="art_vert_ok",
+        headline="일반 종서 기사",
+        text_direction="vertical",
+        layout_segments=[LayoutSegment(seq=1, box=Box(ymin=310, xmin=810, ymax=610, xmax=990))],  # area=0.054 < 0.08
+        body_text=non_loop_vert_text[:135],  # < 150자
+    )
+    page_defect = PageLayoutResult(articles=[large_hallucinated, fake_tag_art])
+    defect_suspects = identify_suspect_articles(page_defect, mode="defect_only")
+    assert [a.id for _, a, _ in defect_suspects] == ["art_halluc", "art_tag"]
+
+    # 2. _crop_stage2_applied=True 인 경우 adaptive 모드에서 정상 세로쓰기 기사는 중복 재독해 생략
+    page_crop_s2 = PageLayoutResult(articles=[normal_crop_vert])
+    assert len(identify_suspect_articles(page_crop_s2, mode="adaptive")) == 0
+    page_full = PageLayoutResult(
+        articles=[
+            normal_crop_vert.model_copy(
+                update={
+                    "body_text": non_loop_vert_text,  # 153자 (>= 150)
+                    "layout_segments": [LayoutSegment(seq=1, box=Box(ymin=310, xmin=750, ymax=610, xmax=990))],  # area=0.072 -> thresh=201
+                }
+            )
+        ]
+    )
+    assert [a.id for _, a, _ in identify_suspect_articles(page_full, mode="adaptive")] == ["art_vert_ok"]
+    page_full._crop_stage2_applied = True
+    assert identify_suspect_articles(page_full, mode="adaptive") == []
+
+    # 3. 밀도 급감/환각 사유 재독해 시 패치 모드 비활성화 + draft_body 미주입(zero-anchoring) + 가드레일 축소 허용
+    engine = GeminiVisionEngine(api_key="dummy-key", model_name="gemini-4-hydrogen", reocr_model="gemini-3.8-flash")
+    engine.mock_mode = False
+    captured_prompts = []
+    captured_schemas = []
+
+    async def fake_reocr_async(**kwargs):
+        captured_prompts.append(kwargs["user_prompt"])
+        captured_schemas.append(kwargs["response_schema"].__name__)
+        meta = SimpleNamespace(prompt_token_count=100, candidates_token_count=50, thoughts_token_count=0, total_tokens=150)
+        return SimpleNamespace(
+            text=ArticleReOCRResult(
+                headline="일제하의 한국적 지성",
+                body_text="실제 활자에서 직접 판독한 원문 문장입니다.",
+            ).model_dump_json(),
+            usage_metadata=meta,
+        )
+
+    monkeypatch.setattr(engine, "_call_generate_async", fake_reocr_async)
+    updated_art, _ = await engine.reocr_article_crop_async(
+        Image.new("RGB", (1000, 1000), (255, 255, 255)),
+        large_hallucinated,
+        page_context="안동대학보 1980-04-14 2면",
+        reason="면적 대비 본문 밀도 급감(누락/환각 의심)",
+    )
+    assert captured_schemas == ["ArticleReOCRResult"]
+    assert "안동대학 사학과가 주관한 지역 문화유산 학술대회" not in captured_prompts[0]
+    assert updated_art.body_text == "실제 활자에서 직접 판독한 원문 문장입니다."
+
+
+
 
 

@@ -286,8 +286,28 @@ class BatchOrchestrator:
     def _vlm_cache_file(self, task: TaskRecord, skip_stage2: bool) -> Optional[Path]:
         if not getattr(settings, "enable_vlm_result_cache", True) or self.engine.mock_mode:
             return None
+        from gp_newspaper_ocr.engine.prompts import (
+            STAGE1_LAYOUT_SYSTEM_INSTRUCTION,
+            STAGE2_CROP_SYSTEM_INSTRUCTION,
+            SYSTEM_INSTRUCTION,
+        )
+        prompt_sig = hashlib.sha256(
+            (
+                STAGE1_LAYOUT_SYSTEM_INSTRUCTION
+                + STAGE2_CROP_SYSTEM_INSTRUCTION
+                + (self.custom_system_instruction or SYSTEM_INSTRUCTION)
+            ).encode("utf-8")
+        ).hexdigest()[:8]
         f_hash = getattr(task, "file_hash", None) or task.task_id
-        key_raw = f"{f_hash}|{self.engine.model_name}|{getattr(self.engine, 'two_stage_grounding', True)}|{skip_stage2}"
+        key_raw = (
+            f"v3|{f_hash}|{self.engine.model_name}|"
+            f"{getattr(self.engine, 'stage2_model', '')}|"
+            f"{getattr(self.engine, 'two_stage_grounding', True)}|"
+            f"{getattr(self.engine, 'crop_stage2', True)}|"
+            f"{getattr(self.engine, 'thinking_level', '')}|"
+            f"{getattr(self.engine, 'media_resolution', '')}|"
+            f"{skip_stage2}|{prompt_sig}"
+        )
         digest = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:24]
         return self.output_dir / ".vlm_cache" / f"{digest}.json"
 
@@ -455,12 +475,18 @@ class BatchOrchestrator:
                     page_vlm_tokens = 0
                     if cached_page is not None:
                         page_result = cached_page
+                        page_result._crop_stage2_applied = bool(
+                            getattr(self.engine, "two_stage_grounding", True)
+                            and getattr(self.engine, "crop_stage2", True)
+                            and not skip_stage2_digital
+                            and max(image_vlm.size) >= getattr(self.engine, "crop_stage2_min_dim", 1800)
+                        )
                         self.log(f"[{task.task_id}] ⚡ VLM 캐시 적중 -> API 재호출 스킵")
                     else:
                         sig = inspect.signature(self.engine.analyze_page_async)
                         analyze_kwargs: Dict[str, Any] = {
                             "system_instruction": self.custom_system_instruction,
-                            "max_retries": 1,
+                            "max_retries": max(2, int(getattr(settings, "max_retries", 3) or 3)),
                             "page_hints": page_hints,
                             "digital_text_hint": digital_hint,
                         }

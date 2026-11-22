@@ -23,6 +23,9 @@ from gp_newspaper_ocr.config import (
     REOCR_MODES,
     REOCR_MODEL_OPTIONS,
     SERVICE_TIER_OPTIONS,
+    V2_EXECUTION_MODES,
+    V2_PROFILES,
+    V2_PROVIDERS,
     VERIFIER_MODEL_OPTIONS,
     VLM_MEDIA_RESOLUTIONS,
     VLM_MODEL_OPTIONS,
@@ -38,6 +41,7 @@ from gp_newspaper_ocr.engine.openrouter import check_openrouter_health
 from gp_newspaper_ocr.engine.verifier import AITextVerifier, is_exaone_model
 
 _CUSTOM_OR_SENTINEL = "__custom_openrouter__"
+_PIPELINE_VERSION_OPTIONS = ["v1", "v2"]
 
 _MODEL_DISPLAY_LABELS: Dict[str, str] = {
     "gemini-4-hydrogen": "Gemini 4 Hydrogen (최고 정밀도 · 기본 권장)",
@@ -112,6 +116,9 @@ def get_current_ai_config() -> Dict[str, Any]:
         "enable_two_stage_grounding": bool(
             st.session_state.get("custom_two_stage_grounding", settings.enable_two_stage_grounding)
         ),
+        "enable_crop_stage2": bool(
+            st.session_state.get("custom_crop_stage2", getattr(settings, "enable_crop_stage2", True))
+        ),
         "thinking_level": st.session_state.get("custom_thinking_level", settings.vlm_thinking_level),
         "media_resolution": st.session_state.get("custom_media_resolution", settings.vlm_media_resolution),
         "service_tier": st.session_state.get("custom_service_tier", settings.service_tier),
@@ -129,6 +136,32 @@ def get_current_ai_config() -> Dict[str, Any]:
         "price_out": float(st.session_state.get("custom_price_output_per_1m", settings.price_output_per_1m)),
         "custom_sys_prompt": st.session_state.get("custom_system_instruction", "") or "",
         "custom_ver_prompt": st.session_state.get("custom_verifier_prompt", "") or "",
+        "pipeline_version": (
+            lambda raw_v: raw_v if raw_v in _PIPELINE_VERSION_OPTIONS else "v1"
+        )(str(st.session_state.get("custom_pipeline_version", settings.pipeline_version) or "v1").strip().lower()),
+        "v2_profile": st.session_state.get("custom_v2_profile", settings.v2_profile),
+        "v2_provider": st.session_state.get("custom_v2_provider", settings.v2_provider),
+        "v2_execution_mode": st.session_state.get("custom_v2_execution_mode", settings.v2_execution_mode),
+        "v2_vllm_endpoints": st.session_state.get("custom_v2_vllm_endpoints", settings.v2_vllm_endpoints),
+        "v2_staging_dir": str(st.session_state.get("custom_v2_staging_dir", settings.v2_staging_dir)),
+        "v2_remote_host": st.session_state.get("custom_v2_remote_host", settings.v2_remote_host),
+        "v2_remote_port": int(st.session_state.get("custom_v2_remote_port", settings.v2_remote_port)),
+        "v2_remote_user": st.session_state.get("custom_v2_remote_user", settings.v2_remote_user),
+        "v2_remote_ssh_key": st.session_state.get("custom_v2_remote_ssh_key", settings.v2_remote_ssh_key),
+        "v2_remote_workspace_dir": st.session_state.get(
+            "custom_v2_remote_workspace_dir", settings.v2_remote_workspace_dir
+        ),
+        "v2_runpod_pod_id": st.session_state.get("custom_v2_runpod_pod_id", settings.v2_runpod_pod_id),
+        "v2_vast_instance_id": st.session_state.get("custom_v2_vast_instance_id", settings.v2_vast_instance_id),
+        "v2_thunder_instance_id": st.session_state.get(
+            "custom_v2_thunder_instance_id", settings.v2_thunder_instance_id
+        ),
+        "v2_auto_stop_instance": bool(
+            st.session_state.get("custom_v2_auto_stop_instance", settings.v2_auto_stop_instance)
+        ),
+        "v2_commercial_license": bool(
+            st.session_state.get("custom_v2_commercial_license", settings.v2_commercial_license)
+        ),
     }
 
 
@@ -174,6 +207,7 @@ def apply_and_save_ai_config(cfg: Dict[str, Any], *, save_env: bool = True) -> N
     settings.stage2_model = cfg["stage2_model"]
     settings.visual_grounding_model = cfg["visual_grounding_model"]
     settings.enable_two_stage_grounding = bool(cfg["enable_two_stage_grounding"])
+    settings.enable_crop_stage2 = bool(cfg.get("enable_crop_stage2", True))
     settings.vlm_media_resolution = cfg["media_resolution"]
     settings.vlm_thinking_level = cfg["thinking_level"]
     settings.reocr_mode = cfg["reocr_mode"]
@@ -187,6 +221,24 @@ def apply_and_save_ai_config(cfg: Dict[str, Any], *, save_env: bool = True) -> N
     settings.price_output_per_1m = float(cfg["price_out"])
     settings.auto_route_pdf_to_flash = bool(cfg["auto_route_pdf"])
     settings.pdf_routing_model = cfg["pdf_routing_model"]
+    settings.pipeline_version = str(cfg.get("pipeline_version", settings.pipeline_version) or "v1")
+    settings.v2_profile = str(cfg.get("v2_profile", settings.v2_profile) or "v2-100k")
+    settings.v2_provider = str(cfg.get("v2_provider", settings.v2_provider) or "runpod")
+    settings.v2_execution_mode = str(cfg.get("v2_execution_mode", settings.v2_execution_mode) or "on_pod")
+    settings.v2_vllm_endpoints = str(cfg.get("v2_vllm_endpoints", settings.v2_vllm_endpoints))
+    settings.v2_staging_dir = Path(str(cfg.get("v2_staging_dir", settings.v2_staging_dir)))
+    settings.v2_remote_host = str(cfg.get("v2_remote_host", settings.v2_remote_host))
+    settings.v2_remote_port = int(cfg.get("v2_remote_port", settings.v2_remote_port))
+    settings.v2_remote_user = str(cfg.get("v2_remote_user", settings.v2_remote_user) or "root")
+    settings.v2_remote_ssh_key = str(cfg.get("v2_remote_ssh_key", settings.v2_remote_ssh_key))
+    settings.v2_remote_workspace_dir = str(
+        cfg.get("v2_remote_workspace_dir", settings.v2_remote_workspace_dir) or "/workspace/gp-newspaper-ocr"
+    )
+    settings.v2_runpod_pod_id = str(cfg.get("v2_runpod_pod_id", settings.v2_runpod_pod_id))
+    settings.v2_vast_instance_id = str(cfg.get("v2_vast_instance_id", settings.v2_vast_instance_id))
+    settings.v2_thunder_instance_id = str(cfg.get("v2_thunder_instance_id", settings.v2_thunder_instance_id))
+    settings.v2_auto_stop_instance = bool(cfg.get("v2_auto_stop_instance", settings.v2_auto_stop_instance))
+    settings.v2_commercial_license = bool(cfg.get("v2_commercial_license", settings.v2_commercial_license))
 
     st.session_state["custom_gemini_api_key"] = cfg["gemini_api_key"]
     st.session_state["custom_openrouter_api_key"] = cfg["openrouter_api_key"]
@@ -199,6 +251,7 @@ def apply_and_save_ai_config(cfg: Dict[str, Any], *, save_env: bool = True) -> N
     st.session_state["custom_stage2_model"] = cfg["stage2_model"]
     st.session_state["custom_visual_grounding_model"] = cfg["visual_grounding_model"]
     st.session_state["custom_two_stage_grounding"] = bool(cfg["enable_two_stage_grounding"])
+    st.session_state["custom_crop_stage2"] = bool(cfg.get("enable_crop_stage2", True))
     st.session_state["custom_media_resolution"] = cfg["media_resolution"]
     st.session_state["custom_thinking_level"] = cfg["thinking_level"]
     st.session_state["custom_reocr_mode"] = cfg["reocr_mode"]
@@ -214,6 +267,22 @@ def apply_and_save_ai_config(cfg: Dict[str, Any], *, save_env: bool = True) -> N
     st.session_state["custom_price_output_per_1m"] = float(cfg["price_out"])
     st.session_state["custom_system_instruction"] = (cfg.get("custom_sys_prompt") or "").strip()
     st.session_state["custom_verifier_prompt"] = (cfg.get("custom_ver_prompt") or "").strip()
+    st.session_state["custom_pipeline_version"] = settings.pipeline_version
+    st.session_state["custom_v2_profile"] = settings.v2_profile
+    st.session_state["custom_v2_provider"] = settings.v2_provider
+    st.session_state["custom_v2_execution_mode"] = settings.v2_execution_mode
+    st.session_state["custom_v2_vllm_endpoints"] = settings.v2_vllm_endpoints
+    st.session_state["custom_v2_staging_dir"] = str(settings.v2_staging_dir)
+    st.session_state["custom_v2_remote_host"] = settings.v2_remote_host
+    st.session_state["custom_v2_remote_port"] = int(settings.v2_remote_port)
+    st.session_state["custom_v2_remote_user"] = settings.v2_remote_user
+    st.session_state["custom_v2_remote_ssh_key"] = settings.v2_remote_ssh_key
+    st.session_state["custom_v2_remote_workspace_dir"] = settings.v2_remote_workspace_dir
+    st.session_state["custom_v2_runpod_pod_id"] = settings.v2_runpod_pod_id
+    st.session_state["custom_v2_vast_instance_id"] = settings.v2_vast_instance_id
+    st.session_state["custom_v2_thunder_instance_id"] = settings.v2_thunder_instance_id
+    st.session_state["custom_v2_auto_stop_instance"] = bool(settings.v2_auto_stop_instance)
+    st.session_state["custom_v2_commercial_license"] = bool(settings.v2_commercial_license)
 
     if save_env:
         managed_kv = {
@@ -224,6 +293,7 @@ def apply_and_save_ai_config(cfg: Dict[str, Any], *, save_env: bool = True) -> N
             "STAGE2_MODEL": cfg["stage2_model"],
             "VISUAL_GROUNDING_MODEL": cfg["visual_grounding_model"],
             "ENABLE_TWO_STAGE_GROUNDING": str(bool(cfg["enable_two_stage_grounding"])).lower(),
+            "ENABLE_CROP_STAGE2": str(bool(cfg.get("enable_crop_stage2", True))).lower(),
             "VERIFIER_MODEL": cfg["verifier_model"],
             "VERIFIER_FALLBACK_MODEL": cfg["verifier_fallback_model"],
             "EXAONE_API_KEY": cfg["exaone_api_key"],
@@ -250,6 +320,22 @@ def apply_and_save_ai_config(cfg: Dict[str, Any], *, save_env: bool = True) -> N
             "MEDIA_CDN_BASE_URL": settings.media_cdn_base_url,
             "AUTO_ROUTE_PDF_TO_FLASH": str(bool(cfg["auto_route_pdf"])).lower(),
             "PDF_ROUTING_MODEL": cfg["pdf_routing_model"],
+            "PIPELINE_VERSION": settings.pipeline_version,
+            "V2_PROFILE": settings.v2_profile,
+            "V2_PROVIDER": settings.v2_provider,
+            "V2_EXECUTION_MODE": settings.v2_execution_mode,
+            "V2_VLLM_ENDPOINTS": settings.v2_vllm_endpoints,
+            "V2_STAGING_DIR": str(settings.v2_staging_dir),
+            "V2_REMOTE_HOST": settings.v2_remote_host,
+            "V2_REMOTE_PORT": str(int(settings.v2_remote_port)),
+            "V2_REMOTE_USER": settings.v2_remote_user,
+            "V2_REMOTE_SSH_KEY": settings.v2_remote_ssh_key,
+            "V2_REMOTE_WORKSPACE_DIR": settings.v2_remote_workspace_dir,
+            "RUNPOD_POD_ID": settings.v2_runpod_pod_id,
+            "VAST_INSTANCE_ID": settings.v2_vast_instance_id,
+            "THUNDER_INSTANCE_ID": settings.v2_thunder_instance_id,
+            "V2_AUTO_STOP_INSTANCE": str(bool(settings.v2_auto_stop_instance)).lower(),
+            "V2_COMMERCIAL_LICENSE": str(bool(settings.v2_commercial_license)).lower(),
         }
         _write_env_preserving_unmanaged(managed_kv)
 
@@ -257,6 +343,26 @@ def apply_and_save_ai_config(cfg: Dict[str, Any], *, save_env: bool = True) -> N
     for k in list(st.session_state.keys()):
         if str(k).startswith("ai_cfg_"):
             st.session_state.pop(k, None)
+    for k in ("chk_v2_auto_stop", "chk_v2_external_managed", "chk_v2_mock_mode", "up_mock", "up_verify"):
+        st.session_state.pop(k, None)
+    st.session_state["_sync_sidebar_pipeline_version"] = settings.pipeline_version
+
+
+def set_pipeline_version_and_save(version: str, *, save_env: bool = True) -> None:
+    """파이프라인 엔진 버전('v1' 또는 'v2')을 전환하여 settings, session_state 및 .env에 반영합니다."""
+    norm_version = str(version or "v1").strip().lower()
+    if norm_version not in _PIPELINE_VERSION_OPTIONS:
+        raise ValueError(f"Unsupported pipeline_version: {version!r}")
+
+    settings.pipeline_version = norm_version
+    st.session_state["custom_pipeline_version"] = norm_version
+    if st.session_state.get("ai_cfg_pipeline_version") != norm_version:
+        st.session_state["_sync_tab5_pipeline_version"] = norm_version
+    if st.session_state.get("sidebar_pipeline_version") != norm_version:
+        st.session_state["_sync_sidebar_pipeline_version"] = norm_version
+
+    if save_env:
+        _write_env_preserving_unmanaged({"PIPELINE_VERSION": norm_version})
 
 
 def build_vision_engine(
@@ -278,6 +384,7 @@ def build_vision_engine(
         thinking_level=cfg["thinking_level"],
         media_resolution=cfg["media_resolution"],
         two_stage_grounding=cfg["enable_two_stage_grounding"],
+        crop_stage2=cfg.get("enable_crop_stage2", True),
         visual_grounding_model=cfg["visual_grounding_model"],
         stage2_model=cfg["stage2_model"],
         reocr_model=cfg["reocr_model"],
@@ -328,23 +435,203 @@ def _apply_preset_and_rerun(cfg: Dict[str, Any], preset_updates: Dict[str, Any],
     st.rerun()
 
 
-def render_ai_settings_tab(
-    cfg: Dict[str, Any],
-    cached_local_status_fn: Callable[[str, str], tuple],
-) -> None:
-    """사용자가 쉽고 빠르게 AI 모델·API·고급 옵션을 설정할 수 있는 전용 메뉴 탭을 렌더링합니다."""
-    st.markdown("#### ⚙️ AI 모델 · API 연결 · 파이프라인 설정")
-    st.markdown(
-        '<div class="workflow-nav-desc">'
-        '복잡한 옵션을 펼치지 않고도 <strong>추천 프리셋</strong> 또는 <strong>핵심 3단계(연결 방식 · 1차 비전 · 2차 교열)</strong>만으로 '
-        '<strong>Gemini 4 Hydrogen</strong>, <strong>OpenRouter (Tencent Hy4 등)</strong>, 로컬 GPU(Ollama)를 바로 설정할 수 있습니다.'
-        '</div>',
-        unsafe_allow_html=True,
+_PIPELINE_VERSION_LABELS: Dict[str, str] = {
+    "v1": "v1: 기존 클라우드 API + 로컬 보조 LLM",
+    "v2": "v2: 원격 GPU 클러스터 2x H100 순차 배치",
+}
+
+_V2_PROFILE_LABELS: Dict[str, str] = {
+    "v2-100k": "v2-100k (권장 · Qwen3.5-122B TP=2 + Qwen3.8-27B BF16 + EXAONE-4.5-33B BF16)",
+    "v2-50k": "v2-50k (고속/경제형 · Qwen3.8-27B-FP8 + EXAONE-4.5-33B-FP8 DP=2)",
+    "v2-commercial": "v2-commercial (상업용 허용 · HyperCLOVAX-SEED-Think-32B DP=2)",
+    "v2-24g": "v2-24g (단일 24GB 실험용 · RTX PRO 4000 / 4090 / L4 · Qwen3.5-9B + PaddleOCR-VL-1.6)",
+}
+
+_V2_PROVIDER_LABELS: Dict[str, str] = {
+    "runpod": "Runpod (2x H100 Pod / runpodctl)",
+    "vastai": "Vast.ai (2x H100 Instance / SSH + CLI)",
+    "thunder": "Thunder Compute (tnr CLI + SSH)",
+    "local": "Local (로컬 GPU / Mock 사전 검증)",
+}
+
+_V2_EXECUTION_MODE_LABELS: Dict[str, str] = {
+    "on_pod": "on_pod — 원격 GPU Pod 내부에서 직접 순차 실행 (최고 속도 권장)",
+    "remote_tunnel": "remote_tunnel — 로컬 PC에서 SSH 터널(18000/18001)로 원격 vLLM 제어",
+}
+
+
+def _render_v2_settings_body(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """v2 원격 GPU 클러스터(2x H100 순차 배치) 설정 UI를 렌더링하고 새 설정 딕셔너리를 반환합니다."""
+    st.markdown("##### 🚀 v2 순차 배치 · 원격 GPU 클러스터 설정")
+    st.caption(
+        "Stage 1A(PP-DocLayoutV3 + Qwen3.8-27B) → Stage 1B(SoM + Qwen3.5-122B/27B) → "
+        "Stage 2A(PaddleOCR-VL-1.6) → Stage 2B(Qwen3.8-27B) → Stage 3(EXAONE-4.5-33B / HyperCLOVAX) 순차 모델 로드·언로드 파이프라인입니다."
     )
 
-    if "ai_settings_toast" in st.session_state:
-        st.success(st.session_state.pop("ai_settings_toast"))
+    c1, c2 = st.columns(2)
+    with c1:
+        with st.container(border=True):
+            st.markdown("###### 1️⃣ v2 모델 프로파일 & 라이선스")
+            prof_opts = list(V2_PROFILES)
+            curr_prof = str(cfg.get("v2_profile", "v2-100k") or "v2-100k").strip()
+            if curr_prof not in prof_opts:
+                try:
+                    from gp_newspaper_ocr.v2.config_v2 import get_v2_profile
 
+                    curr_prof = get_v2_profile(curr_prof).name
+                except ValueError:
+                    curr_prof = prof_opts[0]
+            if curr_prof not in prof_opts:
+                curr_prof = prof_opts[0]
+            v2_profile_choice = st.selectbox(
+                "v2 모델 프로파일",
+                options=prof_opts,
+                index=prof_opts.index(curr_prof),
+                format_func=lambda p: _V2_PROFILE_LABELS.get(p, p),
+                key="ai_cfg_v2_profile",
+            )
+            v2_commercial_choice = st.checkbox(
+                "상업적 라이선스 모드 (EXAONE → HyperCLOVAX-SEED-Think-32B 자동 전환)",
+                value=bool(cfg.get("v2_commercial_license", False)),
+                key="ai_cfg_v2_commercial",
+            )
+            v2_endpoints_input = st.text_input(
+                "vLLM OpenAI 호환 엔드포인트 (쉼표 구분)",
+                value=str(cfg.get("v2_vllm_endpoints", settings.v2_vllm_endpoints)),
+                key="ai_cfg_v2_endpoints",
+                help="DP=2 기본값: http://127.0.0.1:8000/v1,http://127.0.0.1:8001/v1 (remote_tunnel 시 18000/18001 사용)",
+            )
+            v2_staging_input = st.text_input(
+                "v2 중간 산출물 스테이징 디렉토리",
+                value=str(cfg.get("v2_staging_dir", settings.v2_staging_dir)),
+                key="ai_cfg_v2_staging_dir",
+            )
+
+    with c2:
+        with st.container(border=True):
+            st.markdown("###### 2️⃣ 클라우드 GPU 공급자 & 실행 모드")
+            prov_opts = list(V2_PROVIDERS)
+            curr_prov = cfg.get("v2_provider", "runpod")
+            if curr_prov not in prov_opts:
+                curr_prov = prov_opts[0]
+            v2_provider_choice = st.selectbox(
+                "GPU 클라우드 공급자",
+                options=prov_opts,
+                index=prov_opts.index(curr_prov),
+                format_func=lambda p: _V2_PROVIDER_LABELS.get(p, p),
+                key="ai_cfg_v2_provider",
+            )
+
+            mode_opts = list(V2_EXECUTION_MODES)
+            curr_mode = cfg.get("v2_execution_mode", "on_pod")
+            if curr_mode not in mode_opts:
+                curr_mode = mode_opts[0]
+            v2_mode_choice = st.selectbox(
+                "실행 모드 (Execution Mode)",
+                options=mode_opts,
+                index=mode_opts.index(curr_mode),
+                format_func=lambda m: _V2_EXECUTION_MODE_LABELS.get(m, m),
+                key="ai_cfg_v2_exec_mode",
+            )
+            v2_auto_stop_choice = st.checkbox(
+                "배치 완료 후 원격 GPU 인스턴스 자동 중지 (Auto-Stop · 과금 방지)",
+                value=bool(cfg.get("v2_auto_stop_instance", True)),
+                key="ai_cfg_v2_auto_stop",
+            )
+
+    with st.container(border=True):
+        st.markdown("###### 3️⃣ 원격 SSH 접속 · 인스턴스 식별자")
+        s1, s2, s3 = st.columns(3)
+        with s1:
+            v2_host_input = st.text_input(
+                "원격 SSH Host / IP",
+                value=str(cfg.get("v2_remote_host", "")),
+                key="ai_cfg_v2_remote_host",
+                placeholder="예: 194.68.245.10 또는 ssh.runpod.io",
+            )
+            v2_port_input = st.number_input(
+                "원격 SSH Port",
+                min_value=1,
+                max_value=65535,
+                value=int(cfg.get("v2_remote_port", 22)),
+                key="ai_cfg_v2_remote_port",
+            )
+        with s2:
+            v2_user_input = st.text_input(
+                "원격 SSH User",
+                value=str(cfg.get("v2_remote_user", "root")),
+                key="ai_cfg_v2_remote_user",
+            )
+            v2_ssh_key_input = st.text_input(
+                "SSH 개인키 경로 (선택)",
+                value=str(cfg.get("v2_remote_ssh_key", "")),
+                key="ai_cfg_v2_remote_ssh_key",
+                placeholder="예: ~/.ssh/id_ed25519",
+            )
+        with s3:
+            v2_ws_dir_input = st.text_input(
+                "원격 워크스페이스 디렉토리",
+                value=str(cfg.get("v2_remote_workspace_dir", "/workspace/gp-newspaper-ocr")),
+                key="ai_cfg_v2_remote_ws_dir",
+            )
+            v2_runpod_id_input = st.text_input(
+                "Runpod Pod ID (RUNPOD_POD_ID)",
+                value=str(cfg.get("v2_runpod_pod_id", "")),
+                key="ai_cfg_v2_runpod_id",
+            )
+
+        id1, id2 = st.columns(2)
+        with id1:
+            v2_vast_id_input = st.text_input(
+                "Vast.ai Instance ID (VAST_INSTANCE_ID)",
+                value=str(cfg.get("v2_vast_instance_id", "")),
+                key="ai_cfg_v2_vast_id",
+            )
+        with id2:
+            v2_thunder_id_input = st.text_input(
+                "Thunder Compute Instance ID (THUNDER_INSTANCE_ID)",
+                value=str(cfg.get("v2_thunder_instance_id", "")),
+                key="ai_cfg_v2_thunder_id",
+            )
+
+    auto_flag = "--auto-stop" if v2_auto_stop_choice else "--no-auto-stop"
+    comm_flag = " --commercial" if v2_commercial_choice else ""
+    st.code(
+        f"newspaper-ocr v2-sync push --provider {v2_provider_choice}\n"
+        f"newspaper-ocr run-v2 --profile {v2_profile_choice} --provider {v2_provider_choice} --phase all {auto_flag}{comm_flag}\n"
+        f"newspaper-ocr v2-sync pull --provider {v2_provider_choice}",
+        language="bash",
+    )
+
+    new_cfg = dict(cfg)
+    new_cfg.update(
+        {
+            "pipeline_version": "v2",
+            "v2_profile": v2_profile_choice,
+            "v2_provider": v2_provider_choice,
+            "v2_execution_mode": v2_mode_choice,
+            "v2_vllm_endpoints": v2_endpoints_input.strip(),
+            "v2_staging_dir": v2_staging_input.strip() or "./output_dataset/.v2_staging",
+            "v2_remote_host": v2_host_input.strip(),
+            "v2_remote_port": int(v2_port_input),
+            "v2_remote_user": v2_user_input.strip() or "root",
+            "v2_remote_ssh_key": v2_ssh_key_input.strip(),
+            "v2_remote_workspace_dir": v2_ws_dir_input.strip() or "/workspace/gp-newspaper-ocr",
+            "v2_runpod_pod_id": v2_runpod_id_input.strip(),
+            "v2_vast_instance_id": v2_vast_id_input.strip(),
+            "v2_thunder_instance_id": v2_thunder_id_input.strip(),
+            "v2_auto_stop_instance": bool(v2_auto_stop_choice),
+            "v2_commercial_license": bool(v2_commercial_choice),
+        }
+    )
+    return new_cfg
+
+
+def _render_v1_settings_body(
+    cfg: Dict[str, Any],
+    cached_local_status_fn: Callable[[str, str], tuple],
+) -> Dict[str, Any]:
+    """기존 v1 클라우드 API + 로컬 보조 LLM 설정 UI를 렌더링하고 새 설정 딕셔너리를 반환합니다."""
     # ------------------------------------------------------------------
     # 1. 원클릭 추천 프리셋 (hy4 기본 중심)
     # ------------------------------------------------------------------
@@ -370,6 +657,7 @@ def render_ai_settings_tab(
                         "reocr_mode": "adaptive",
                         "auto_route_pdf": True,
                         "enable_two_stage_grounding": True,
+                        "enable_crop_stage2": True,
                         "enable_ai_verification": True,
                     },
                     "🏆 Gemini 4 Hydrogen 표준 모드(+ 로컬 Gemma 4)가 저장·적용되었습니다!",
@@ -398,6 +686,7 @@ def render_ai_settings_tab(
                         "reocr_mode": "adaptive",
                         "auto_route_pdf": True,
                         "enable_two_stage_grounding": True,
+                        "enable_crop_stage2": True,
                         "enable_ai_verification": True,
                     },
                     "🟣 OpenRouter Tencent Hy4 모드가 저장·적용되었습니다! OpenRouter API 키를 확인해 주세요.",
@@ -423,6 +712,8 @@ def render_ai_settings_tab(
                         "service_tier": "flex",
                         "reocr_mode": "defect_only",
                         "auto_route_pdf": True,
+                        "enable_two_stage_grounding": True,
+                        "enable_crop_stage2": True,
                     },
                     f"⚡ 고속·저비용 모드({fast_m})가 저장·적용되었습니다!",
                 )
@@ -726,6 +1017,16 @@ def render_ai_settings_tab(
                 value=bool(cfg["enable_two_stage_grounding"]),
                 key="ai_cfg_two_stage",
             )
+            if not two_stage_choice:
+                st.warning(
+                    "⚠️ 2단계 그라운딩을 끄면 단일 패스로 좌표·본문을 동시에 생성하여 박스 이탈 및 텍스트 환각 위험이 높아집니다."
+                )
+            crop_stage2_choice = st.checkbox(
+                "Stage-2 기사별 고배율 크롭 정밀 전사 (환각 방지 · 권장)",
+                value=bool(cfg.get("enable_crop_stage2", True)),
+                key="ai_cfg_crop_stage2",
+                disabled=not two_stage_choice,
+            )
             vg_choice = st.selectbox(
                 "시각자산(Stage-1B) 그라운딩 모델",
                 options=submodel_opts,
@@ -842,34 +1143,82 @@ def render_ai_settings_tab(
                 if pdf_route_choice.lower().startswith(_prefix):
                     pdf_route_choice = pdf_route_choice[len(_prefix):]
 
-    new_cfg: Dict[str, Any] = {
-        "gemini_api_key": gemini_key_input,
-        "openrouter_api_key": openrouter_key_input,
-        "openrouter_base_url": (openrouter_base_url_input or OPENROUTER_DEFAULT_BASE_URL).strip(),
-        "exaone_api_key": exaone_key_input,
-        "model": vlm_model_choice,
-        "verifier_model": verifier_choice,
-        "verifier_fallback_model": fallback_model_choice,
-        "enable_ai_verification": bool(enable_verify_choice),
-        "stage2_model": stage2_choice,
-        "visual_grounding_model": vg_choice,
-        "enable_two_stage_grounding": bool(two_stage_choice),
-        "thinking_level": thinking_choice,
-        "media_resolution": media_res_choice,
-        "service_tier": service_tier_choice,
-        "reocr_mode": reocr_choice,
-        "reocr_model": reocr_model_choice,
-        "exaone_effort": exaone_effort_choice,
-        "auto_route_pdf": bool(auto_route_pdf_choice),
-        "pdf_routing_model": pdf_route_choice,
-        "workers": int(workers_choice),
-        "padding_ratio": float(pad_ratio_choice),
-        "max_retries": int(retries_choice),
-        "price_in": float(price_in_val),
-        "price_out": float(price_out_val),
-        "custom_sys_prompt": custom_sys_prompt_input.strip(),
-        "custom_ver_prompt": custom_ver_prompt_input.strip(),
-    }
+    new_cfg: Dict[str, Any] = dict(cfg)
+    new_cfg.update(
+        {
+            "pipeline_version": "v1",
+            "gemini_api_key": gemini_key_input,
+            "openrouter_api_key": openrouter_key_input,
+            "openrouter_base_url": (openrouter_base_url_input or OPENROUTER_DEFAULT_BASE_URL).strip(),
+            "exaone_api_key": exaone_key_input,
+            "model": vlm_model_choice,
+            "verifier_model": verifier_choice,
+            "verifier_fallback_model": fallback_model_choice,
+            "enable_ai_verification": bool(enable_verify_choice),
+            "stage2_model": stage2_choice,
+            "visual_grounding_model": vg_choice,
+            "enable_two_stage_grounding": bool(two_stage_choice),
+            "enable_crop_stage2": bool(crop_stage2_choice),
+            "thinking_level": thinking_choice,
+            "media_resolution": media_res_choice,
+            "service_tier": service_tier_choice,
+            "reocr_mode": reocr_choice,
+            "reocr_model": reocr_model_choice,
+            "exaone_effort": exaone_effort_choice,
+            "auto_route_pdf": bool(auto_route_pdf_choice),
+            "pdf_routing_model": pdf_route_choice,
+            "workers": int(workers_choice),
+            "padding_ratio": float(pad_ratio_choice),
+            "max_retries": int(retries_choice),
+            "price_in": float(price_in_val),
+            "price_out": float(price_out_val),
+            "custom_sys_prompt": custom_sys_prompt_input.strip(),
+            "custom_ver_prompt": custom_ver_prompt_input.strip(),
+        }
+    )
+    return new_cfg
+
+
+def render_ai_settings_tab(
+    cfg: Dict[str, Any],
+    cached_local_status_fn: Callable[[str, str], tuple],
+) -> None:
+    """사용자가 쉽고 빠르게 AI 모델·API·고급 옵션을 설정할 수 있는 전용 메뉴 탭을 렌더링합니다."""
+    st.markdown("#### ⚙️ AI 모델 · API 연결 · 파이프라인 설정")
+    st.markdown(
+        '<div class="workflow-nav-desc">'
+        '복잡한 옵션을 펼치지 않고도 <strong>추천 프리셋</strong> 또는 <strong>핵심 3단계(연결 방식 · 1차 비전 · 2차 교열)</strong>만으로 '
+        '<strong>Gemini 4 Hydrogen</strong>, <strong>OpenRouter (Tencent Hy4 등)</strong>, 로컬 GPU(Ollama) 및 '
+        '<strong>v2 원격 2x H100 순차 클러스터</strong>를 설정할 수 있습니다.'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    if "ai_settings_toast" in st.session_state:
+        st.success(st.session_state.pop("ai_settings_toast"))
+
+    if "_sync_tab5_pipeline_version" in st.session_state:
+        st.session_state.pop("_sync_tab5_pipeline_version", None)
+        st.session_state.pop("ai_cfg_pipeline_version", None)
+
+    curr_pipeline = str(cfg.get("pipeline_version", "v1"))
+    if curr_pipeline not in _PIPELINE_VERSION_OPTIONS:
+        curr_pipeline = "v1"
+
+    with st.container(border=True):
+        selected_pipeline = st.radio(
+            "파이프라인 버전 선택",
+            options=_PIPELINE_VERSION_OPTIONS,
+            index=_PIPELINE_VERSION_OPTIONS.index(curr_pipeline),
+            format_func=lambda p: _PIPELINE_VERSION_LABELS[p],
+            horizontal=True,
+            key="ai_cfg_pipeline_version",
+        )
+
+    if selected_pipeline == "v2":
+        new_cfg = _render_v2_settings_body(cfg)
+    else:
+        new_cfg = _render_v1_settings_body(cfg, cached_local_status_fn)
 
     has_unsaved_changes = any(new_cfg.get(k) != cfg.get(k) for k in new_cfg)
     if has_unsaved_changes:
@@ -879,7 +1228,14 @@ def render_ai_settings_tab(
     with sv_c1:
         if st.button("💾 AI 설정 저장 및 적용 (.env 영구 반영)", type="primary", width="stretch", key="btn_save_ai_settings"):
             apply_and_save_ai_config(new_cfg, save_env=True)
-            st.session_state["ai_settings_toast"] = f"AI 설정이 저장되었습니다! (1차: {format_model_label(vlm_model_choice)})"
+            if selected_pipeline == "v2":
+                st.session_state["ai_settings_toast"] = (
+                    f"AI v2 클러스터 설정이 저장되었습니다! (프로파일: {new_cfg['v2_profile']}, 공급자: {new_cfg['v2_provider']})"
+                )
+            else:
+                st.session_state["ai_settings_toast"] = (
+                    f"AI 설정이 저장되었습니다! (1차: {format_model_label(new_cfg['model'])})"
+                )
             st.rerun()
     with sv_c2:
         if st.button("↩️ 변경 취소", width="stretch", key="btn_reset_ai_settings_widgets", disabled=not has_unsaved_changes):

@@ -30,6 +30,22 @@ from gp_newspaper_ocr.ui.ai_settings_panel import (
     build_vision_engine,
     get_current_ai_config,
     render_ai_settings_tab,
+    set_pipeline_version_and_save,
+)
+from gp_newspaper_ocr.v1.ui_views import (
+    get_v1_header_badges_html,
+    render_v1_sidebar_engine_card,
+)
+from gp_newspaper_ocr.v2.config_v2 import get_v2_profile
+from gp_newspaper_ocr.v2.ui_views import (
+    build_v2_orchestrator_from_ui_config,
+    build_v2_storage_sync_from_cfg,
+    find_v2_staging_dir_for_task,
+    get_v2_header_badges_html,
+    render_v2_batch_control_and_remote_center,
+    render_v2_phase_management_section,
+    render_v2_qa_staging_inspector,
+    render_v2_sidebar_card,
 )
 from gp_newspaper_ocr.orchestrator.db import CheckpointDatabase, make_task_id, parse_path_hints
 from gp_newspaper_ocr.orchestrator.scanner import (
@@ -197,7 +213,7 @@ class _BackgroundBatchManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.is_running: bool = False
-        self.orchestrator: Optional[BatchOrchestrator] = None
+        self.orchestrator: Optional[Any] = None
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.thread: Optional[threading.Thread] = None
         self.logs: List[str] = []
@@ -218,7 +234,7 @@ class _BackgroundBatchManager:
 
     def start(
         self,
-        orchestrator: BatchOrchestrator,
+        orchestrator: Any,
         limit: Optional[int],
         auto_dedup: bool = True,
         auto_merge_continuity: bool = True,
@@ -301,6 +317,19 @@ def get_batch_manager() -> _BackgroundBatchManager:
 
 
 batch_mgr = get_batch_manager()
+
+
+def _clear_qa_editor_widget_keys(chosen_id: str, out_dir_name: str) -> None:
+    """QA 일괄 교열·한자 병기·교정 적용 후 위젯 캐시 키를 정리해 최신 본문이 즉시 반영되도록 합니다."""
+    prefixes = (
+        f"qa_hl_{chosen_id}_",
+        f"qa_sub_{chosen_id}_",
+        f"qa_body_{chosen_id}_",
+        f"v2_qa_s3_{out_dir_name}_",
+    )
+    for k in list(st.session_state.keys()):
+        if str(k).startswith(prefixes):
+            st.session_state.pop(k, None)
 
 
 def _render_text_diff_html(raw_text: str, verified_text: str) -> str:
@@ -403,8 +432,25 @@ def load_page_image_safe(
     return loaded
 
 
+def _archive_pages_fingerprint(dataset_dir: Path) -> str:
+    if not dataset_dir.is_dir():
+        return "missing"
+    parts: List[str] = []
+    for p in sorted(dataset_dir.glob("*/page_meta.json")):
+        try:
+            st_res = p.stat()
+            parts.append(f"{p.parent.name}:{st_res.st_mtime_ns}:{st_res.st_size}")
+        except OSError:
+            continue
+    return "|".join(parts)
+
+
 @st.cache_data(ttl=120, show_spinner=False)
-def _load_archive_docs_cached(dataset_dir_str: str, include_standalone: bool) -> List[Any]:
+def _load_archive_docs_cached(
+    dataset_dir_str: str,
+    include_standalone: bool,
+    fingerprint: str = "",
+) -> List[Any]:
     return load_archive_documents(Path(dataset_dir_str), db=db, include_standalone=include_standalone)
 
 
@@ -429,7 +475,30 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
+    if "_sync_sidebar_pipeline_version" in st.session_state:
+        st.session_state.pop("_sync_sidebar_pipeline_version", None)
+        st.session_state.pop("sidebar_pipeline_version", None)
+
     ai_cfg = get_current_ai_config()
+    curr_pipeline_version = str(ai_cfg.get("pipeline_version", "v1") or "v1").strip().lower()
+    if curr_pipeline_version not in ("v1", "v2"):
+        curr_pipeline_version = "v1"
+
+    _sidebar_engine_labels = {
+        "v1": "v1: 레거시 (Cloud API + 로컬 LLM)",
+        "v2": "v2: 원격 GPU 클러스터 (2x H100 순차)",
+    }
+    selected_sidebar_version = st.radio(
+        "파이프라인 엔진 버전",
+        options=["v1", "v2"],
+        index=["v1", "v2"].index(curr_pipeline_version),
+        format_func=lambda v: _sidebar_engine_labels.get(v, v),
+        key="sidebar_pipeline_version",
+    )
+    if selected_sidebar_version != curr_pipeline_version:
+        set_pipeline_version_and_save(selected_sidebar_version, save_env=True)
+        st.rerun()
+
     curr_gemini_key = ai_cfg["gemini_api_key"]
     curr_openrouter_key = ai_cfg["openrouter_api_key"]
     curr_openrouter_base_url = ai_cfg["openrouter_base_url"]
@@ -453,98 +522,12 @@ with st.sidebar:
     curr_price_out = ai_cfg["price_out"]
     curr_custom_sys_prompt = ai_cfg["custom_sys_prompt"] or None
     curr_custom_ver_prompt = ai_cfg["custom_ver_prompt"] or None
+    is_mock_active = not has_vlm_credentials(curr_model, curr_gemini_key, curr_openrouter_key)
 
-    has_key = has_vlm_credentials(curr_model, curr_gemini_key, curr_openrouter_key)
-    has_exaone_key = bool(curr_exaone_key)
-    verifier_uses_exaone = is_exaone_model(curr_verifier_model)
-    verifier_uses_openrouter = is_openrouter_model(curr_verifier_model)
-
-    if curr_model.startswith("mock"):
-        gemini_badge_html = '<span class="shadcn-badge badge-secondary">🧪 Mock</span>'
-    elif is_openrouter_model(curr_model):
-        if has_key:
-            gemini_badge_html = '<span class="shadcn-badge badge-sky">🟣 OpenRouter 연결됨</span>'
-        else:
-            gemini_badge_html = '<span class="shadcn-badge badge-warning">⚠️ OpenRouter 키 미설정</span>'
-    elif has_key:
-        gemini_badge_html = '<span class="shadcn-badge badge-success">🟢 연결됨</span>'
+    if curr_pipeline_version == "v2":
+        render_v2_sidebar_card(ai_cfg, db)
     else:
-        gemini_badge_html = '<span class="shadcn-badge badge-warning">⚠️ 키 미설정</span>'
-
-    exaone_badge_html = ""
-    if not curr_enable_ai_verification:
-        exaone_badge_html = (
-            '<div style="margin-top:6px;"><span class="shadcn-badge badge-secondary">'
-            "⏸️ 2차 AI 교열 비활성화</span></div>"
-        )
-    elif is_local_model(curr_verifier_model):
-        l_ok, l_present, l_ctx, l_summary = _cached_local_llm_status(
-            curr_verifier_model, settings.local_llm_base_url
-        )
-        if l_ok and l_present:
-            exaone_badge_html = (
-                f'<div style="margin-top:6px;"><span class="shadcn-badge badge-sky">'
-                f"🖥️ 로컬 GPU 연결 ({l_summary})</span></div>"
-            )
-        else:
-            fb_note = (curr_verifier_fallback_model or "").strip() or "없음"
-            exaone_badge_html = (
-                f'<div style="margin-top:6px;"><span class="shadcn-badge badge-warning">'
-                f"⚠️ 로컬 LLM 사용 불가 · 폴백: {fb_note}</span></div>"
-            )
-    elif verifier_uses_openrouter:
-        if (curr_openrouter_key or "").strip():
-            exaone_badge_html = '<div style="margin-top:6px;"><span class="shadcn-badge badge-sky">🟣 OpenRouter 2차 교열 연결됨</span></div>'
-        else:
-            exaone_badge_html = '<div style="margin-top:6px;"><span class="shadcn-badge badge-warning">⚠️ OpenRouter 키 필요</span></div>'
-    elif verifier_uses_exaone:
-        if has_exaone_key:
-            exaone_badge_html = f'<div style="margin-top:6px;"><span class="shadcn-badge badge-sky">🟢 K-EXAONE 2.5 연결 (effort: {curr_exaone_effort})</span></div>'
-        else:
-            exaone_badge_html = '<div style="margin-top:6px;"><span class="shadcn-badge badge-warning">⚠️ EXAONE 키 필요 (docs.exaone.ai)</span></div>'
-        if str(curr_exaone_effort).strip().lower() != "low":
-            exaone_badge_html += (
-                f'<div style="margin-top:4px;"><span class="shadcn-badge badge-warning">'
-                f"⚠️ EXAONE '{curr_exaone_effort}' 매우 느림 (low 권장)</span></div>"
-            )
-
-    if curr_auto_route_pdf:
-        exaone_badge_html += (
-            f'<div style="margin-top:4px;"><span class="shadcn-badge badge-secondary">'
-            f"📄 PDF 자동 라우팅 ({curr_pdf_routing_model})</span></div>"
-        )
-
-    vlm_display_short = curr_model
-
-    st.markdown(
-        f"""
-        <div class="sidebar-section-card">
-            <div class="sidebar-section-title">
-                <span>🤖 AI 엔진 구성</span>
-                {gemini_badge_html}
-            </div>
-            <div class="sidebar-kv-row">
-                <span class="sidebar-kv-label">1차 비전</span>
-                <span class="sidebar-kv-val">{vlm_display_short}</span>
-            </div>
-            <div class="sidebar-kv-row">
-                <span class="sidebar-kv-label">2차 교열</span>
-                <span class="sidebar-kv-val">{curr_verifier_model if curr_enable_ai_verification else 'OFF'}</span>
-            </div>
-            <div class="sidebar-kv-row">
-                <span class="sidebar-kv-label">해상도/보정</span>
-                <span class="sidebar-kv-val">{curr_media_resolution} · {curr_reocr_mode}</span>
-            </div>
-            <div class="sidebar-kv-row">
-                <span class="sidebar-kv-label">병렬 워커</span>
-                <span class="sidebar-kv-val">{curr_workers} threads</span>
-            </div>
-            {exaone_badge_html}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    st.caption("💡 모델·API 키·OpenRouter 설정은 상단 **[⚙️ AI 모델 · 설정]** 탭에서 간편하게 변경하세요.")
+        render_v1_sidebar_engine_card(ai_cfg, _cached_local_llm_status, settings.local_llm_base_url)
 
     stats = db.get_stats()
     st.markdown(
@@ -662,13 +645,30 @@ token_kpi_sub = f"지면당 평균 {avg_tokens_cnt:.0f} 토큰"
 if top_cost_est["total_cost_usd"] > 0:
     token_kpi_sub += f" · ${top_cost_est['total_cost_usd']:.4f}"
 
-is_mock_active = not has_vlm_credentials(curr_model, curr_gemini_key, curr_openrouter_key)
-ver_free_tag = " (무료)" if is_exaone_model(curr_verifier_model) else ""
-vlm_header_label = curr_model
-mode_badge = (
-    '<span class="shadcn-badge badge-secondary">🧪 Mock 시뮬레이션</span>'
-    if is_mock_active
-    else f'<span class="shadcn-badge badge-blue">OCR: {vlm_header_label}</span> <span class="shadcn-badge badge-sky">2차 교열: {curr_verifier_model if curr_enable_ai_verification else "OFF"}{ver_free_tag if curr_enable_ai_verification else ""}</span>'
+hero_desc_text, engine_pills_html = (
+    get_v2_header_badges_html(ai_cfg)
+    if curr_pipeline_version == "v2"
+    else get_v1_header_badges_html(ai_cfg)
+)
+
+pipeline_strip_html = (
+    '<div style="display:flex; align-items:center; flex-wrap:wrap; gap:6px;">'
+    '<span style="font-weight:600; color:#18181b;">⚡ v2 5-Phase 순차 GPU 파이프라인:</span>'
+    '<span class="shadcn-badge badge-blue">1A PP-DocLayoutV3 + 괘선</span>'
+    '<span class="shadcn-badge badge-sky">1B SoM 기사 그룹핑</span>'
+    '<span class="shadcn-badge badge-success">2A PaddleOCR-VL-1.6 초안</span>'
+    '<span class="shadcn-badge badge-success">2B 정밀 원문 전사</span>'
+    '<span class="shadcn-badge badge-sky">3 시각 대조 교열 · 한자 병기</span>'
+    '</div>'
+    if curr_pipeline_version == "v2"
+    else '<div style="display:flex; align-items:center; flex-wrap:wrap; gap:6px;">'
+    '<span style="font-weight:600; color:#18181b;">⚡ 무인 자동화 파이프라인:</span>'
+    '<span class="shadcn-badge badge-success">✓ 중복 지면 필터링</span>'
+    '<span class="shadcn-badge badge-success">✓ 적응형 크롭 재독해</span>'
+    '<span class="shadcn-badge badge-success">✓ 숫자·길이 가드레일</span>'
+    '<span class="shadcn-badge badge-success">✓ 연계 기사 병합</span>'
+    '<span class="shadcn-badge badge-sky">🈳 한자 독음 병기</span>'
+    '</div>'
 )
 
 st.markdown(
@@ -680,16 +680,12 @@ st.markdown(
                 <div>
                     <h1 class="shadcn-hero-title">국립경국대학교 신문사 AI 디지털 아카이브 스튜디오</h1>
                     <div class="shadcn-hero-desc">
-                        {curr_model} 비전 레이아웃 파싱 · {curr_verifier_model} 오독 자동 교열 · 한자-한글 병기 · 10배 딥 줌 검수
+                        {hero_desc_text}
                     </div>
                 </div>
             </div>
             <div class="studio-engine-pills">
-                <span class="ai-status-pulse"></span>
-                {mode_badge}
-                <span class="shadcn-badge badge-outline">해상도 {curr_media_resolution}</span>
-                <span class="shadcn-badge badge-outline">크롭 재독해 {curr_reocr_mode}</span>
-                <span class="shadcn-badge badge-outline">워커 {curr_workers}개</span>
+                {engine_pills_html}
             </div>
         </div>
         <div class="ai-kpi-grid">
@@ -715,14 +711,7 @@ st.markdown(
             </div>
         </div>
         <div class="studio-pipeline-strip">
-            <div style="display:flex; align-items:center; flex-wrap:wrap; gap:6px;">
-                <span style="font-weight:600; color:#18181b;">⚡ 무인 자동화 파이프라인:</span>
-                <span class="shadcn-badge badge-success">✓ 중복 지면 필터링</span>
-                <span class="shadcn-badge badge-success">✓ 적응형 크롭 재독해</span>
-                <span class="shadcn-badge badge-success">✓ 숫자·길이 가드레일</span>
-                <span class="shadcn-badge badge-success">✓ 연계 기사 병합</span>
-                <span class="shadcn-badge badge-sky">🈳 한자 독음 병기</span>
-            </div>
+            {pipeline_strip_html}
         </div>
     </div>
     """,
@@ -828,6 +817,40 @@ with tab_ingest:
             st.toast("폴더 스캔 결과가 최신 상태로 갱신되었습니다.", icon="🔄")
             st.rerun()
 
+    if curr_pipeline_version == "v2":
+        v2_q1, v2_q2 = st.columns([2.5, 1.2])
+        with v2_q1:
+            st.caption(
+                f"🚀 **v2 원격 클러스터 모드** (`{ai_cfg.get('v2_provider', 'runpod')}` · `{ai_cfg.get('v2_profile', 'v2-100k')}`): "
+                "등록된 입력 파일을 원격 GPU 서버로 즉시 Push할 수 있습니다."
+            )
+        with v2_q2:
+            if st.button("📤 원격 GPU 서버로 즉시 Push", width='stretch', key="btn_tab1_v2_quick_push"):
+                try:
+                    mirror_raw = str(st.session_state.get("txt_v2_mirror_dir") or "").strip()
+                    mirror_p = Path(mirror_raw) if mirror_raw else None
+                    sync_client = build_v2_storage_sync_from_cfg(ai_cfg, local_mirror_dir=mirror_p)
+                    has_target = bool(mirror_p is not None or str(ai_cfg.get("v2_remote_host") or "").strip())
+                    if not has_target:
+                        st.session_state["tab1_v2_push_err"] = (
+                            "원격 SSH 호스트(V2_REMOTE_HOST)가 설정되지 않았습니다. "
+                            "[⚙️ AI 모델 · 설정] 탭에서 호스트를 입력하거나 Tab 2의 로컬 미러 경로를 지정해 주세요."
+                        )
+                    else:
+                        is_dry = bool(st.session_state.get("chk_v2_sync_dry_run", False))
+                        push_res = sync_client.push_to_remote(dry_run=is_dry)
+                        mb = float(push_res.bytes_transferred) / (1024.0 * 1024.0)
+                        st.session_state["tab1_v2_push_msg"] = (
+                            f"📤 Push {'Dry-Run ' if is_dry else ''}완료: "
+                            f"전송 파일 {push_res.files_transferred}건 ({mb:.2f} MB) | DB 동기화={push_res.db_synced}"
+                        )
+                except Exception as push_err:
+                    st.session_state["tab1_v2_push_err"] = str(push_err)
+        if st.session_state.get("tab1_v2_push_msg"):
+            st.success(st.session_state.pop("tab1_v2_push_msg"))
+        if st.session_state.get("tab1_v2_push_err"):
+            st.error(f"원격 Push 안내: {st.session_state.pop('tab1_v2_push_err')}")
+
     # 감지된 파일 상세 내역 (아코디언)
     with st.expander(f"📋 감지된 지면 파일 상세 목록 ({scan_summary.total_files_count}건 보기)", expanded=False):
         all_scanned_items = scan_summary.new_files + scan_summary.duplicate_files + scan_summary.registered_files
@@ -879,7 +902,12 @@ with tab_ingest:
             with up_c2:
                 up_ai_verify = st.checkbox("🤖 AI 오독·오탈자 자동 교열 적용", value=curr_enable_ai_verification, key="up_verify")
             with up_c3:
-                use_mock_flag = st.checkbox("🧪 Mock 모드", value=is_mock_active, key="up_mock")
+                up_mock_default = (
+                    (str(ai_cfg.get("v2_provider") or "").strip().lower() == "local")
+                    if curr_pipeline_version == "v2"
+                    else is_mock_active
+                )
+                use_mock_flag = st.checkbox("🧪 Mock 모드", value=up_mock_default, key="up_mock")
 
             up_btn1, up_btn2 = st.columns(2)
             with up_btn1:
@@ -918,13 +946,6 @@ with tab_ingest:
                             "오른쪽 **[📥 data/input 폴더에 저장 및 배치 큐 등록]** 버튼을 눌러 대량 배치 큐로 처리해 주세요."
                         )
                     else:
-                        engine = build_vision_engine(ai_cfg, force_mock=use_mock_flag)
-                        verifier = build_text_verifier(
-                            ai_cfg,
-                            force_mock=use_mock_flag or target_verifier_model.startswith("mock"),
-                            model_override=target_verifier_model,
-                        )
-
                         direct_out_input_dir = settings.dataset_input_dir / "direct_uploads"
                         direct_out_input_dir.mkdir(parents=True, exist_ok=True)
                         direct_tasks: List[Dict[str, Any]] = []
@@ -949,6 +970,10 @@ with tab_ingest:
                                 else:
                                     extracted = import_newspaper_document(src_p, direct_out_input_dir)
                                     for ex_p in extracted:
+                                        if ex_p.resolve().parent == temp_extract_dir.resolve():
+                                            stored_ex = direct_out_input_dir / ex_p.name
+                                            shutil.copy2(ex_p, stored_ex)
+                                            ex_p = stored_ex
                                         direct_tasks.append({
                                             "label": ex_p.name,
                                             "reg_path": ex_p,
@@ -964,251 +989,41 @@ with tab_ingest:
                         s_text = st.empty()
                         results_table = []
 
-                        try:
+                        if curr_pipeline_version == "v2":
+                            v2_orch = build_v2_orchestrator_from_ui_config(
+                                db,
+                                ai_cfg,
+                                phase="all",
+                                mock_mode=bool(use_mock_flag),
+                                real_stage1a=bool(st.session_state.get("chk_v2_real_stage1a", False)),
+                                auto_stop=False,
+                                external_managed=(
+                                    str(ai_cfg.get("v2_execution_mode") or "on_pod").strip().lower()
+                                    == "remote_tunnel"
+                                    or bool(st.session_state.get("chk_v2_external_managed", False))
+                                ),
+                            )
                             for idx, item in enumerate(direct_tasks):
                                 lbl = item["label"]
-                                reg_path: Path = item["reg_path"]
-                                pdf_idx: int = item["pdf_idx"]
-                                s_text.text(f"[{idx+1}/{len(direct_tasks)}] '{lbl}' 지면 분석 중...")
+                                reg_path = item["reg_path"]
+                                pdf_idx = int(item["pdf_idx"])
+                                page_num_hint = item["page_num_hint"]
+                                s_text.text(f"[{idx+1}/{len(direct_tasks)}] '{lbl}' v2 순차 AI 분석 중...")
                                 try:
-                                    embedded_images = None
-                                    probe = None
-                                    if item["is_pdf"]:
-                                        probe, raw_img = probe_pdf_page(reg_path, page_idx=pdf_idx, scale=render_scale)
-                                        embedded_images = probe.embedded_images
-                                    else:
-                                        with Image.open(reg_path) as _raw:
-                                            raw_img = _raw.convert("RGB")
-
-                                    is_digital_pdf = bool(
-                                        item["is_pdf"] and probe is not None and not probe.is_scanned_page
-                                    )
-                                    if use_preproc:
-                                        vlm_img, archive_img, applied_angle = preprocess_for_ocr_and_archive(
-                                            raw_img, is_digital_pdf=is_digital_pdf
-                                        )
-                                    else:
-                                        vlm_img = archive_img = raw_img
-                                        applied_angle = 0.0
-
-                                    path_hints_obj = parse_path_hints(reg_path)
-                                    page_hints = {
-                                        "issue_date": path_hints_obj.issue_date,
-                                        "page_num": item["page_num_hint"] or path_hints_obj.page_num,
-                                        "issue_number": path_hints_obj.issue_number,
-                                    }
-                                    digital_hint = None
-                                    if probe and probe.has_digital_text and not probe.is_scanned_page and probe.extracted_text:
-                                        if is_clean_extracted_text(probe.extracted_text):
-                                            digital_hint = probe.extracted_text
-
                                     db.register_files([reg_path], auto_dedup=True)
                                     base_tid = make_task_id(reg_path)
                                     db_tid = (
                                         f"{base_tid}_p{pdf_idx + 1:02d}"
-                                        if (item["is_pdf"] and item["page_num_hint"] is not None)
+                                        if (item["is_pdf"] and page_num_hint is not None)
                                         else base_tid
                                     )
-
-                                    res = engine.analyze_page(
-                                        vlm_img,
-                                        system_instruction=curr_custom_sys_prompt,
-                                        page_hints=page_hints,
-                                        digital_text_hint=digital_hint,
-                                        is_pdf_source=bool(item["is_pdf"]),
-                                    )
-                                    res.applied_deskew_angle = float(applied_angle)
-                                    ubm = getattr(res, "_usage_by_model", None) or {}
-                                    if ubm:
-                                        for m_name, mu in ubm.items():
-                                            c_type = "vlm_layout" if m_name == engine.model_name else "vlm_grounding_visual"
-                                            db.record_usage(
-                                                task_id=db_tid,
-                                                call_type=c_type,
-                                                model=m_name,
-                                                prompt_tokens=mu.get("prompt_tokens", 0),
-                                                output_tokens=mu.get("output_tokens", 0),
-                                                total_tokens=mu.get("total_tokens", 0),
-                                            )
-                                    else:
-                                        u_vlm = getattr(res, "_usage", None) or getattr(engine, "last_usage", None)
-                                        if u_vlm and u_vlm.get("total_tokens", 0) > 0:
-                                            db.record_usage(
-                                                task_id=db_tid,
-                                                call_type="vlm_layout",
-                                                model=engine.model_name,
-                                                prompt_tokens=u_vlm.get("prompt_tokens", 0),
-                                                output_tokens=u_vlm.get("output_tokens", 0),
-                                                total_tokens=u_vlm.get("total_tokens", 0),
-                                            )
-
-                                    pdf_reference_texts: Dict[str, str] = {}
-                                    if probe and probe.has_digital_text and not probe.is_scanned_page and item["is_pdf"]:
-                                        try:
-                                            with pdfium.PdfDocument(str(reg_path)) as doc:
-                                                pdf_page = doc[pdf_idx]
-                                                for art in res.articles:
-                                                    if art.layout_segments:
-                                                        b_texts = [
-                                                            extract_pdf_box_text(pdf_page, seg.box)
-                                                            for seg in art.layout_segments
-                                                            if seg.box
-                                                        ]
-                                                        dig_full = "\n".join(t for t in b_texts if t).strip()
-                                                        if dig_full and is_clean_extracted_text(dig_full):
-                                                            pdf_reference_texts[art.id] = dig_full
-                                                            if len(dig_full) > 40 and len((art.body_text or "").strip()) < 20:
-                                                                art.body_text = dig_full
-                                        except Exception:
-                                            pass
-
-                                    if not use_mock_flag and curr_reocr_mode != "off":
-                                        s_text.text(f"[{idx+1}/{len(direct_tasks)}] '{lbl}' 1.5차 정밀 크롭 재독해 중...")
-                                        res, reocr_stats = engine.refine_page_articles(vlm_img, res, mode=curr_reocr_mode)
-                                        ru = (reocr_stats or {}).get("usage") or {}
-                                        if ru.get("total_tokens", 0) > 0:
-                                            db.record_usage(
-                                                task_id=db_tid,
-                                                call_type="vlm_precision_reocr",
-                                                model=getattr(engine, "reocr_model", engine.model_name),
-                                                prompt_tokens=ru.get("prompt_tokens", 0),
-                                                output_tokens=ru.get("output_tokens", 0),
-                                                total_tokens=ru.get("total_tokens", 0),
-                                            )
-
-                                    raw_res = res.model_copy(deep=True)
-                                    v_sum = None
-
-                                    if up_ai_verify and not verifier.mock_mode:
-                                        s_text.text(f"[{idx+1}/{len(direct_tasks)}] '{lbl}' 2차 AI 교열 중 ({verifier.model_name})...")
-                                        try:
-                                            async def _run_direct_verify():
-                                                cur_v = verifier
-                                                fb_v = None
-                                                try:
-                                                    p_to = max(30.0, float(getattr(settings, "verifier_page_timeout_sec", 360.0)))
-                                                    if is_exaone_model(cur_v.model_name):
-                                                        p_to = max(p_to, 720.0)
-                                                    try:
-                                                        up_res, page_sum = await asyncio.wait_for(
-                                                            cur_v.verify_page_articles_batch_async(
-                                                                res,
-                                                                reference_texts=pdf_reference_texts or None,
-                                                                page_deadline_sec=max(15.0, p_to - 15.0) if is_exaone_model(cur_v.model_name) else None,
-                                                            ),
-                                                            timeout=p_to,
-                                                        )
-                                                    except Exception as loc_err:
-                                                        fb_model = (curr_verifier_fallback_model or "").strip()
-                                                        can_fb = (
-                                                            is_local_model(cur_v.model_name)
-                                                            and is_local_connection_error(loc_err)
-                                                            and fb_model
-                                                            and not is_local_model(fb_model)
-                                                            and (not is_exaone_model(fb_model) or bool((curr_exaone_key or "").strip()))
-                                                            and (not is_openrouter_model(fb_model) or bool((curr_openrouter_key or "").strip()))
-                                                        )
-                                                        if not can_fb:
-                                                            raise
-                                                        fb_v = build_text_verifier(ai_cfg, model_override=fb_model)
-                                                        cur_v = fb_v
-                                                        up_res, page_sum = await asyncio.wait_for(
-                                                            cur_v.verify_page_articles_batch_async(
-                                                                res,
-                                                                reference_texts=pdf_reference_texts or None,
-                                                                page_deadline_sec=max(15.0, p_to - 15.0) if is_exaone_model(cur_v.model_name) else None,
-                                                            ),
-                                                            timeout=p_to,
-                                                        )
-
-                                                    cap_use: Dict[str, Any] = {}
-                                                    if any((va.caption or "").strip() for va in (up_res.visual_assets or [])):
-                                                        try:
-                                                            up_res, cap_use = await asyncio.wait_for(
-                                                                cur_v.verify_page_captions_async(up_res),
-                                                                timeout=min(60.0, p_to),
-                                                            )
-                                                        except Exception:
-                                                            cap_use = {}
-                                                    return up_res, page_sum, cur_v.model_name, getattr(cur_v, "last_usage", None), cap_use
-                                                finally:
-                                                    try:
-                                                        await verifier.aclose()
-                                                    except Exception:
-                                                        pass
-                                                    if fb_v is not None:
-                                                        try:
-                                                            await fb_v.aclose()
-                                                        except Exception:
-                                                            pass
-
-                                            res, v_sum, used_v_model, v_last_usage, cap_usage = asyncio.run(_run_direct_verify())
-                                            vu = getattr(v_sum, "total_usage", None) or v_last_usage
-                                            if vu and vu.get("total_tokens", 0) > 0:
-                                                db.record_usage(
-                                                    task_id=db_tid,
-                                                    call_type="ai_verification",
-                                                    model=used_v_model,
-                                                    prompt_tokens=vu.get("prompt_tokens", 0),
-                                                    output_tokens=vu.get("output_tokens", 0),
-                                                    total_tokens=vu.get("total_tokens", 0),
-                                                )
-                                            if cap_usage and int(cap_usage.get("total_tokens", 0) or 0) > 0:
-                                                db.record_usage(
-                                                    task_id=db_tid,
-                                                    call_type="caption_verification",
-                                                    model=used_v_model,
-                                                    prompt_tokens=int(cap_usage.get("prompt_tokens", 0) or 0),
-                                                    output_tokens=int(cap_usage.get("output_tokens", 0) or 0),
-                                                    total_tokens=int(cap_usage.get("total_tokens", 0) or 0),
-                                                )
-                                        except Exception as v_err:
-                                            st.warning(f"'{lbl}' AI 교열 경고(1차 원문 유지): {v_err}")
-
-                                    res = annotate_page_hanja(res)
-                                    if item["page_num_hint"] and not res.page_num:
-                                        res.page_num = item["page_num_hint"]
-
-                                    if res.issue_date:
-                                        date_str = sanitize_filename(str(res.issue_date).replace(".", "-").replace("/", "-"), max_len=24)
-                                        p_str = f"p{res.page_num:02d}" if res.page_num else f"p{pdf_idx + 1:02d}"
-                                        out_folder = f"{date_str}_{p_str}"
-                                    else:
-                                        out_folder = sanitize_filename(db_tid, max_len=60)
-                                    out_dir = settings.dataset_output_dir / out_folder
-                                    existing_owner = db.find_task_by_output_dir(out_dir)
-                                    if existing_owner is not None and existing_owner.task_id != db_tid:
-                                        out_dir = settings.dataset_output_dir / f"{out_folder}_{sanitize_filename(db_tid, max_len=24)}"
-
-                                    save_page_assets(
-                                        image=archive_img,
-                                        page_result=res,
-                                        output_dir=out_dir,
-                                        padding_ratio=curr_padding_ratio,
-                                        raw_page_result=raw_res if up_ai_verify else None,
-                                        verification_summary=v_sum,
-                                        embedded_images=embedded_images,
-                                    )
-
-                                    search_engine.index_page_articles(res, out_dir)
-                                    flagged_reasons = [
-                                        f"[{r.article_id}] {r.reinspection_reason or '원문 훼손 의심'}"
-                                        for r in (v_sum.articles_reports if v_sum is not None else [])
-                                        if r.needs_reinspection
-                                    ]
-                                    needs_rev = bool(flagged_reasons)
-                                    reinspection_reason = " | ".join(flagged_reasons)[:600] if flagged_reasons else None
-                                    db.set_task_status(
+                                    res, out_dir = v2_orch.analyze_single_file_v2_sync(
+                                        file_path=reg_path,
                                         task_id=db_tid,
-                                        status="needs_review" if needs_rev else "completed",
-                                        issue_date=res.issue_date,
-                                        page_num=res.page_num,
-                                        output_dir=str(out_dir),
-                                        error_message=reinspection_reason if needs_rev else None,
-                                        review_notes=reinspection_reason if needs_rev else None,
-                                        clear_error=(not needs_rev),
+                                        page_num_hint=page_num_hint,
+                                        pdf_idx=pdf_idx,
                                     )
-
+                                    search_engine.index_page_articles(res, out_dir)
                                     results_table.append({
                                         "대상": lbl,
                                         "발행일": res.issue_date or "-",
@@ -1218,15 +1033,280 @@ with tab_ingest:
                                         "저장 폴더": out_dir.name,
                                     })
                                 except Exception as e:
-                                    st.error(f"'{lbl}' 처리 실패: {e}")
-
+                                    st.error(f"'{lbl}' v2 처리 실패: {e}")
                                 p_bar.progress((idx + 1) / len(direct_tasks))
-                        finally:
-                            verifier.close()
+                        else:
+                            engine = build_vision_engine(ai_cfg, force_mock=use_mock_flag)
+                            verifier = build_text_verifier(
+                                ai_cfg,
+                                force_mock=use_mock_flag or target_verifier_model.startswith("mock"),
+                                model_override=target_verifier_model,
+                            )
+
+                            try:
+                                for idx, item in enumerate(direct_tasks):
+                                    lbl = item["label"]
+                                    reg_path: Path = item["reg_path"]
+                                    pdf_idx: int = item["pdf_idx"]
+                                    s_text.text(f"[{idx+1}/{len(direct_tasks)}] '{lbl}' 지면 분석 중...")
+                                    try:
+                                        embedded_images = None
+                                        probe = None
+                                        if item["is_pdf"]:
+                                            probe, raw_img = probe_pdf_page(reg_path, page_idx=pdf_idx, scale=render_scale)
+                                            embedded_images = probe.embedded_images
+                                        else:
+                                            with Image.open(reg_path) as _raw:
+                                                raw_img = _raw.convert("RGB")
+
+                                        is_digital_pdf = bool(
+                                            item["is_pdf"] and probe is not None and not probe.is_scanned_page
+                                        )
+                                        if use_preproc:
+                                            vlm_img, archive_img, applied_angle = preprocess_for_ocr_and_archive(
+                                                raw_img, is_digital_pdf=is_digital_pdf
+                                            )
+                                        else:
+                                            vlm_img = archive_img = raw_img
+                                            applied_angle = 0.0
+
+                                        path_hints_obj = parse_path_hints(reg_path)
+                                        page_hints = {
+                                            "issue_date": path_hints_obj.issue_date,
+                                            "page_num": item["page_num_hint"] or path_hints_obj.page_num,
+                                            "issue_number": path_hints_obj.issue_number,
+                                        }
+                                        digital_hint = None
+                                        if probe and probe.has_digital_text and not probe.is_scanned_page and probe.extracted_text:
+                                            if is_clean_extracted_text(probe.extracted_text):
+                                                digital_hint = probe.extracted_text
+
+                                        db.register_files([reg_path], auto_dedup=True)
+                                        base_tid = make_task_id(reg_path)
+                                        db_tid = (
+                                            f"{base_tid}_p{pdf_idx + 1:02d}"
+                                            if (item["is_pdf"] and item["page_num_hint"] is not None)
+                                            else base_tid
+                                        )
+
+                                        res = engine.analyze_page(
+                                            vlm_img,
+                                            system_instruction=curr_custom_sys_prompt,
+                                            page_hints=page_hints,
+                                            digital_text_hint=digital_hint,
+                                            is_pdf_source=bool(item["is_pdf"]),
+                                        )
+                                        res.applied_deskew_angle = float(applied_angle)
+                                        ubm = getattr(res, "_usage_by_model", None) or {}
+                                        if ubm:
+                                            for m_name, mu in ubm.items():
+                                                c_type = "vlm_layout" if m_name == engine.model_name else "vlm_grounding_visual"
+                                                db.record_usage(
+                                                    task_id=db_tid,
+                                                    call_type=c_type,
+                                                    model=m_name,
+                                                    prompt_tokens=mu.get("prompt_tokens", 0),
+                                                    output_tokens=mu.get("output_tokens", 0),
+                                                    total_tokens=mu.get("total_tokens", 0),
+                                                )
+                                        else:
+                                            u_vlm = getattr(res, "_usage", None) or getattr(engine, "last_usage", None)
+                                            if u_vlm and u_vlm.get("total_tokens", 0) > 0:
+                                                db.record_usage(
+                                                    task_id=db_tid,
+                                                    call_type="vlm_layout",
+                                                    model=engine.model_name,
+                                                    prompt_tokens=u_vlm.get("prompt_tokens", 0),
+                                                    output_tokens=u_vlm.get("output_tokens", 0),
+                                                    total_tokens=u_vlm.get("total_tokens", 0),
+                                                )
+
+                                        pdf_reference_texts: Dict[str, str] = {}
+                                        if probe and probe.has_digital_text and not probe.is_scanned_page and item["is_pdf"]:
+                                            try:
+                                                with pdfium.PdfDocument(str(reg_path)) as doc:
+                                                    pdf_page = doc[pdf_idx]
+                                                    for art in res.articles:
+                                                        if art.layout_segments:
+                                                            b_texts = [
+                                                                extract_pdf_box_text(pdf_page, seg.box)
+                                                                for seg in art.layout_segments
+                                                                if seg.box
+                                                            ]
+                                                            dig_full = "\n".join(t for t in b_texts if t).strip()
+                                                            if dig_full and is_clean_extracted_text(dig_full):
+                                                                pdf_reference_texts[art.id] = dig_full
+                                                                if len(dig_full) > 40 and len((art.body_text or "").strip()) < 20:
+                                                                    art.body_text = dig_full
+                                            except Exception:
+                                                pass
+
+                                        if not use_mock_flag and curr_reocr_mode != "off":
+                                            s_text.text(f"[{idx+1}/{len(direct_tasks)}] '{lbl}' 1.5차 정밀 크롭 재독해 중...")
+                                            res, reocr_stats = engine.refine_page_articles(vlm_img, res, mode=curr_reocr_mode)
+                                            ru = (reocr_stats or {}).get("usage") or {}
+                                            if ru.get("total_tokens", 0) > 0:
+                                                db.record_usage(
+                                                    task_id=db_tid,
+                                                    call_type="vlm_precision_reocr",
+                                                    model=getattr(engine, "reocr_model", engine.model_name),
+                                                    prompt_tokens=ru.get("prompt_tokens", 0),
+                                                    output_tokens=ru.get("output_tokens", 0),
+                                                    total_tokens=ru.get("total_tokens", 0),
+                                                )
+
+                                        raw_res = res.model_copy(deep=True)
+                                        v_sum = None
+
+                                        if up_ai_verify and not verifier.mock_mode:
+                                            s_text.text(f"[{idx+1}/{len(direct_tasks)}] '{lbl}' 2차 AI 교열 중 ({verifier.model_name})...")
+                                            try:
+                                                async def _run_direct_verify():
+                                                    cur_v = verifier
+                                                    fb_v = None
+                                                    try:
+                                                        p_to = max(30.0, float(getattr(settings, "verifier_page_timeout_sec", 360.0)))
+                                                        if is_exaone_model(cur_v.model_name):
+                                                            p_to = max(p_to, 720.0)
+                                                        try:
+                                                            up_res, page_sum = await asyncio.wait_for(
+                                                                cur_v.verify_page_articles_batch_async(
+                                                                    res,
+                                                                    reference_texts=pdf_reference_texts or None,
+                                                                    page_deadline_sec=max(15.0, p_to - 15.0) if is_exaone_model(cur_v.model_name) else None,
+                                                                ),
+                                                                timeout=p_to,
+                                                            )
+                                                        except Exception as loc_err:
+                                                            fb_model = (curr_verifier_fallback_model or "").strip()
+                                                            can_fb = (
+                                                                is_local_model(cur_v.model_name)
+                                                                and is_local_connection_error(loc_err)
+                                                                and fb_model
+                                                                and not is_local_model(fb_model)
+                                                                and (not is_exaone_model(fb_model) or bool((curr_exaone_key or "").strip()))
+                                                                and (not is_openrouter_model(fb_model) or bool((curr_openrouter_key or "").strip()))
+                                                            )
+                                                            if not can_fb:
+                                                                raise
+                                                            fb_v = build_text_verifier(ai_cfg, model_override=fb_model)
+                                                            cur_v = fb_v
+                                                            up_res, page_sum = await asyncio.wait_for(
+                                                                cur_v.verify_page_articles_batch_async(
+                                                                    res,
+                                                                    reference_texts=pdf_reference_texts or None,
+                                                                    page_deadline_sec=max(15.0, p_to - 15.0) if is_exaone_model(cur_v.model_name) else None,
+                                                                ),
+                                                                timeout=p_to,
+                                                            )
+
+                                                        cap_use: Dict[str, Any] = {}
+                                                        if any((va.caption or "").strip() for va in (up_res.visual_assets or [])):
+                                                            try:
+                                                                up_res, cap_use = await asyncio.wait_for(
+                                                                    cur_v.verify_page_captions_async(up_res),
+                                                                    timeout=min(60.0, p_to),
+                                                                )
+                                                            except Exception:
+                                                                cap_use = {}
+                                                        return up_res, page_sum, cur_v.model_name, getattr(cur_v, "last_usage", None), cap_use
+                                                    finally:
+                                                        try:
+                                                            await verifier.aclose()
+                                                        except Exception:
+                                                            pass
+                                                        if fb_v is not None:
+                                                            try:
+                                                                await fb_v.aclose()
+                                                            except Exception:
+                                                                pass
+
+                                                res, v_sum, used_v_model, v_last_usage, cap_usage = asyncio.run(_run_direct_verify())
+                                                vu = getattr(v_sum, "total_usage", None) or v_last_usage
+                                                if vu and vu.get("total_tokens", 0) > 0:
+                                                    db.record_usage(
+                                                        task_id=db_tid,
+                                                        call_type="ai_verification",
+                                                        model=used_v_model,
+                                                        prompt_tokens=vu.get("prompt_tokens", 0),
+                                                        output_tokens=vu.get("output_tokens", 0),
+                                                        total_tokens=vu.get("total_tokens", 0),
+                                                    )
+                                                if cap_usage and int(cap_usage.get("total_tokens", 0) or 0) > 0:
+                                                    db.record_usage(
+                                                        task_id=db_tid,
+                                                        call_type="caption_verification",
+                                                        model=used_v_model,
+                                                        prompt_tokens=int(cap_usage.get("prompt_tokens", 0) or 0),
+                                                        output_tokens=int(cap_usage.get("output_tokens", 0) or 0),
+                                                        total_tokens=int(cap_usage.get("total_tokens", 0) or 0),
+                                                    )
+                                            except Exception as v_err:
+                                                st.warning(f"'{lbl}' AI 교열 경고(1차 원문 유지): {v_err}")
+
+                                        res = annotate_page_hanja(res)
+                                        if item["page_num_hint"] and not res.page_num:
+                                            res.page_num = item["page_num_hint"]
+
+                                        if res.issue_date:
+                                            date_str = sanitize_filename(str(res.issue_date).replace(".", "-").replace("/", "-"), max_len=24)
+                                            p_str = f"p{res.page_num:02d}" if res.page_num else f"p{pdf_idx + 1:02d}"
+                                            out_folder = f"{date_str}_{p_str}"
+                                        else:
+                                            out_folder = sanitize_filename(db_tid, max_len=60)
+                                        out_dir = settings.dataset_output_dir / out_folder
+                                        existing_owner = db.find_task_by_output_dir(out_dir)
+                                        if existing_owner is not None and existing_owner.task_id != db_tid:
+                                            out_dir = settings.dataset_output_dir / f"{out_folder}_{sanitize_filename(db_tid, max_len=24)}"
+
+                                        save_page_assets(
+                                            image=archive_img,
+                                            page_result=res,
+                                            output_dir=out_dir,
+                                            padding_ratio=curr_padding_ratio,
+                                            raw_page_result=raw_res if up_ai_verify else None,
+                                            verification_summary=v_sum,
+                                            embedded_images=embedded_images,
+                                        )
+
+                                        search_engine.index_page_articles(res, out_dir)
+                                        flagged_reasons = [
+                                            f"[{r.article_id}] {r.reinspection_reason or '원문 훼손 의심'}"
+                                            for r in (v_sum.articles_reports if v_sum is not None else [])
+                                            if r.needs_reinspection
+                                        ]
+                                        needs_rev = bool(flagged_reasons)
+                                        reinspection_reason = " | ".join(flagged_reasons)[:600] if flagged_reasons else None
+                                        db.set_task_status(
+                                            task_id=db_tid,
+                                            status="needs_review" if needs_rev else "completed",
+                                            issue_date=res.issue_date,
+                                            page_num=res.page_num,
+                                            output_dir=str(out_dir),
+                                            error_message=reinspection_reason if needs_rev else None,
+                                            review_notes=reinspection_reason if needs_rev else None,
+                                            clear_error=(not needs_rev),
+                                        )
+
+                                        results_table.append({
+                                            "대상": lbl,
+                                            "발행일": res.issue_date or "-",
+                                            "면수": f"{res.page_num}면" if res.page_num else "-",
+                                            "기사 수": len(res.articles),
+                                            "시각 자산 수": len(res.visual_assets),
+                                            "저장 폴더": out_dir.name,
+                                        })
+                                    except Exception as e:
+                                        st.error(f"'{lbl}' 처리 실패: {e}")
+
+                                    p_bar.progress((idx + 1) / len(direct_tasks))
+                            finally:
+                                verifier.close()
 
                         auto_merged = find_and_merge_continued_articles(settings.dataset_output_dir)
 
                         s_text.text("모든 지면 분석 완료!")
+                        _load_archive_docs_cached.clear()
                         get_cached_scan(settings.dataset_input_dir, force_refresh=True)
                         st.success(f"총 {len(results_table)}개 지면 처리 완료! (지면 간 연계 기사 {len(auto_merged)}건 자동 병합됨)")
                         st.dataframe(results_table, width='stretch')
@@ -1347,67 +1427,9 @@ with tab_batch:
     st.progress(prog_pct, text=f"전체 아카이빙 완료 진행률: {prog_pct * 100:.1f}% ({comp}/{tot} 지면)")
 
     st.markdown("---")
-    st.markdown("##### 🚀 배치 작업 실행 및 제어")
-
-    b_act1, b_act_w, b_act2, b_act_stop, b_act3, b_act4 = st.columns([0.9, 1.1, 1.5, 0.9, 0.9, 0.9])
-
-    with b_act1:
-        batch_n = st.selectbox("배치 처리 수량", options=[1, 2, 3, 5, 10, 25, 50, 100, 200], index=3)
-
-    with b_act_w:
-        active_workers = st.slider(
-            "⚡ 동시 워커 수",
-            min_value=1,
-            max_value=10,
-            value=curr_workers,
-            key="tab2_workers_slider",
-            help="비동기로 병렬 처리할 작업자(스레드) 수입니다. API 동시 호출 및 이미지 크롭/OCR 속도를 제어합니다.",
-        )
-        if active_workers != st.session_state.get("custom_workers"):
-            st.session_state["custom_workers"] = active_workers
 
     batch_snap = batch_mgr.snapshot()
     is_batch_active = bool(batch_snap["is_running"])
-
-    with b_act2:
-        btn_label = f"▶️ AI 배치 시작하기 ({batch_n}건 / 워커 {active_workers}개)"
-        if st.button(btn_label, type="primary", width='stretch', key="btn_run_batch_main", disabled=is_batch_active):
-            engine = build_vision_engine(ai_cfg)
-
-            orchestrator = BatchOrchestrator(
-                db=db,
-                engine=engine,
-                max_workers=active_workers,
-                padding_ratio=curr_padding_ratio,
-                max_retries=curr_max_retries,
-                enable_ai_verification=curr_enable_ai_verification,
-                verifier_model=curr_verifier_model,
-                reocr_mode=curr_reocr_mode,
-                exaone_api_key=curr_exaone_key,
-                exaone_reasoning_effort=curr_exaone_effort,
-                custom_system_instruction=curr_custom_sys_prompt,
-                custom_verifier_prompt=curr_custom_ver_prompt,
-                output_dir=settings.dataset_output_dir,
-                log_callback=batch_mgr.append_log,
-                progress_callback=batch_mgr.update_progress,
-                openrouter_api_key=curr_openrouter_key,
-                openrouter_base_url=curr_openrouter_base_url,
-            )
-
-            batch_mgr.start(
-                orchestrator=orchestrator,
-                limit=batch_n,
-                auto_dedup=True,
-                auto_merge_continuity=True,
-            )
-            batch_mgr.append_log(f"⚡ 백그라운드 병렬 워커 {active_workers}개로 {batch_n}개 지면 배치를 시작합니다.")
-            st.rerun()
-
-    with b_act_stop:
-        if st.button("⏹️ 배치 중지", width='stretch', key="btn_stop_batch_main", disabled=not is_batch_active):
-            if batch_mgr.request_stop():
-                st.toast("안전 중지 요청을 전송했습니다. 진행 중인 지면 저장 후 중단됩니다.", icon="⏹️")
-            st.rerun()
 
     @st.fragment(run_every=1.5 if is_batch_active else None)
     def render_live_batch_monitor():
@@ -1416,6 +1438,7 @@ with tab_batch:
         is_now_running = bool(snap["is_running"])
         st.session_state["_batch_was_running"] = is_now_running
         if was_running and not is_now_running:
+            _load_archive_docs_cached.clear()
             st.rerun(scope="app")
 
         done_c, total_c, desc_s = snap["progress"]
@@ -1441,19 +1464,93 @@ with tab_batch:
             )
             st.markdown(f'<div class="live-console-box">{lines_html}</div>', unsafe_allow_html=True)
 
-    render_live_batch_monitor()
+    if curr_pipeline_version == "v2":
+        render_v2_batch_control_and_remote_center(db, ai_cfg, batch_mgr)
+        render_live_batch_monitor()
+        r_v2_c1, r_v2_c2 = st.columns(2)
+        with r_v2_c1:
+            if st.button("🔄 실패 건 재시도하기", width='stretch', key="btn_reset_failed"):
+                reset_c = db.reset_failed_tasks()
+                st.toast(f"실패했던 작업 {reset_c}건이 대기 상태로 다시 등록되었습니다.", icon="🔄")
+                st.rerun()
+        with r_v2_c2:
+            if st.button("🧹 중복 큐 정리하기", width='stretch', key="btn_dedup_batch_tab"):
+                res = db.deduplicate_tasks()
+                st.toast(f"중복 작업 {res.get('deleted_count', 0)}건이 안전하게 정리되었습니다.", icon="🧹")
+                st.rerun()
+    else:
+        st.markdown("##### 🚀 배치 작업 실행 및 제어")
 
-    with b_act3:
-        if st.button("🔄 실패 건 재시도하기", width='stretch', key="btn_reset_failed"):
-            reset_c = db.reset_failed_tasks()
-            st.toast(f"실패했던 작업 {reset_c}건이 대기 상태로 다시 등록되었습니다.", icon="🔄")
-            st.rerun()
+        b_act1, b_act_w, b_act2, b_act_stop, b_act3, b_act4 = st.columns([0.9, 1.1, 1.5, 0.9, 0.9, 0.9])
 
-    with b_act4:
-        if st.button("🧹 중복 큐 정리하기", width='stretch', key="btn_dedup_batch_tab"):
-            res = db.deduplicate_tasks()
-            st.toast(f"중복 작업 {res.get('deleted_count', 0)}건이 안전하게 정리되었습니다.", icon="🧹")
-            st.rerun()
+        with b_act1:
+            batch_n = st.selectbox("배치 처리 수량", options=[1, 2, 3, 5, 10, 25, 50, 100, 200], index=3)
+
+        with b_act_w:
+            active_workers = st.slider(
+                "⚡ 동시 워커 수",
+                min_value=1,
+                max_value=10,
+                value=curr_workers,
+                key="tab2_workers_slider",
+                help="비동기로 병렬 처리할 작업자(스레드) 수입니다. API 동시 호출 및 이미지 크롭/OCR 속도를 제어합니다.",
+            )
+            if active_workers != st.session_state.get("custom_workers"):
+                st.session_state["custom_workers"] = active_workers
+
+        with b_act2:
+            btn_label = f"▶️ AI 배치 시작하기 ({batch_n}건 / 워커 {active_workers}개)"
+            if st.button(btn_label, type="primary", width='stretch', key="btn_run_batch_main", disabled=is_batch_active):
+                engine = build_vision_engine(ai_cfg)
+
+                orchestrator = BatchOrchestrator(
+                    db=db,
+                    engine=engine,
+                    max_workers=active_workers,
+                    padding_ratio=curr_padding_ratio,
+                    max_retries=curr_max_retries,
+                    enable_ai_verification=curr_enable_ai_verification,
+                    verifier_model=curr_verifier_model,
+                    reocr_mode=curr_reocr_mode,
+                    exaone_api_key=curr_exaone_key,
+                    exaone_reasoning_effort=curr_exaone_effort,
+                    custom_system_instruction=curr_custom_sys_prompt,
+                    custom_verifier_prompt=curr_custom_ver_prompt,
+                    output_dir=settings.dataset_output_dir,
+                    log_callback=batch_mgr.append_log,
+                    progress_callback=batch_mgr.update_progress,
+                    openrouter_api_key=curr_openrouter_key,
+                    openrouter_base_url=curr_openrouter_base_url,
+                )
+
+                batch_mgr.start(
+                    orchestrator=orchestrator,
+                    limit=batch_n,
+                    auto_dedup=True,
+                    auto_merge_continuity=True,
+                )
+                batch_mgr.append_log(f"⚡ 백그라운드 병렬 워커 {active_workers}개로 {batch_n}개 지면 배치를 시작합니다.")
+                st.rerun()
+
+        with b_act_stop:
+            if st.button("⏹️ 배치 중지", width='stretch', key="btn_stop_batch_main", disabled=not is_batch_active):
+                if batch_mgr.request_stop():
+                    st.toast("안전 중지 요청을 전송했습니다. 진행 중인 지면 저장 후 중단됩니다.", icon="⏹️")
+                st.rerun()
+
+        render_live_batch_monitor()
+
+        with b_act3:
+            if st.button("🔄 실패 건 재시도하기", width='stretch', key="btn_reset_failed"):
+                reset_c = db.reset_failed_tasks()
+                st.toast(f"실패했던 작업 {reset_c}건이 대기 상태로 다시 등록되었습니다.", icon="🔄")
+                st.rerun()
+
+        with b_act4:
+            if st.button("🧹 중복 큐 정리하기", width='stretch', key="btn_dedup_batch_tab"):
+                res = db.deduplicate_tasks()
+                st.toast(f"중복 작업 {res.get('deleted_count', 0)}건이 안전하게 정리되었습니다.", icon="🧹")
+                st.rerun()
 
     st.markdown("---")
     queue_hdr_col1, queue_hdr_col2 = st.columns([3, 1])
@@ -1507,6 +1604,7 @@ with tab_batch:
                 rows.append({
                     "작업 ID": t.task_id,
                     "상태": st_text,
+                    "v2 단계": getattr(t, "v2_phase", "pending"),
                     "발행일": t.issue_date or "-",
                     "면수": f"{t.page_num}면" if t.page_num else "-",
                     "재시도": t.retry_count,
@@ -1565,9 +1663,8 @@ with tab_qa:
     qa_page_size = 50
     _, total_matching_qa = db.query_tasks(statuses=qa_statuses, search=qa_search, require_output_dir=True, limit=1, offset=0)
     total_qa_pages = max(1, (total_matching_qa + qa_page_size - 1) // qa_page_size)
-    if "qa_page_num" in st.session_state:
-        st.session_state["qa_page_num"] = max(1, min(int(st.session_state["qa_page_num"]), total_qa_pages))
-    cur_qa_page = max(1, min(int(st.session_state.get("qa_page_num", 1)), total_qa_pages))
+    st.session_state["qa_page_num"] = max(1, min(int(st.session_state.get("qa_page_num", 1)), total_qa_pages))
+    cur_qa_page = int(st.session_state["qa_page_num"])
 
     if total_matching_qa > qa_page_size:
         pg_c1, pg_c2 = st.columns([1, 3])
@@ -1577,7 +1674,6 @@ with tab_qa:
                     f"페이지 (총 {total_qa_pages}페이지 / {total_matching_qa:,}건)",
                     min_value=1,
                     max_value=total_qa_pages,
-                    value=cur_qa_page,
                     key="qa_page_num",
                 )
             )
@@ -1622,6 +1718,7 @@ with tab_qa:
             with app_c2:
                 if st.button("✅ 검수 승인하기 (Approve)", type="primary", width='stretch', key=f"btn_approve_{curr_t.task_id}"):
                     db.set_task_status(curr_t.task_id, status="completed", clear_error=True)
+                    _load_archive_docs_cached.clear()
                     st.success("지면 상태가 정상(completed)으로 승인되었어요!")
                     st.rerun()
 
@@ -1684,6 +1781,14 @@ with tab_qa:
 
         # 좌측: 10배 인터랙티브 딥 줌 (Deep Zoom / Pan & Zoom) 뷰어
         saved_deskew_angle = float(meta_d.get("applied_deskew_angle") or 0.0)
+        sel_art_idx = cur_sel_idx
+        _qa_st_dir = find_v2_staging_dir_for_task(curr_t)
+        som_overlay_p: Optional[Path] = None
+        if _qa_st_dir is not None and (_qa_st_dir / "som_overlay.jpg").is_file():
+            som_overlay_p = _qa_st_dir / "som_overlay.jpg"
+        elif (out_dir / "som_overlay.jpg").is_file():
+            som_overlay_p = out_dir / "som_overlay.jpg"
+
         with q_l:
             st.markdown("##### 🔬 10배 인터랙티브 딥 줌 (Deep Zoom) 원본·오버레이 검수")
             v_tab1, v_tab2 = st.tabs(["🔍 인터랙티브 딥 줌 (10x Pan & Zoom)", "🖼️ 표준 정적 뷰어"])
@@ -1695,13 +1800,18 @@ with tab_qa:
                 )
                 render_deep_zoom_viewer(
                     original_image=orig_viewer_input,
-                    overlay_image=overlay_p if overlay_p.exists() else None,
+                    overlay_image=overlay_p if overlay_p.exists() else som_overlay_p,
                     height=630,
                     focus_box=target_focus_box,
                 )
             with v_tab2:
-                mode = st.radio("표시 모드:", ["레이아웃 오버레이 (Overlay)", "스캔 원본 (Original)"], horizontal=True, key=f"std_mode_{chosen_id}")
-                if mode.startswith("레이아웃") and overlay_p.exists():
+                std_view_opts = ["레이아웃 오버레이 (Overlay)", "스캔 원본 (Original)"]
+                if som_overlay_p is not None:
+                    std_view_opts.append("🗺️ v2 SoM 번호 오버레이")
+                mode = st.radio("표시 모드:", std_view_opts, horizontal=True, key=f"std_mode_{chosen_id}")
+                if mode.startswith("🗺️") and som_overlay_p is not None:
+                    show_image(str(som_overlay_p), caption="v2 Stage 1-B Set-of-Mark (SoM) 번호 오버레이")
+                elif mode.startswith("레이아웃") and overlay_p.exists():
                     show_image(str(overlay_p), caption="AI 레이아웃 검출 (파랑:기사, 초록:사진, 보라:누끼, 주황:광고)")
                 elif Path(curr_t.file_path).exists():
                     show_image(load_page_image_safe(curr_t.file_path, curr_t.page_num, deskew_angle=saved_deskew_angle), caption="스캔 원본 지면")
@@ -1911,20 +2021,56 @@ with tab_qa:
 
                 # AI 오탈자/오독 자동 교열 및 한자 독음 병기
                 st.markdown("---")
-                st.markdown(f"##### 🤖 AI 텍스트 검증 및 오독 교열 (경량 고속 엔진: `{curr_verifier_model}`) & 🈳 한자 독음 병기")
+                _qa_active_verifier_label = curr_verifier_model
+                if curr_pipeline_version == "v2":
+                    try:
+                        _qa_active_verifier_label = get_v2_profile(
+                            str(ai_cfg.get("v2_profile") or "v2-100k"),
+                            commercial_license=bool(ai_cfg.get("v2_commercial_license", False)),
+                        ).get_stage("stage3_verify").repo_id
+                    except Exception:
+                        _qa_active_verifier_label = "EXAONE-4.5-33B"
+                _qa_v2_mock = (
+                    bool(st.session_state["chk_v2_mock_mode"])
+                    if "chk_v2_mock_mode" in st.session_state
+                    else (str(ai_cfg.get("v2_provider") or "").strip().lower() == "local")
+                )
+                _qa_v2_ext_managed = (
+                    str(ai_cfg.get("v2_execution_mode") or "on_pod").strip().lower() == "remote_tunnel"
+                    or bool(st.session_state.get("chk_v2_external_managed", False))
+                )
+                st.markdown(f"##### 🤖 AI 텍스트 검증 및 오독 교열 (엔진: `{_qa_active_verifier_label}`) & 🈳 한자 독음 병기")
 
                 v_col1, v_col2, v_col3 = st.columns(3)
                 with v_col1:
                     if st.button("🔍 현재 기사 AI 오독 검증하기", width='stretch', key=f"btn_qa_verify_{sel_art_idx}"):
-                        with st.spinner(f"{curr_verifier_model}로 문맥과 역사적 고유명사, 활자 오독을 정밀 검증 중이에요..."):
+                        with st.spinner(f"{_qa_active_verifier_label}로 문맥과 역사적 고유명사, 활자 오독을 정밀 검증 중이에요..."):
                             try:
-                                v_engine = build_text_verifier(ai_cfg)
-                                try:
-                                    target_art_obj = Article.model_validate(target_art_d)
-                                    ctx = f"{meta_d.get('masthead', '')} {meta_d.get('issue_date', '')} {meta_d.get('page_num', '')}면"
-                                    v_rep = v_engine.verify_article(target_art_obj, page_context=ctx)
-                                finally:
-                                    v_engine.close()
+                                if curr_pipeline_version == "v2":
+                                    v2_qa_orch = build_v2_orchestrator_from_ui_config(
+                                        db,
+                                        ai_cfg,
+                                        phase="3",
+                                        mock_mode=_qa_v2_mock,
+                                        auto_stop=False,
+                                        external_managed=_qa_v2_ext_managed,
+                                    )
+                                    page_obj = PageLayoutResult.model_validate(meta_d)
+                                    v_rep = v2_qa_orch.verify_single_article_v2_sync(
+                                        task_id=curr_t.task_id,
+                                        page_result=page_obj,
+                                        article_idx=sel_art_idx,
+                                        out_dir=out_dir,
+                                        source_file_path=Path(curr_t.file_path) if curr_t.file_path else None,
+                                    )
+                                else:
+                                    v_engine = build_text_verifier(ai_cfg)
+                                    try:
+                                        target_art_obj = Article.model_validate(target_art_d)
+                                        ctx = f"{meta_d.get('masthead', '')} {meta_d.get('issue_date', '')} {meta_d.get('page_num', '')}면"
+                                        v_rep = v_engine.verify_article(target_art_obj, page_context=ctx)
+                                    finally:
+                                        v_engine.close()
                                 st.session_state[f"qa_verify_rep_{chosen_id}_{target_art_d.get('id')}"] = v_rep
                                 st.rerun()
                             except Exception as ve:
@@ -1932,33 +2078,63 @@ with tab_qa:
 
                 with v_col2:
                     if st.button("⚡ 지면 전체 AI 교열 & 저장하기", width='stretch', key="btn_qa_verify_all"):
-                        with st.spinner(f"{curr_verifier_model}로 지면의 기사·캡션 전체에 대해 AI 교열을 수행 중이에요..."):
+                        with st.spinner(f"{_qa_active_verifier_label}로 지면의 기사·캡션 전체에 대해 AI 교열을 수행 중이에요..."):
                             try:
-                                v_engine = build_text_verifier(ai_cfg)
-
-                                async def _run_qa_page_verify(p_obj: PageLayoutResult):
-                                    try:
-                                        p_out, a_sum = await v_engine.verify_page_articles_batch_async(p_obj)
-                                        c_stats: Dict[str, Any] = {"corrected": 0}
-                                        if any((va.caption or "").strip() for va in (p_out.visual_assets or [])):
-                                            try:
-                                                p_out, c_stats = await v_engine.verify_page_captions_async(p_out)
-                                            except Exception:
-                                                pass
-                                        return p_out, a_sum, c_stats
-                                    finally:
-                                        await v_engine.aclose()
-
-                                try:
+                                if curr_pipeline_version == "v2":
+                                    v2_qa_orch = build_v2_orchestrator_from_ui_config(
+                                        db,
+                                        ai_cfg,
+                                        phase="3",
+                                        mock_mode=_qa_v2_mock,
+                                        auto_stop=False,
+                                        external_managed=_qa_v2_ext_managed,
+                                    )
                                     page_obj = PageLayoutResult.model_validate(meta_d)
-                                    up_page_obj, v_summary, cap_v_stats = asyncio.run(_run_qa_page_verify(page_obj))
-                                finally:
-                                    v_engine.close()
+                                    up_page_obj, v_summary = v2_qa_orch.verify_page_v2_sync(
+                                        task_id=curr_t.task_id,
+                                        page_result=page_obj,
+                                        out_dir=out_dir,
+                                        source_file_path=Path(curr_t.file_path) if curr_t.file_path else None,
+                                    )
+                                    cap_v_stats: Dict[str, Any] = {
+                                        "corrected": (
+                                            1
+                                            if bool(
+                                                getattr(v_summary, "captions_applied", False)
+                                                or getattr(v_summary, "_captions_applied", False)
+                                            )
+                                            else 0
+                                        )
+                                    }
+                                else:
+                                    v_engine = build_text_verifier(ai_cfg)
+
+                                    async def _run_qa_page_verify(p_obj: PageLayoutResult):
+                                        try:
+                                            p_out, a_sum = await v_engine.verify_page_articles_batch_async(p_obj)
+                                            c_stats: Dict[str, Any] = {"corrected": 0}
+                                            if any((va.caption or "").strip() for va in (p_out.visual_assets or [])):
+                                                try:
+                                                    p_out, c_stats = await v_engine.verify_page_captions_async(p_out)
+                                                except Exception:
+                                                    pass
+                                            return p_out, a_sum, c_stats
+                                        finally:
+                                            await v_engine.aclose()
+
+                                    try:
+                                        page_obj = PageLayoutResult.model_validate(meta_d)
+                                        up_page_obj, v_summary, cap_v_stats = asyncio.run(_run_qa_page_verify(page_obj))
+                                    finally:
+                                        v_engine.close()
+
                                 up_page_obj = annotate_page_hanja(up_page_obj)
 
                                 save_page_text_assets(up_page_obj, out_dir)
                                 search_engine.index_page_articles(up_page_obj, out_dir)
                                 st.session_state.pop(f"qa_ready_zip_{curr_t.task_id}", None)
+                                _clear_qa_editor_widget_keys(chosen_id, out_dir.name)
+                                _load_archive_docs_cached.clear()
                                 st.success(
                                     f"일괄 교열 완료! 기사 {v_summary.corrected_articles_count}/{v_summary.total_articles}건"
                                     f"({v_summary.total_corrections}곳), 사진 캡션 {int(cap_v_stats.get('corrected', 0) or 0)}건 보정됨."
@@ -1975,6 +2151,7 @@ with tab_qa:
                             save_page_text_assets(annotated_page, out_dir)
                             search_engine.index_page_articles(annotated_page, out_dir)
                             st.session_state.pop(f"qa_ready_zip_{curr_t.task_id}", None)
+                            _clear_qa_editor_widget_keys(chosen_id, out_dir.name)
                             st.success("지면 내 모든 기사의 한자에 한글 독음이 텍스트 자체에 안전하게 병기되었어요!")
                             st.rerun()
                         except Exception as he:
@@ -2022,6 +2199,7 @@ with tab_qa:
                             save_page_text_assets(up_page, out_dir)
                             search_engine.index_page_articles(up_page, out_dir)
                             st.session_state.pop(f"qa_ready_zip_{curr_t.task_id}", None)
+                            _clear_qa_editor_widget_keys(chosen_id, out_dir.name)
                             del st.session_state[rep_key]
                             st.success("교정본이 본문에 안전하게 적용되어 저장 및 검색 색인에 반영되었어요!")
                             st.rerun()
@@ -2196,6 +2374,9 @@ with tab_qa:
                             except Exception as del_err:
                                 st.error(f"시각 자산 삭제 실패: {del_err}")
 
+        if curr_pipeline_version == "v2" or _qa_st_dir is not None or som_overlay_p is not None:
+            render_v2_qa_staging_inspector(curr_t, out_dir, meta_d, sel_art_idx)
+
 
 # =============================================================================
 # TAB 4: 아카이브 탐색 · 학술 분석 · CMS 배포
@@ -2208,6 +2389,15 @@ with tab_dist:
         'CMS Webhook 발행 및 정적 웹 아카이브 빌드를 수행합니다.'
         '</div>',
         unsafe_allow_html=True,
+    )
+    _archive_pages_cnt = (
+        len(list(settings.dataset_output_dir.glob("*/page_meta.json")))
+        if settings.dataset_output_dir.is_dir()
+        else 0
+    )
+    st.caption(
+        f"📂 활성 아카이브(`{settings.dataset_output_dir}`): **{_archive_pages_cnt:,}개 지면** · "
+        f"현재 엔진 **`{curr_pipeline_version}`** (v1 · v2 산출물 100% 통합 호환)"
     )
 
     dist_sub1, dist_sub2, dist_sub3, dist_sub4, dist_sub5, dist_sub6 = st.tabs([
@@ -2446,15 +2636,13 @@ with tab_dist:
         cms_page_size = 50
         _, cms_total_cnt = db.query_tasks(statuses=["completed", "needs_review"], search=cms_search, require_output_dir=True, limit=1, offset=0)
         cms_total_pages = max(1, (cms_total_cnt + cms_page_size - 1) // cms_page_size)
-        if "cms_page_num" in st.session_state:
-            st.session_state["cms_page_num"] = max(1, min(int(st.session_state["cms_page_num"]), cms_total_pages))
+        st.session_state["cms_page_num"] = max(1, min(int(st.session_state.get("cms_page_num", 1)), cms_total_pages))
         with cms_f2:
             cms_page_num = int(
                 st.number_input(
                     f"페이지 (총 {cms_total_pages}p / {cms_total_cnt:,}건)",
                     min_value=1,
                     max_value=cms_total_pages,
-                    value=1,
                     key="cms_page_num",
                 )
             )
@@ -2838,6 +3026,7 @@ with tab_dist:
         wc_docs_all = _load_archive_docs_cached(
             str(settings.dataset_output_dir.resolve()),
             wc_include_standalone,
+            _archive_pages_fingerprint(settings.dataset_output_dir),
         )
 
         avail_years = sorted({d.year for d in wc_docs_all if d.year}, reverse=True)
@@ -3340,7 +3529,7 @@ with tab_manage:
             st.info("조건에 해당하는 작업이 없습니다.")
         else:
             task_options = {
-                t.task_id: f"[{t.status}] {t.task_id} ({t.issue_date or '날짜미상'}, {t.page_num or '?'}면)"
+                t.task_id: f"[{t.status} | {getattr(t, 'v2_phase', 'pending')}] {t.task_id} ({t.issue_date or '날짜미상'}, {t.page_num or '?'}면)"
                 for t in all_manage_tasks
             }
             sel_manage_id = st.selectbox(
@@ -3350,6 +3539,11 @@ with tab_manage:
                 key="manage_sel_task_id",
             )
             target_t = next(t for t in all_manage_tasks if t.task_id == sel_manage_id)
+
+            _v2_phase_opts = ["pending", "stage1a_done", "stage1b_done", "stage2a_done", "stage2b_done", "completed"]
+            _curr_t_v2_phase = getattr(target_t, "v2_phase", "pending") or "pending"
+            if _curr_t_v2_phase not in _v2_phase_opts:
+                _curr_t_v2_phase = "pending"
 
             with st.form("form_edit_single_task"):
                 m_c1, m_c2 = st.columns(2)
@@ -3361,6 +3555,13 @@ with tab_manage:
                         if target_t.status in ["pending", "completed", "needs_review", "failed", "processing"] else 0,
                         help="작업의 상태를 강제로 원하는 상태로 전환합니다.",
                     )
+                    new_v2_phase = st.selectbox(
+                        "v2 진행 단계 (v2_phase)",
+                        options=_v2_phase_opts,
+                        index=_v2_phase_opts.index(_curr_t_v2_phase),
+                        key=f"manage_edit_v2_phase_{target_t.task_id}",
+                        help="v2 5-Phase 순차 파이프라인의 현재 완료 단계를 지정합니다.",
+                    )
                     new_issue_date = st.text_input("신문 발행일자 (YYYY-MM-DD)", value=target_t.issue_date or "")
                     new_page_num = st.number_input("지면 번호 (Page No.)", min_value=1, max_value=64, value=target_t.page_num or 1)
 
@@ -3370,7 +3571,12 @@ with tab_manage:
 
                 st.caption(f"원본 파일 경로: `{target_t.file_path}` | 최종 갱신(KST): `{format_to_kst(target_t.updated_at)}`")
 
-                save_edit_btn = st.form_submit_button("💾 변경사항 DB에 즉시 적용하기", type="primary", width='stretch')
+                save_edit_btn = st.form_submit_button(
+                    "💾 변경사항 DB에 즉시 적용하기",
+                    type="primary",
+                    width='stretch',
+                    key="btn_edit_single_task_submit",
+                )
                 if save_edit_btn:
                     db.set_task_status(
                         task_id=target_t.task_id,
@@ -3382,6 +3588,8 @@ with tab_manage:
                         review_notes=new_notes.strip() if (new_notes.strip() and new_status != "failed") else None,
                         clear_error=(new_status != "failed"),
                     )
+                    db.set_v2_phase_status(target_t.task_id, new_v2_phase)
+                    _load_archive_docs_cached.clear()
                     st.toast(f"작업 '{target_t.task_id}'의 정보가 변경되었습니다.", icon="💾")
                     st.session_state["manage_toast"] = f"작업 '{target_t.task_id}'의 정보가 성공적으로 변경되었습니다."
                     st.rerun()
@@ -3442,6 +3650,8 @@ with tab_manage:
                     st.toast(f"총 {up_cnt}건의 작업이 '{from_status}' ➔ '{to_status}'로 일괄 변경되었습니다.", icon="✅")
                     st.session_state["manage_toast"] = f"총 {up_cnt}건의 작업이 '{from_status}' ➔ '{to_status}'로 일괄 변경되었습니다."
                     st.rerun()
+
+        render_v2_phase_management_section(db, ai_cfg)
 
     # 서브탭 3: 선택 삭제 및 전체 데이터베이스 초기화
     with manage_sub3:
