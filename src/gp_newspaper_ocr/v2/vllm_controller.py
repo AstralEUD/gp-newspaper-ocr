@@ -177,11 +177,29 @@ class VLLMPhaseLifecycleManager:
             env["HF_HOME"] = str(self.hf_home)
         return env
 
+    @staticmethod
+    def _strip_flag_with_value(args: List[str], flag: str) -> List[str]:
+        """extra_vllm_args에서 지정한 플래그(및 뒤따르는 값)를 제거합니다."""
+        out: List[str] = []
+        skip_next = False
+        for item in args:
+            if skip_next:
+                skip_next = False
+                continue
+            if item == flag:
+                skip_next = True
+                continue
+            if item.startswith(f"{flag}="):
+                continue
+            out.append(item)
+        return out
+
     def _build_single_command(
         self,
         spec: StageModelSpec,
         port: int,
         tensor_parallel_size: int = 1,
+        compute_cap: Optional[float] = None,
     ) -> List[str]:
         cmd: List[str] = [
             self.vllm_bin,
@@ -200,16 +218,41 @@ class VLLMPhaseLifecycleManager:
             cmd.extend(["--tensor-parallel-size", str(tensor_parallel_size)])
 
         extra = list(spec.extra_vllm_args or [])
+        eff_dtype = spec.dtype
+
+        # GPU Compute Capability 기반 안전 보정:
+        # - CC < 8.0 (예: Colab T4 = 7.5): bfloat16/fp8 미지원 -> float16 강등
+        # - CC < 8.9 (예: T4 = 7.5, A100 = 8.0): FP8 KV-cache 미지원 시 --kv-cache-dtype fp8 제거
+        if compute_cap is not None and compute_cap > 0:
+            if compute_cap < 8.0 and eff_dtype in ("bfloat16", "fp8"):
+                logger.warning(
+                    "[v2-vllm] GPU compute capability %.1f < 8.0 detected; downgrading dtype %s -> float16 for %s",
+                    compute_cap,
+                    eff_dtype,
+                    spec.repo_id,
+                )
+                eff_dtype = "float16"
+            if compute_cap < 8.9:
+                for idx_a, tok in enumerate(extra):
+                    if (tok == "--kv-cache-dtype" and idx_a + 1 < len(extra) and extra[idx_a + 1] == "fp8") or (
+                        tok == "--kv-cache-dtype=fp8"
+                    ):
+                        logger.info(
+                            "[v2-vllm] Stripping '--kv-cache-dtype fp8' on GPU compute capability %.1f (< 8.9)",
+                            compute_cap,
+                        )
+                        extra = self._strip_flag_with_value(extra, "--kv-cache-dtype")
+                        break
 
         def _has_flag(flag: str) -> bool:
             return any(a == flag or a.startswith(f"{flag}=") for a in extra)
 
-        if spec.dtype == "fp8":
+        if eff_dtype == "fp8":
             cmd.extend(["--dtype", "auto"])
             if "fp8" not in spec.repo_id.lower() and not _has_flag("--quantization"):
                 cmd.extend(["--quantization", "fp8"])
         else:
-            cmd.extend(["--dtype", spec.dtype])
+            cmd.extend(["--dtype", eff_dtype])
 
         if not _has_flag("--trust-remote-code"):
             cmd.append("--trust-remote-code")
@@ -231,22 +274,46 @@ class VLLMPhaseLifecycleManager:
             bool(getattr(spec, "multimodal", True)),
         )
 
-    def build_serve_commands(self, spec: StageModelSpec) -> List[Tuple[List[str], Dict[str, str]]]:
+    def build_serve_commands(
+        self,
+        spec: StageModelSpec,
+        compute_cap: Optional[float] = None,
+    ) -> List[Tuple[List[str], Dict[str, str]]]:
         """StageModelSpec의 parallel_mode에 맞는 vLLM 실행 명령과 환경변수 목록을 생성합니다."""
         if spec.parallel_mode == "local_cv":
             return []
         if spec.parallel_mode == "single":
             return [
-                (self._build_single_command(spec, port=self.base_ports[0], tensor_parallel_size=1), self._build_env("0")),
+                (
+                    self._build_single_command(
+                        spec, port=self.base_ports[0], tensor_parallel_size=1, compute_cap=compute_cap
+                    ),
+                    self._build_env("0"),
+                ),
             ]
         if spec.parallel_mode == "dp2":
             return [
-                (self._build_single_command(spec, port=self.base_ports[0], tensor_parallel_size=1), self._build_env("0")),
-                (self._build_single_command(spec, port=self.base_ports[1], tensor_parallel_size=1), self._build_env("1")),
+                (
+                    self._build_single_command(
+                        spec, port=self.base_ports[0], tensor_parallel_size=1, compute_cap=compute_cap
+                    ),
+                    self._build_env("0"),
+                ),
+                (
+                    self._build_single_command(
+                        spec, port=self.base_ports[1], tensor_parallel_size=1, compute_cap=compute_cap
+                    ),
+                    self._build_env("1"),
+                ),
             ]
         if spec.parallel_mode == "tp2":
             return [
-                (self._build_single_command(spec, port=self.base_ports[0], tensor_parallel_size=2), self._build_env("0,1")),
+                (
+                    self._build_single_command(
+                        spec, port=self.base_ports[0], tensor_parallel_size=2, compute_cap=compute_cap
+                    ),
+                    self._build_env("0,1"),
+                ),
             ]
         raise ValueError(f"Unsupported parallel_mode: {spec.parallel_mode!r}")
 
@@ -410,7 +477,10 @@ class VLLMPhaseLifecycleManager:
             self._active_endpoints = list(target_endpoints)
             return list(target_endpoints)
 
-        commands = self.build_serve_commands(spec)
+        from gp_newspaper_ocr.v2.colab_support import detect_min_compute_capability
+
+        detected_cc = await asyncio.to_thread(detect_min_compute_capability)
+        commands = self.build_serve_commands(spec, compute_cap=detected_cc)
         log_dir = Path(tempfile.gettempdir()) / "gp_newspaper_ocr_vllm_logs"
         log_dir.mkdir(parents=True, exist_ok=True)
 

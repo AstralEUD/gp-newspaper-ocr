@@ -53,7 +53,11 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
         "V2SequentialBatchOrchestrator",
     ),
     "get_cloud_provider": ("gp_newspaper_ocr.v2.providers", "get_cloud_provider"),
+    "ColabProvider": ("gp_newspaper_ocr.v2.providers", "ColabProvider"),
     "RemoteStorageSync": ("gp_newspaper_ocr.v2.storage_sync", "RemoteStorageSync"),
+    "colab_runtime_summary": ("gp_newspaper_ocr.v2.colab_support", "colab_runtime_summary"),
+    "configure_colab_environment": ("gp_newspaper_ocr.v2.colab_support", "configure_colab_environment"),
+    "recommend_colab_profile": ("gp_newspaper_ocr.v2.colab_support", "recommend_colab_profile"),
 }
 
 __all__ = [

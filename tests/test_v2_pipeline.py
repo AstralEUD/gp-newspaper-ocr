@@ -108,8 +108,18 @@ def _make_synthetic_newspaper_image(width: int = 900, height: int = 1200) -> Ima
 
 
 def test_config_v2_defaults_and_profiles():
-    assert V2_PROFILES == ["v2-100k", "v2-50k", "v2-commercial", "v2-24g"]
-    assert V2_PROVIDERS == ["runpod", "vastai", "thunder", "local"]
+    assert V2_PROFILES == [
+        "v2-100k",
+        "v2-50k",
+        "v2-commercial",
+        "v2-24g",
+        "v2-colab-auto",
+        "v2-colab-t4",
+        "v2-colab-l4",
+        "v2-colab-a100-40g",
+        "v2-colab-a100-80g",
+    ]
+    assert V2_PROVIDERS == ["runpod", "vastai", "thunder", "colab", "local"]
     assert V2_EXECUTION_MODES == ["on_pod", "remote_tunnel"]
     assert V2_PHASE_CHOICES == ["all", "1a", "1b", "2a", "2b", "3"]
 

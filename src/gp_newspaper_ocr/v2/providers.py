@@ -645,6 +645,83 @@ class LocalProvider(CloudGPUProvider):
         return True, f"{prefix}LocalProvider does not perform destructive stop (no-op)."
 
 
+class ColabProvider(CloudGPUProvider):
+    """Google Colab single-GPU provider (Google AI Pro / Colab Pro / Pro+ / Ultra).
+
+    - Uses `/content/hf_cache` by default so large Hugging Face weights do not exhaust Google Drive quota.
+    - Resolves to a single vLLM endpoint (`http://127.0.0.1:8000/v1`) by default.
+    - Attempts `google.colab.runtime.unassign()` on `auto_stop_instance()` when running inside an IPython kernel,
+      stopping Compute Unit (CCU) burn immediately after batch completion.
+    """
+
+    provider_name = "colab"
+    colab_disk_warning_gb = 30.0
+
+    def __init__(
+        self,
+        workspace_dir: Optional[str] = None,
+        hf_cache_dir: Optional[str] = None,
+        **kwargs: Any,
+    ) -> None:
+        default_ws = os.getenv("COLAB_WORKSPACE_DIR") or (
+            "/content/drive/MyDrive/gp-newspaper-ocr"
+            if Path("/content/drive/MyDrive").exists()
+            else str(Path.cwd())
+        )
+        default_hf = hf_cache_dir or os.getenv("HF_HOME") or "/content/hf_cache"
+        super().__init__(
+            workspace_dir=str(workspace_dir or default_ws),
+            hf_cache_dir=str(default_hf),
+            **kwargs,
+        )
+
+    def resolve_endpoints(self, ports: Tuple[int, ...] = (8000,)) -> List[str]:
+        return super().resolve_endpoints(ports=ports)
+
+    async def preflight_check(self) -> ProviderPreflightReport:
+        if self._can_probe_remote():
+            gpus, free_vram_mb, disk_free_gb, warnings, errors = await self._probe_remote_ssh()
+        else:
+            gpus, free_vram_mb, disk_free_gb, warnings, errors = await self._probe_local_environment(
+                require_gpu=True
+            )
+
+        if disk_free_gb < self.colab_disk_warning_gb:
+            warnings.append(
+                f"Low Colab disk space ({disk_free_gb:.1f} GB free < {self.colab_disk_warning_gb:.0f} GB recommended for single-GPU v2 models + crops)."
+            )
+
+        return ProviderPreflightReport(
+            provider=self.provider_name,
+            ok=(len(errors) == 0),
+            gpu_count=len(gpus),
+            gpus=gpus,
+            free_vram_mb=free_vram_mb,
+            disk_free_gb=disk_free_gb,
+            workspace_dir=self.workspace_dir,
+            endpoints=self.resolve_endpoints(),
+            warnings=warnings,
+            errors=errors,
+        )
+
+    async def auto_stop_instance(self, dry_run: bool = False) -> Tuple[bool, str]:
+        if dry_run:
+            return True, "[dry-run] ColabProvider would call google.colab.runtime.unassign() when inside a Colab kernel."
+        try:
+            from google.colab import runtime  # type: ignore
+
+            runtime.unassign()
+            return True, "Unassigned Google Colab GPU runtime via google.colab.runtime.unassign() (CCU burn stopped)."
+        except ImportError:
+            return (
+                False,
+                "google.colab.runtime is only available inside an active Colab notebook kernel; "
+                "call `from google.colab import runtime; runtime.unassign()` in the final notebook cell to stop CCU burn.",
+            )
+        except Exception as exc:  # noqa: BLE001
+            return False, f"Colab runtime.unassign() failed: {exc}"
+
+
 _PROVIDER_MAP = {
     "runpod": RunpodProvider,
     "vastai": VastAIProvider,
@@ -653,6 +730,9 @@ _PROVIDER_MAP = {
     "thunder": ThunderComputeProvider,
     "thundercompute": ThunderComputeProvider,
     "thunder_compute": ThunderComputeProvider,
+    "colab": ColabProvider,
+    "google_colab": ColabProvider,
+    "google-colab": ColabProvider,
     "local": LocalProvider,
 }
 
@@ -662,7 +742,7 @@ def get_cloud_provider(provider_name: str, **kwargs: Any) -> CloudGPUProvider:
     key = (provider_name or "local").strip().lower()
     cls = _PROVIDER_MAP.get(key)
     if cls is None:
-        supported = ", ".join(["runpod", "vastai", "thunder", "local"])
+        supported = ", ".join(["runpod", "vastai", "thunder", "colab", "local"])
         raise ValueError(f"Unsupported cloud GPU provider {provider_name!r}. Supported: {supported}")
 
     normalized = dict(kwargs)

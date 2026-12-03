@@ -241,6 +241,19 @@ def main():
         help="완료된 지면의 중간 크롭(.v2_staging/*/crops) 정리",
     )
 
+    # colab-info 명령어 (Google Colab 런타임 GPU · 추천 프로파일 · CCU 예산 진단)
+    colab_parser = subparsers.add_parser(
+        "colab-info",
+        help="Google Colab 단일 GPU 사양 감지, 권장 v2 프로파일 및 200 CCU 예산 추정 출력",
+    )
+    colab_parser.add_argument(
+        "--ccu",
+        type=float,
+        default=200.0,
+        help="월간 Colab Compute Units 예산 (기본: Google AI Pro 기준 200 CCU)",
+    )
+    colab_parser.add_argument("--json", action="store_true", help="JSON 형식으로 출력")
+
     # stats 명령어
     subparsers.add_parser("stats", help="현재 데이터베이스 처리 상태 통계 출력")
 
@@ -616,6 +629,38 @@ def main():
     elif args.command == "v2-sync":
         _execute_v2_sync(db=db, args=args)
 
+    elif args.command == "colab-info":
+        from gp_newspaper_ocr.v2.colab_support import (
+            colab_runtime_summary,
+            estimate_pages_per_ccu_budget,
+        )
+
+        summary = colab_runtime_summary()
+        rec_prof = summary.get("recommended_profile")
+        if isinstance(rec_prof, str):
+            summary["ccu_estimate"] = estimate_pages_per_ccu_budget(rec_prof, float(args.ccu))
+        if args.json:
+            import json
+
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            print(f"[Colab 런타임 여부] {summary.get('is_colab')}")
+            gpus = summary.get("gpus") or []
+            if gpus:
+                for idx, g in enumerate(gpus):
+                    print(
+                        f" - GPU #{idx}: {g['name']} ({g['vram_gb']} GB, CC={g['compute_cap']}, BF16={g['bf16']})"
+                    )
+            else:
+                print(f" - GPU 미감지: {summary.get('error', 'nvidia-smi 없음')}")
+            if rec_prof:
+                est = summary.get("ccu_estimate") or {}
+                print(f"[권장 v2 프로파일] {rec_prof}")
+                print(
+                    f"[예산 추정 ({args.ccu:g} CCU)] 약 {est.get('gpu_hours', 0)} GPU시간 / "
+                    f"약 {int(est.get('approx_pages', 0))}면 처리 가능 (참고치)"
+                )
+
     elif args.command == "build-site":
         out_dir = generate_static_archive_website(
             settings.dataset_output_dir,
@@ -679,15 +724,21 @@ def _execute_run_v2(
     from gp_newspaper_ocr.v2.providers import get_cloud_provider
 
     norm_provider = (provider_name or "runpod").strip().lower()
-    workspace_dir = str(Path.cwd()) if norm_provider == "local" else settings.v2_remote_workspace_dir
-    provider_kwargs = {
-        "workspace_dir": workspace_dir,
+    if norm_provider == "local":
+        workspace_dir: str | None = str(Path.cwd())
+    elif norm_provider in {"colab", "google_colab", "google-colab"} and settings.v2_remote_workspace_dir == "/workspace/gp-newspaper-ocr":
+        workspace_dir = None
+    else:
+        workspace_dir = settings.v2_remote_workspace_dir
+    provider_kwargs: dict[str, object] = {
         "execution_mode": settings.v2_execution_mode,
         "ssh_host": settings.v2_remote_host or None,
         "ssh_port": int(settings.v2_remote_port),
         "ssh_user": settings.v2_remote_user,
         "ssh_key_path": settings.v2_remote_ssh_key or None,
     }
+    if workspace_dir is not None:
+        provider_kwargs["workspace_dir"] = workspace_dir
     if norm_provider == "runpod" and settings.v2_runpod_pod_id:
         provider_kwargs["pod_id"] = settings.v2_runpod_pod_id
     elif norm_provider == "vastai" and settings.v2_vast_instance_id:
@@ -715,7 +766,7 @@ def _execute_run_v2(
 
     orchestrator = V2SequentialBatchOrchestrator(
         db=db,
-        profile_name=profile_name,
+        profile_name=profile.name,
         provider_name=norm_provider,
         endpoints=endpoints,
         external_managed=eff_external,
@@ -749,7 +800,7 @@ def _execute_v2_sync(*, db: CheckpointDatabase, args: argparse.Namespace) -> Non
         if parsed_env_eps and parsed_env_eps != default_dual_eps
         else None
     )
-    provider_kwargs = {
+    provider_kwargs: dict[str, object] = {
         "execution_mode": settings.v2_execution_mode,
         "endpoints": endpoints,
         "ssh_host": args.host or None,
@@ -764,17 +815,24 @@ def _execute_v2_sync(*, db: CheckpointDatabase, args: argparse.Namespace) -> Non
     elif args.provider == "thunder" and settings.v2_thunder_instance_id:
         provider_kwargs["instance_id"] = settings.v2_thunder_instance_id
 
-    eff_remote_dir = args.remote_dir or (
-        str(Path.cwd()) if args.provider == "local" else settings.v2_remote_workspace_dir
-    )
-    provider_kwargs["workspace_dir"] = eff_remote_dir
+    if args.remote_dir:
+        eff_remote_dir: str | None = args.remote_dir
+    elif args.provider == "local":
+        eff_remote_dir = str(Path.cwd())
+    elif args.provider == "colab" and settings.v2_remote_workspace_dir == "/workspace/gp-newspaper-ocr":
+        eff_remote_dir = None
+    else:
+        eff_remote_dir = settings.v2_remote_workspace_dir
+
+    if eff_remote_dir is not None:
+        provider_kwargs["workspace_dir"] = eff_remote_dir
     provider = get_cloud_provider(args.provider, **provider_kwargs)
     if endpoints is None and args.action == "preflight":
         try:
             prof = get_v2_profile(settings.v2_profile, commercial_license=bool(settings.v2_commercial_license))
             if any(sp.parallel_mode == "single" for sp in prof.stages.values()):
                 provider.endpoints_override = provider.resolve_endpoints(ports=(8000,))
-        except ValueError:
+        except (ValueError, RuntimeError):
             pass
 
     sync = RemoteStorageSync(
@@ -786,7 +844,7 @@ def _execute_v2_sync(*, db: CheckpointDatabase, args: argparse.Namespace) -> Non
         remote_port=int(args.port),
         remote_user=args.user,
         ssh_key_path=args.ssh_key or None,
-        remote_workspace_dir=eff_remote_dir,
+        remote_workspace_dir=provider.workspace_dir,
         local_mirror_dir=Path(args.mirror_dir) if args.mirror_dir else None,
     )
 

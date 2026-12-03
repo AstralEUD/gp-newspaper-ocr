@@ -60,14 +60,15 @@ def _resolve_staging_root(ai_cfg: Dict[str, Any]) -> Path:
     raw_cfg_st = ai_cfg.get("v2_staging_dir")
     settings_st = getattr(settings, "v2_staging_dir", None)
     if raw_cfg_st:
-        cfg_st_path = Path(str(raw_cfg_st))
+        norm_cfg_str = str(raw_cfg_st).strip().replace("\\", "/")
+        cfg_st_path = Path(norm_cfg_str)
         if (
             cfg_st_path == default_st_path
             and settings_st is not None
-            and Path(settings_st) != default_st_path
+            and Path(str(settings_st).replace("\\", "/")) != default_st_path
         ):
             return Path(settings_st)
-        return cfg_st_path
+        return Path(str(raw_cfg_st))
     if settings_st is not None:
         return Path(settings_st)
     return Path(getattr(settings, "dataset_output_dir", "./output_dataset")) / ".v2_staging"
@@ -148,7 +149,12 @@ def build_v2_provider_from_cfg(ai_cfg: Dict[str, Any]) -> CloudGPUProvider:
         or getattr(settings, "v2_remote_workspace_dir", "/workspace/gp-newspaper-ocr")
         or "/workspace/gp-newspaper-ocr"
     ).strip()
-    workspace_dir = str(Path.cwd()) if provider_name == "local" else remote_ws
+    if provider_name == "local":
+        workspace_dir: Optional[str] = str(Path.cwd())
+    elif provider_name in {"colab", "google_colab", "google-colab"} and remote_ws == "/workspace/gp-newspaper-ocr":
+        workspace_dir = None
+    else:
+        workspace_dir = remote_ws
 
     kwargs: Dict[str, Any] = {
         "workspace_dir": workspace_dir,
@@ -303,8 +309,8 @@ def get_v2_header_badges_html(ai_cfg: Dict[str, Any]) -> Tuple[str, str]:
     )
     try:
         profile = get_v2_profile(profile_name, commercial_license=commercial)
-    except ValueError:
-        profile = get_v2_profile("v2-100k", commercial_license=commercial)
+    except (ValueError, RuntimeError):
+        profile = get_v2_profile("v2-colab-l4" if "colab" in profile_name.lower() else "v2-100k", commercial_license=commercial)
 
     s1a = _short_model_name(profile.get_stage("stage1a_layout").repo_id)
     s1b_spec = profile.get_stage("stage1b_grouping")
@@ -320,13 +326,13 @@ def get_v2_header_badges_html(ai_cfg: Dict[str, Any]) -> Tuple[str, str]:
         s1b_spec.parallel_mode.upper()
         .replace("DP2", "DP=2")
         .replace("TP2", "TP=2")
-        .replace("SINGLE", "1-GPU(24G)")
+        .replace("SINGLE", "1-GPU")
     )
     s2b_par = (
         s2b_spec.parallel_mode.upper()
         .replace("DP2", "DP=2")
         .replace("TP2", "TP=2")
-        .replace("SINGLE", "1-GPU(24G)")
+        .replace("SINGLE", "1-GPU")
     )
 
     hero_desc = (
@@ -337,7 +343,7 @@ def get_v2_header_badges_html(ai_cfg: Dict[str, Any]) -> Tuple[str, str]:
         '<span class="shadcn-badge badge-success">✓ 상업 라이선스 (HyperCLOVAX)</span>'
         if profile.commercial_safe and "hyperclovax" in s3_spec.repo_id.lower()
         else (
-            '<span class="shadcn-badge badge-success">✓ Apache-2.0 (Qwen3.5-9B)</span>'
+            f'<span class="shadcn-badge badge-success">✓ Apache-2.0 ({html.escape(s3)})</span>'
             if profile.commercial_safe
             else ""
         )
@@ -377,8 +383,8 @@ def build_v2_sidebar_card_html(ai_cfg: Dict[str, Any], db: CheckpointDatabase) -
 
     try:
         profile = get_v2_profile(profile_name, commercial_license=commercial)
-    except ValueError:
-        profile = get_v2_profile("v2-100k", commercial_license=commercial)
+    except (ValueError, RuntimeError):
+        profile = get_v2_profile("v2-colab-l4" if "colab" in profile_name.lower() else "v2-100k", commercial_license=commercial)
 
     s1a = _short_model_name(profile.get_stage("stage1a_layout").repo_id)
     s1b_spec = profile.get_stage("stage1b_grouping")

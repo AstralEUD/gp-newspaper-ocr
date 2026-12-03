@@ -160,16 +160,19 @@ class V2SequentialBatchOrchestrator:
             self.provider = get_cloud_provider("local")
         else:
             norm_prov = (provider_name or "runpod").strip().lower()
+            raw_ws = getattr(settings, "v2_remote_workspace_dir", "/workspace/gp-newspaper-ocr")
             prov_kwargs: Dict[str, Any] = {
-                "workspace_dir": getattr(
-                    settings, "v2_remote_workspace_dir", "/workspace/gp-newspaper-ocr"
-                ),
                 "execution_mode": getattr(settings, "v2_execution_mode", "on_pod"),
                 "ssh_host": getattr(settings, "v2_remote_host", "") or None,
                 "ssh_port": int(getattr(settings, "v2_remote_port", 22) or 22),
                 "ssh_user": getattr(settings, "v2_remote_user", "root") or "root",
                 "ssh_key_path": getattr(settings, "v2_remote_ssh_key", "") or None,
             }
+            if not (
+                norm_prov in {"colab", "google_colab", "google-colab"}
+                and raw_ws == "/workspace/gp-newspaper-ocr"
+            ):
+                prov_kwargs["workspace_dir"] = raw_ws
             if norm_prov == "runpod" and getattr(settings, "v2_runpod_pod_id", ""):
                 prov_kwargs["pod_id"] = settings.v2_runpod_pod_id
             elif norm_prov == "vastai" and getattr(settings, "v2_vast_instance_id", ""):

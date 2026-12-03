@@ -17,9 +17,9 @@ usage() {
 Usage: deploy_remote_gpu.sh [OPTIONS]
 
 Options:
-  --profile <name>    v2-100k | v2-50k | v2-commercial | v2-24g (default: v2-100k)
+  --profile <name>    v2-100k | v2-50k | v2-commercial | v2-24g | v2-colab-auto | v2-colab-t4 | v2-colab-l4 | v2-colab-a100-40g | v2-colab-a100-80g (default: v2-100k)
   --phase <phase>     all | 1a | 1b | 2a | 2b | 3 (default: all)
-  --provider <name>   runpod | vastai | thunder | local (auto-detected from env if omitted)
+  --provider <name>   runpod | vastai | thunder | colab | local (auto-detected from env if omitted)
   --limit <N>         Maximum number of pages to process
   --prefetch-only     Download Hugging Face model weights to HF_HOME and exit
   --commercial        Force commercial-safe verifier model swap (HyperCLOVAX-SEED-Think-32B)
@@ -76,9 +76,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${PROFILE}" in
-  v2-100k|v2-50k|v2-commercial|v2-24g) ;;
+  v2-100k|v2-50k|v2-commercial|v2-24g|v2-colab-auto|v2-colab-t4|v2-colab-l4|v2-colab-a100-40g|v2-colab-a100-80g) ;;
   *)
-    echo "[error] Invalid --profile '${PROFILE}'. Expected: v2-100k | v2-50k | v2-commercial | v2-24g" >&2
+    echo "[error] Invalid --profile '${PROFILE}'." >&2
     exit 2
     ;;
 esac
@@ -98,16 +98,24 @@ if [[ -z "${PROVIDER}" ]]; then
     PROVIDER="vastai"
   elif [[ -n "${THUNDER_INSTANCE_ID:-}" ]]; then
     PROVIDER="thunder"
+  elif [[ -n "${COLAB_RELEASE_TAG:-}" || -n "${COLAB_GPU:-}" ]]; then
+    PROVIDER="colab"
   else
     PROVIDER="runpod"
   fi
 fi
 
 # Persistent workspace & Hugging Face cache paths
-export WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace/gp-newspaper-ocr}"
-export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
+if [[ "${PROVIDER}" == "colab" ]]; then
+  export WORKSPACE_DIR="${WORKSPACE_DIR:-/content/drive/MyDrive/gp-newspaper-ocr}"
+  export HF_HOME="${HF_HOME:-/content/hf_cache}"
+  export LOG_DIR="${LOG_DIR:-/content/gp_ocr_logs}"
+else
+  export WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace/gp-newspaper-ocr}"
+  export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
+  export LOG_DIR="${LOG_DIR:-/workspace/gp_ocr_logs}"
+fi
 export HUGGINGFACE_HUB_CACHE="${HUGGINGFACE_HUB_CACHE:-${HF_HOME}/hub}"
-export LOG_DIR="${LOG_DIR:-/workspace/gp_ocr_logs}"
 
 mkdir -p "${WORKSPACE_DIR}" "${HF_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${LOG_DIR}"
 mkdir -p "${WORKSPACE_DIR}/data/input" "${WORKSPACE_DIR}/output_dataset/.v2_staging"
@@ -128,16 +136,21 @@ echo "============================================================"
 
 # 1. Validate GPU availability
 if ! command -v nvidia-smi >/dev/null 2>&1; then
-  echo "[error] nvidia-smi not found. A CUDA GPU environment (2x H100 recommended) is required." >&2
+  echo "[error] nvidia-smi not found. A CUDA GPU environment is required." >&2
   exit 1
 fi
 
 echo "[v2-deploy] Checking NVIDIA GPUs via nvidia-smi..."
 nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv,noheader
 GPU_COUNT="$(nvidia-smi --query-gpu=name --format=csv,noheader | wc -l | tr -d ' ')"
-if [[ "${PROFILE}" != "v2-24g" && "${GPU_COUNT}" -lt 2 ]]; then
-  echo "[warn] Detected ${GPU_COUNT} GPU(s); v2 dual-GPU DP=2/TP=2 layout is tuned for 2x H100 (or use --profile v2-24g for 1x 24GB GPU)." >&2
-fi
+case "${PROFILE}" in
+  v2-24g|v2-colab-*) ;;
+  *)
+    if [[ "${GPU_COUNT}" -lt 2 ]]; then
+      echo "[warn] Detected ${GPU_COUNT} GPU(s); dual-GPU DP=2/TP=2 layout expects 2 GPUs (or use --profile v2-24g / v2-colab-auto for 1 GPU)." >&2
+    fi
+    ;;
+esac
 
 df -h "${WORKSPACE_DIR}" "${HF_HOME}" || true
 
@@ -222,12 +235,45 @@ resolve_profile_repos() {
         "naver-hyperclovax/HyperCLOVAX-SEED-Think-32B"
       )
       ;;
-    v2-24g)
+    v2-24g|v2-colab-l4)
       repos=(
         "PaddlePaddle/PP-DocLayoutV3_safetensors"
         "Qwen/Qwen3.5-9B"
         "PaddlePaddle/PaddleOCR-VL-1.6"
       )
+      ;;
+    v2-colab-t4)
+      repos=(
+        "PaddlePaddle/PP-DocLayoutV3_safetensors"
+        "Qwen/Qwen3.5-4B"
+        "PaddlePaddle/PaddleOCR-VL-1.6"
+      )
+      ;;
+    v2-colab-a100-40g)
+      repos=(
+        "PaddlePaddle/PP-DocLayoutV3_safetensors"
+        "Qwen/Qwen3.8-27B-FP8"
+        "PaddlePaddle/PaddleOCR-VL-1.6"
+        "Qwen/Qwen3.5-9B"
+      )
+      ;;
+    v2-colab-a100-80g)
+      repos=(
+        "PaddlePaddle/PP-DocLayoutV3_safetensors"
+        "Qwen/Qwen3.8-27B"
+        "PaddlePaddle/PaddleOCR-VL-1.6"
+        "LGAI-EXAONE/EXAONE-4.5-33B"
+      )
+      ;;
+    v2-colab-auto)
+      PYTHONPATH="${WORKSPACE_DIR}/src:${PYTHONPATH:-}" "${PYTHON_BIN}" - "$profile" "$commercial" <<'PY'
+import sys
+from gp_newspaper_ocr.v2.config_v2 import get_v2_profile
+prof = get_v2_profile(sys.argv[1], commercial_license=(sys.argv[2].lower() == "true"))
+for repo in prof.all_repo_ids():
+    print(repo)
+PY
+      return 0
       ;;
   esac
 

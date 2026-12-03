@@ -18,7 +18,7 @@ V2_STAGE_ORDER: Tuple[str, ...] = (
 )
 
 _VALID_PARALLEL_MODES = {"dp2", "tp2", "single", "local_cv"}
-_VALID_DTYPES = {"fp8", "bfloat16", "float32"}
+_VALID_DTYPES = {"fp8", "bfloat16", "float16", "half", "auto", "float32"}
 
 
 @dataclass
@@ -29,7 +29,7 @@ class StageModelSpec:
     role: str
     repo_id: str
     parallel_mode: Literal["dp2", "tp2", "single", "local_cv"]
-    dtype: Literal["fp8", "bfloat16", "float32"]
+    dtype: Literal["fp8", "bfloat16", "float16", "half", "auto", "float32"]
     max_model_len: int = 16384
     gpu_memory_utilization: float = 0.90
     temperature: float = 0.0
@@ -325,6 +325,244 @@ def _build_24g_stages() -> Dict[str, StageModelSpec]:
     }
 
 
+def _build_colab_t4_stages() -> Dict[str, StageModelSpec]:
+    """Google Colab T4(16GB, Compute Capability 7.5 — FP16 전용, BF16/FP8 미지원) 경량 스테이지."""
+    return {
+        "stage1a_layout": StageModelSpec(
+            stage_id="stage1a_layout",
+            role="Deterministic layout block detection (PP-DocLayoutV3 + OpenCV rule lines)",
+            repo_id="PaddlePaddle/PP-DocLayoutV3_safetensors",
+            parallel_mode="local_cv",
+            dtype="float32",
+            guided_json=False,
+        ),
+        "stage1a_visual": StageModelSpec(
+            stage_id="stage1a_visual",
+            role="Visual asset vs inverted text banner refinement (Colab T4 16GB FP16)",
+            repo_id="Qwen/Qwen3.5-4B",
+            parallel_mode="single",
+            dtype="float16",
+            max_model_len=8192,
+            gpu_memory_utilization=0.82,
+            temperature=0.0,
+            guided_json=True,
+            extra_vllm_args=["--max-num-seqs", "2", "--enforce-eager"],
+        ),
+        "stage1b_grouping": StageModelSpec(
+            stage_id="stage1b_grouping",
+            role="SoM article grouping, reading order, and standalone separation (Colab T4 16GB FP16)",
+            repo_id="Qwen/Qwen3.5-4B",
+            parallel_mode="single",
+            dtype="float16",
+            max_model_len=8192,
+            gpu_memory_utilization=0.82,
+            temperature=0.0,
+            guided_json=True,
+            extra_vllm_args=["--max-num-seqs", "2", "--enforce-eager"],
+        ),
+        "stage2a_draft": StageModelSpec(
+            stage_id="stage2a_draft",
+            role="Fast anti-hallucination raw OCR draft per crop (Colab T4 16GB FP16)",
+            repo_id="PaddlePaddle/PaddleOCR-VL-1.6",
+            parallel_mode="single",
+            dtype="float16",
+            max_model_len=6144,
+            gpu_memory_utilization=0.78,
+            temperature=0.0,
+            guided_json=False,
+            extra_vllm_args=[
+                "--no-enable-prefix-caching",
+                "--mm-processor-cache-gb",
+                "0",
+                "--max-num-batched-tokens",
+                "6144",
+                "--enforce-eager",
+            ],
+        ),
+        "stage2b_ocr": StageModelSpec(
+            stage_id="stage2b_ocr",
+            role="Precision crop OCR transcription anchored to Stage 2-A draft (Colab T4 16GB FP16)",
+            repo_id="Qwen/Qwen3.5-4B",
+            parallel_mode="single",
+            dtype="float16",
+            max_model_len=8192,
+            gpu_memory_utilization=0.82,
+            temperature=0.0,
+            guided_json=True,
+            extra_vllm_args=["--max-num-seqs", "2", "--enforce-eager"],
+        ),
+        "stage3_verify": StageModelSpec(
+            stage_id="stage3_verify",
+            role="Visual-grounded snippet patch verification preserving historical orthography (Colab T4 16GB FP16)",
+            repo_id="Qwen/Qwen3.5-4B",
+            parallel_mode="single",
+            dtype="float16",
+            max_model_len=8192,
+            gpu_memory_utilization=0.82,
+            temperature=0.0,
+            guided_json=True,
+            extra_vllm_args=["--max-num-seqs", "2", "--enforce-eager"],
+        ),
+    }
+
+
+def _build_colab_a100_40g_stages() -> Dict[str, StageModelSpec]:
+    """Google Colab A100 40GB 단일 GPU 스테이지 (Qwen3.8-27B-FP8 Marlin + Qwen3.5-9B BF16)."""
+    return {
+        "stage1a_layout": StageModelSpec(
+            stage_id="stage1a_layout",
+            role="Deterministic layout block detection (PP-DocLayoutV3 + OpenCV rule lines)",
+            repo_id="PaddlePaddle/PP-DocLayoutV3_safetensors",
+            parallel_mode="local_cv",
+            dtype="float32",
+            guided_json=False,
+        ),
+        "stage1a_visual": StageModelSpec(
+            stage_id="stage1a_visual",
+            role="Visual asset vs inverted text banner refinement (Colab A100 40GB)",
+            repo_id="Qwen/Qwen3.8-27B-FP8",
+            parallel_mode="single",
+            dtype="fp8",
+            max_model_len=12288,
+            gpu_memory_utilization=0.88,
+            temperature=0.0,
+            guided_json=True,
+            extra_vllm_args=["--max-num-seqs", "4"],
+        ),
+        "stage1b_grouping": StageModelSpec(
+            stage_id="stage1b_grouping",
+            role="SoM article grouping, reading order, and standalone separation (Colab A100 40GB)",
+            repo_id="Qwen/Qwen3.8-27B-FP8",
+            parallel_mode="single",
+            dtype="fp8",
+            max_model_len=12288,
+            gpu_memory_utilization=0.88,
+            temperature=0.0,
+            guided_json=True,
+            extra_vllm_args=["--max-num-seqs", "4"],
+        ),
+        "stage2a_draft": StageModelSpec(
+            stage_id="stage2a_draft",
+            role="Fast anti-hallucination raw OCR draft per crop (Colab A100 40GB)",
+            repo_id="PaddlePaddle/PaddleOCR-VL-1.6",
+            parallel_mode="single",
+            dtype="bfloat16",
+            max_model_len=12288,
+            gpu_memory_utilization=0.85,
+            temperature=0.0,
+            guided_json=False,
+            extra_vllm_args=[
+                "--no-enable-prefix-caching",
+                "--mm-processor-cache-gb",
+                "0",
+                "--max-num-batched-tokens",
+                "12288",
+            ],
+        ),
+        "stage2b_ocr": StageModelSpec(
+            stage_id="stage2b_ocr",
+            role="Precision crop OCR transcription anchored to Stage 2-A draft (Colab A100 40GB)",
+            repo_id="Qwen/Qwen3.8-27B-FP8",
+            parallel_mode="single",
+            dtype="fp8",
+            max_model_len=12288,
+            gpu_memory_utilization=0.88,
+            temperature=0.0,
+            guided_json=True,
+            extra_vllm_args=["--max-num-seqs", "4"],
+        ),
+        "stage3_verify": StageModelSpec(
+            stage_id="stage3_verify",
+            role="Visual-grounded snippet patch verification preserving historical orthography (Colab A100 40GB)",
+            repo_id="Qwen/Qwen3.5-9B",
+            parallel_mode="single",
+            dtype="bfloat16",
+            max_model_len=12288,
+            gpu_memory_utilization=0.88,
+            temperature=0.0,
+            guided_json=True,
+            extra_vllm_args=["--max-num-seqs", "4"],
+        ),
+    }
+
+
+def _build_colab_a100_80g_stages() -> Dict[str, StageModelSpec]:
+    """Google Colab A100 80GB / H100 / G4 단일 GPU 고정밀 스테이지 (Qwen3.8-27B BF16 + EXAONE-4.5-33B BF16)."""
+    return {
+        "stage1a_layout": StageModelSpec(
+            stage_id="stage1a_layout",
+            role="Deterministic layout block detection (PP-DocLayoutV3 + OpenCV rule lines)",
+            repo_id="PaddlePaddle/PP-DocLayoutV3_safetensors",
+            parallel_mode="local_cv",
+            dtype="float32",
+            guided_json=False,
+        ),
+        "stage1a_visual": StageModelSpec(
+            stage_id="stage1a_visual",
+            role="Visual asset vs inverted text banner refinement (Colab A100 80GB)",
+            repo_id="Qwen/Qwen3.8-27B",
+            parallel_mode="single",
+            dtype="bfloat16",
+            max_model_len=16384,
+            gpu_memory_utilization=0.90,
+            temperature=0.0,
+            guided_json=True,
+        ),
+        "stage1b_grouping": StageModelSpec(
+            stage_id="stage1b_grouping",
+            role="SoM article grouping, reading order, and standalone separation (Colab A100 80GB)",
+            repo_id="Qwen/Qwen3.8-27B",
+            parallel_mode="single",
+            dtype="bfloat16",
+            max_model_len=16384,
+            gpu_memory_utilization=0.90,
+            temperature=0.0,
+            guided_json=True,
+        ),
+        "stage2a_draft": StageModelSpec(
+            stage_id="stage2a_draft",
+            role="Fast anti-hallucination raw OCR draft per crop (Colab A100 80GB)",
+            repo_id="PaddlePaddle/PaddleOCR-VL-1.6",
+            parallel_mode="single",
+            dtype="bfloat16",
+            max_model_len=16384,
+            gpu_memory_utilization=0.88,
+            temperature=0.0,
+            guided_json=False,
+            extra_vllm_args=[
+                "--no-enable-prefix-caching",
+                "--mm-processor-cache-gb",
+                "0",
+                "--max-num-batched-tokens",
+                "16384",
+            ],
+        ),
+        "stage2b_ocr": StageModelSpec(
+            stage_id="stage2b_ocr",
+            role="Precision crop OCR transcription anchored to Stage 2-A draft (Colab A100 80GB)",
+            repo_id="Qwen/Qwen3.8-27B",
+            parallel_mode="single",
+            dtype="bfloat16",
+            max_model_len=16384,
+            gpu_memory_utilization=0.90,
+            temperature=0.0,
+            guided_json=True,
+        ),
+        "stage3_verify": StageModelSpec(
+            stage_id="stage3_verify",
+            role="Visual-grounded snippet patch verification preserving historical orthography (Colab A100 80GB)",
+            repo_id="LGAI-EXAONE/EXAONE-4.5-33B",
+            parallel_mode="single",
+            dtype="bfloat16",
+            max_model_len=8192,
+            gpu_memory_utilization=0.92,
+            temperature=0.0,
+            guided_json=True,
+            extra_vllm_args=["--max-num-seqs", "4"],
+        ),
+    }
+
+
 V2_PROFILES: Dict[str, V2ProfileConfig] = {
     "v2-50k": V2ProfileConfig(
         name="v2-50k",
@@ -350,6 +588,30 @@ V2_PROFILES: Dict[str, V2ProfileConfig] = {
         commercial_safe=True,
         stages=_build_24g_stages(),
     ),
+    "v2-colab-t4": V2ProfileConfig(
+        name="v2-colab-t4",
+        description="Google Colab T4(16GB, FP16 전용) 샘플 실험용 초경량 프로파일 (Qwen3.5-4B + PaddleOCR-VL-1.6)",
+        commercial_safe=True,
+        stages=_build_colab_t4_stages(),
+    ),
+    "v2-colab-l4": V2ProfileConfig(
+        name="v2-colab-l4",
+        description="Google Colab L4(24GB, Ada) 검증·튜닝용 경량 프로파일 (Qwen3.5-9B + PaddleOCR-VL-1.6)",
+        commercial_safe=True,
+        stages=_build_24g_stages(),
+    ),
+    "v2-colab-a100-40g": V2ProfileConfig(
+        name="v2-colab-a100-40g",
+        description="Google Colab A100 40GB 단일 GPU 고정밀 검증 프로파일 (Qwen3.8-27B-FP8 + Qwen3.5-9B)",
+        commercial_safe=True,
+        stages=_build_colab_a100_40g_stages(),
+    ),
+    "v2-colab-a100-80g": V2ProfileConfig(
+        name="v2-colab-a100-80g",
+        description="Google Colab A100 80GB 단일 GPU 풀스케일 검증 프로파일 (Qwen3.8-27B BF16 + EXAONE-4.5-33B BF16)",
+        commercial_safe=False,
+        stages=_build_colab_a100_80g_stages(),
+    ),
 }
 
 _PROFILE_ALIASES = {
@@ -357,6 +619,15 @@ _PROFILE_ALIASES = {
     "v2-rtx4000": "v2-24g",
     "v2-single-24g": "v2-24g",
     "rtx4000": "v2-24g",
+    "colab-t4": "v2-colab-t4",
+    "t4": "v2-colab-t4",
+    "colab-l4": "v2-colab-l4",
+    "l4": "v2-colab-l4",
+    "colab-a100": "v2-colab-a100-40g",
+    "colab-a100-40g": "v2-colab-a100-40g",
+    "a100-40g": "v2-colab-a100-40g",
+    "colab-a100-80g": "v2-colab-a100-80g",
+    "a100-80g": "v2-colab-a100-80g",
 }
 
 
@@ -366,10 +637,15 @@ def get_v2_profile(
 ) -> V2ProfileConfig:
     """프로파일 이름에 해당하는 V2ProfileConfig 사본을 반환합니다.
 
-    commercial_license=True 인 경우 EXAONE-4.5-33B* 단계를
-    naver-hyperclovax/HyperCLOVAX-SEED-Think-32B (dp2, bfloat16)로 자동 교체합니다.
+    - `v2-colab-auto` / `colab` 요청 시 현재 호스트의 GPU VRAM을 감지하여 최적 Colab 프로파일을 자동 선택합니다.
+    - `commercial_license=True` 인 경우 EXAONE-4.5-33B* 단계를
+      naver-hyperclovax/HyperCLOVAX-SEED-Think-32B (원본 프로파일이 single GPU면 single 유지, 아니면 dp2)로 자동 교체합니다.
     """
     key = (profile_name or DEFAULT_V2_PROFILE).strip().lower()
+    if key in {"v2-colab-auto", "colab", "colab-auto"}:
+        from gp_newspaper_ocr.v2.colab_support import resolve_profile_name
+
+        key = resolve_profile_name(key).strip().lower()
     key = _PROFILE_ALIASES.get(key, key)
     if key not in V2_PROFILES:
         raise ValueError(
@@ -380,12 +656,15 @@ def get_v2_profile(
     if commercial_license:
         for spec in profile.stages.values():
             if "exaone-4.5-33b" in spec.repo_id.lower():
+                was_single = spec.parallel_mode == "single"
                 spec.repo_id = COMMERCIAL_VERIFIER_MODEL
-                spec.parallel_mode = "dp2"
+                spec.parallel_mode = "single" if was_single else "dp2"
                 spec.dtype = "bfloat16"
                 spec.max_model_len = min(spec.max_model_len, 8192)
                 spec.gpu_memory_utilization = max(spec.gpu_memory_utilization, 0.92)
-                if "--kv-cache-dtype" not in spec.extra_vllm_args:
+                if not was_single and "--kv-cache-dtype" not in spec.extra_vllm_args:
                     spec.extra_vllm_args = ["--kv-cache-dtype", "fp8", "--max-num-seqs", "4"]
+                elif was_single and "--max-num-seqs" not in spec.extra_vllm_args:
+                    spec.extra_vllm_args = ["--max-num-seqs", "4"]
         profile.commercial_safe = True
     return profile

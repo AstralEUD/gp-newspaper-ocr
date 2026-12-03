@@ -137,6 +137,20 @@ newspaper-ocr zip-all
 newspaper-ocr stats
 ```
 
+### 2-1. v2 다단계 순차 파이프라인 & Google Colab(단일 GPU) 검증 모드
+원격 2x H100 클러스터(`v2-100k`, `v2-50k`)뿐만 아니라, **Google AI Pro(월 200 CCU) / Colab Pro**의 단일 GPU(T4 16GB / L4 24GB / A100 40·80GB)에서도 샘플 검증·프롬프트 튜닝을 바로 수행할 수 있습니다.
+```bash
+# Colab GPU 사양 진단, 최적 프로파일 추천 및 200 CCU 예산 추정
+newspaper-ocr colab-info
+
+# Google Colab 단일 GPU 자동 감지 실행 (T4 FP16 자동 폴백 · Drive 체크포인트 재개 지원)
+newspaper-ocr run-v2 --profile v2-colab-auto --provider colab --phase all --limit 10 --real-stage1a
+
+# 전용 2x H100(Runpod/Vast.ai/Thunder) 풀 배치 실행
+newspaper-ocr run-v2 --profile v2-100k --provider runpod --phase all --auto-stop
+```
+* 원클릭 실행 노트북: [`notebooks/colab_v2_runner.ipynb`](notebooks/colab_v2_runner.ipynb) (Google Drive 영속 마운트, `/content/hf_cache` 로컬 캐시, Ollama Gemma 4 무료 교열 터널 포함)
+
 ### 3. 단위 테스트 실행
 ```bash
 pytest tests/ -v

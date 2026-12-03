@@ -445,12 +445,18 @@ _V2_PROFILE_LABELS: Dict[str, str] = {
     "v2-50k": "v2-50k (고속/경제형 · Qwen3.8-27B-FP8 + EXAONE-4.5-33B-FP8 DP=2)",
     "v2-commercial": "v2-commercial (상업용 허용 · HyperCLOVAX-SEED-Think-32B DP=2)",
     "v2-24g": "v2-24g (단일 24GB 실험용 · RTX PRO 4000 / 4090 / L4 · Qwen3.5-9B + PaddleOCR-VL-1.6)",
+    "v2-colab-auto": "v2-colab-auto (Google Colab GPU 자동 감지 → T4/L4/A100 최적 선택)",
+    "v2-colab-t4": "v2-colab-t4 (Colab T4 16GB · FP16 전용 · Qwen3.5-4B + PaddleOCR-VL-1.6)",
+    "v2-colab-l4": "v2-colab-l4 (Colab L4 24GB · Qwen3.5-9B + PaddleOCR-VL-1.6)",
+    "v2-colab-a100-40g": "v2-colab-a100-40g (Colab A100 40GB · Qwen3.8-27B-FP8 + Qwen3.5-9B)",
+    "v2-colab-a100-80g": "v2-colab-a100-80g (Colab A100 80GB · Qwen3.8-27B BF16 + EXAONE-4.5-33B BF16)",
 }
 
 _V2_PROVIDER_LABELS: Dict[str, str] = {
     "runpod": "Runpod (2x H100 Pod / runpodctl)",
     "vastai": "Vast.ai (2x H100 Instance / SSH + CLI)",
     "thunder": "Thunder Compute (tnr CLI + SSH)",
+    "colab": "Google Colab (Google AI Pro 월 200 CCU · T4/L4/A100 단일 GPU)",
     "local": "Local (로컬 GPU / Mock 사전 검증)",
 }
 
@@ -479,7 +485,7 @@ def _render_v2_settings_body(cfg: Dict[str, Any]) -> Dict[str, Any]:
                     from gp_newspaper_ocr.v2.config_v2 import get_v2_profile
 
                     curr_prof = get_v2_profile(curr_prof).name
-                except ValueError:
+                except (ValueError, RuntimeError):
                     curr_prof = prof_opts[0]
             if curr_prof not in prof_opts:
                 curr_prof = prof_opts[0]

@@ -102,8 +102,18 @@ REOCR_MODES = ["adaptive", "defect_only", "all", "off"]
 EXAONE_REASONING_EFFORTS = ["low", "high", "max"]
 SERVICE_TIER_OPTIONS = ["flex", "standard", "priority"]
 
-V2_PROFILES = ["v2-100k", "v2-50k", "v2-commercial", "v2-24g"]
-V2_PROVIDERS = ["runpod", "vastai", "thunder", "local"]
+V2_PROFILES = [
+    "v2-100k",
+    "v2-50k",
+    "v2-commercial",
+    "v2-24g",
+    "v2-colab-auto",
+    "v2-colab-t4",
+    "v2-colab-l4",
+    "v2-colab-a100-40g",
+    "v2-colab-a100-80g",
+]
+V2_PROVIDERS = ["runpod", "vastai", "thunder", "colab", "local"]
 V2_EXECUTION_MODES = ["on_pod", "remote_tunnel"]
 V2_PHASE_CHOICES = ["all", "1a", "1b", "2a", "2b", "3"]
 
