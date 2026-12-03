@@ -727,11 +727,21 @@ class RemoteStorageSync:
         with tarfile.open(arc, mode=mode) as tar:
             return _extract_tar(tar)
 
+    def _uses_colab_cli(self) -> bool:
+        return bool(
+            not self.remote_host
+            and self.provider is not None
+            and getattr(self.provider, "provider_name", "") == "colab"
+            and getattr(self.provider, "session_name", None)
+        )
+
     def _build_ssh_cmd(self, remote_command: str) -> List[str]:
+        if self._uses_colab_cli() and hasattr(self.provider, "build_colab_ssh_command"):
+            return self.provider.build_colab_ssh_command(remote_command)  # type: ignore[union-attr]
         if self.provider is not None and self.provider.ssh_host:
             return self.provider.build_ssh_base_args() + [remote_command]
         if not self.remote_host:
-            raise ValueError("remote_host is required for SSH storage sync.")
+            raise ValueError("remote_host (or Colab session_name) is required for remote storage sync.")
         cmd = [
             "ssh",
             "-o",
@@ -762,6 +772,18 @@ class RemoteStorageSync:
             cmd.extend(["-i", self.ssh_key_path])
         cmd.extend([src, dst])
         return cmd
+
+    def _build_upload_cmd(self, local_path: str, remote_path: str) -> List[str]:
+        if self._uses_colab_cli() and hasattr(self.provider, "build_colab_upload_command"):
+            return self.provider.build_colab_upload_command(local_path, remote_path)  # type: ignore[union-attr]
+        scp_target = f"{self.remote_user}@{self.remote_host}:{remote_path}"
+        return self._build_scp_cmd(local_path, scp_target)
+
+    def _build_download_cmd(self, remote_path: str, local_path: str) -> List[str]:
+        if self._uses_colab_cli() and hasattr(self.provider, "build_colab_download_command"):
+            return self.provider.build_colab_download_command(remote_path, local_path)  # type: ignore[union-attr]
+        scp_src = f"{self.remote_user}@{self.remote_host}:{remote_path}"
+        return self._build_scp_cmd(scp_src, local_path)
 
     def _run_cmd(
         self,
@@ -913,8 +935,8 @@ class RemoteStorageSync:
                 warnings=warnings,
             )
 
-        if not self.remote_host:
-            raise ValueError("RemoteStorageSync requires either `local_mirror_dir` or `remote_host`.")
+        if not self.remote_host and not self._uses_colab_cli():
+            raise ValueError("RemoteStorageSync requires `local_mirror_dir`, `remote_host`, or Colab `session_name`.")
 
         ws = self.remote_workspace_dir.rstrip("/")
         remote_input = f"{ws}/data/input"
@@ -978,10 +1000,9 @@ class RemoteStorageSync:
             if prep_res.returncode != 0:
                 raise RuntimeError(f"Failed to prepare remote workspace dirs: {prep_res.stderr.strip()}")
 
-            scp_target = f"{self.remote_user}@{self.remote_host}:{remote_tmp_arc}"
-            scp_res = self._run_cmd(self._build_scp_cmd(str(packed), scp_target), timeout_sec=600.0)
+            scp_res = self._run_cmd(self._build_upload_cmd(str(packed), remote_tmp_arc), timeout_sec=600.0)
             if scp_res.returncode != 0:
-                raise RuntimeError(f"Failed to upload delta archive via scp: {scp_res.stderr.strip()}")
+                raise RuntimeError(f"Failed to upload delta archive: {scp_res.stderr.strip()}")
 
             if packed.name.endswith(".zst"):
                 py_zst_script = (
@@ -1181,8 +1202,8 @@ class RemoteStorageSync:
                 warnings=warnings,
             )
 
-        if not self.remote_host:
-            raise ValueError("RemoteStorageSync requires either `local_mirror_dir` or `remote_host`.")
+        if not self.remote_host and not self._uses_colab_cli():
+            raise ValueError("RemoteStorageSync requires `local_mirror_dir`, `remote_host`, or Colab `session_name`.")
 
         ws = self.remote_workspace_dir.rstrip("/")
         remote_input = f"{ws}/data/input"
@@ -1282,10 +1303,9 @@ class RemoteStorageSync:
 
         with tempfile.TemporaryDirectory(prefix="gp_ocr_pull_") as tmp_dir_str:
             local_arc = Path(tmp_dir_str) / "pull_output.tar.gz"
-            scp_src = f"{self.remote_user}@{self.remote_host}:{remote_arc}"
-            scp_res = self._run_cmd(self._build_scp_cmd(scp_src, str(local_arc)), timeout_sec=600.0)
+            scp_res = self._run_cmd(self._build_download_cmd(remote_arc, str(local_arc)), timeout_sec=600.0)
             if scp_res.returncode != 0:
-                raise RuntimeError(f"Failed to download output archive via scp: {scp_res.stderr.strip()}")
+                raise RuntimeError(f"Failed to download output archive: {scp_res.stderr.strip()}")
             try:
                 self._run_cmd(self._build_ssh_cmd(f"rm -f {shlex.quote(remote_arc)}"), timeout_sec=20.0)
             except Exception:

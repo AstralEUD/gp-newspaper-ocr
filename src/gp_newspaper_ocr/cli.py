@@ -234,6 +234,12 @@ def main():
         default=None,
         help="로컬 미러 동기화 디렉토리 (오프라인/테스트용)",
     )
+    sync_parser.add_argument(
+        "--colab-session",
+        type=str,
+        default=settings.v2_colab_session,
+        help="Google Colab CLI 세션 이름 (`google-colab-cli` 원격 제어 시 사용)",
+    )
     sync_parser.add_argument("--dry-run", action="store_true", help="실제 전송·중지 없이 계획만 확인")
     sync_parser.add_argument(
         "--cleanup-staging",
@@ -253,6 +259,60 @@ def main():
         help="월간 Colab Compute Units 예산 (기본: Google AI Pro 기준 200 CCU)",
     )
     colab_parser.add_argument("--json", action="store_true", help="JSON 형식으로 출력")
+
+    # colab-launch 명령어 (google-colab-cli로 로컬 터미널에서 원격 Colab GPU 런타임 생성·실행·동기화·자동 종료)
+    colab_launch_parser = subparsers.add_parser(
+        "colab-launch",
+        help="google-colab-cli로 원격 Colab GPU 런타임을 생성하고 v2 파이프라인 실행 후 자동 종료",
+    )
+    colab_launch_parser.add_argument(
+        "--session",
+        type=str,
+        default=settings.v2_colab_session or "gp-ocr",
+        help="google-colab-cli 세션 이름 (기본: COLAB_SESSION_NAME 또는 'gp-ocr')",
+    )
+    colab_launch_parser.add_argument(
+        "--gpu",
+        type=str,
+        default=settings.v2_colab_gpu or "L4",
+        help="요청할 Colab GPU 유형 (예: T4, L4, A100, H100 — 기본: L4)",
+    )
+    colab_launch_parser.add_argument(
+        "--profile",
+        type=str,
+        default="v2-colab-auto",
+        choices=V2_PROFILES,
+        help="원격 Colab에서 실행할 v2 프로파일 (기본: v2-colab-auto)",
+    )
+    colab_launch_parser.add_argument(
+        "--phase",
+        type=str,
+        default="all",
+        choices=V2_PHASE_CHOICES,
+        help="실행할 v2 단계 (기본: all)",
+    )
+    colab_launch_parser.add_argument("--limit", type=int, default=None, help="최대 처리 지면 수")
+    colab_launch_parser.add_argument(
+        "--repo-url",
+        type=str,
+        default="https://github.com/AstralEUD/gp-newspaper-ocr.git",
+        help="원격 Colab VM에 클론할 Git 저장소 URL",
+    )
+    colab_launch_parser.add_argument(
+        "--remote-dir",
+        type=str,
+        default=None,
+        help="원격 Colab 워크스페이스 디렉토리 (기본: /content/drive/MyDrive/gp-newspaper-ocr)",
+    )
+    colab_launch_parser.add_argument("--high-mem", action="store_true", help="Colab 고메모리 런타임 요청")
+    colab_launch_parser.add_argument("--no-drive", action="store_true", help="Google Drive 마운트 생략")
+    colab_launch_parser.add_argument("--push", action="store_true", help="실행 전 로컬 입력/DB를 Colab으로 증분 푸시")
+    colab_launch_parser.add_argument("--pull", action="store_true", help="실행 후 Colab 산출물/DB를 로컬로 회수")
+    colab_launch_parser.add_argument("--commercial", action="store_true", help="상업용 라이선스 검증 모델 모드")
+    colab_launch_parser.add_argument("--skip-install", action="store_true", help="원격 의존성 설치 생략")
+    colab_launch_parser.add_argument("--reuse-session", action="store_true", help="새 런타임 생성 없이 기존 Colab 세션 재사용")
+    colab_launch_parser.add_argument("--keep", action="store_true", help="완료 후 colab stop을 호출하지 않고 세션 유지")
+    colab_launch_parser.add_argument("--dry-run", action="store_true", help="실제 실행 없이 실행할 명령만 미리 출력")
 
     # stats 명령어
     subparsers.add_parser("stats", help="현재 데이터베이스 처리 상태 통계 출력")
@@ -661,6 +721,9 @@ def main():
                     f"약 {int(est.get('approx_pages', 0))}면 처리 가능 (참고치)"
                 )
 
+    elif args.command == "colab-launch":
+        _execute_colab_launch(db=db, args=args)
+
     elif args.command == "build-site":
         out_dir = generate_static_archive_website(
             settings.dataset_output_dir,
@@ -745,6 +808,11 @@ def _execute_run_v2(
         provider_kwargs["instance_id"] = settings.v2_vast_instance_id
     elif norm_provider == "thunder" and settings.v2_thunder_instance_id:
         provider_kwargs["instance_id"] = settings.v2_thunder_instance_id
+    elif norm_provider in {"colab", "google_colab", "google-colab"}:
+        if settings.v2_colab_session:
+            provider_kwargs["session_name"] = settings.v2_colab_session
+        if settings.v2_colab_gpu:
+            provider_kwargs["gpu_type"] = settings.v2_colab_gpu
 
     parsed_eps = [e.strip() for e in (endpoints_raw or "").split(",") if e.strip()]
     default_dual_eps = ["http://127.0.0.1:8000/v1", "http://127.0.0.1:8001/v1"]
@@ -814,6 +882,12 @@ def _execute_v2_sync(*, db: CheckpointDatabase, args: argparse.Namespace) -> Non
         provider_kwargs["instance_id"] = settings.v2_vast_instance_id
     elif args.provider == "thunder" and settings.v2_thunder_instance_id:
         provider_kwargs["instance_id"] = settings.v2_thunder_instance_id
+    elif args.provider == "colab":
+        eff_sess = (getattr(args, "colab_session", "") or settings.v2_colab_session or "").strip()
+        if eff_sess:
+            provider_kwargs["session_name"] = eff_sess
+        if settings.v2_colab_gpu:
+            provider_kwargs["gpu_type"] = settings.v2_colab_gpu
 
     if args.remote_dir:
         eff_remote_dir: str | None = args.remote_dir
@@ -915,6 +989,121 @@ def _execute_v2_sync(*, db: CheckpointDatabase, args: argparse.Namespace) -> Non
             f"[v2-sync cleanup] 정리 페이지: {c_stats['pages_cleaned']}건 | "
             f"삭제 파일: {c_stats['files_removed']}개 | 절감: {c_stats['bytes_freed']:,} bytes"
         )
+
+
+def _execute_colab_launch(*, db: CheckpointDatabase, args: argparse.Namespace) -> None:
+    """google-colab-cli를 사용해 원격 Colab GPU 런타임 생성 → (동기화) → v2 실행 → (회수) → 자동 종료를 일괄 수행합니다."""
+    import shlex
+
+    from gp_newspaper_ocr.v2.providers import ColabProvider
+    from gp_newspaper_ocr.v2.storage_sync import RemoteStorageSync
+
+    session_name = (args.session or "gp-ocr").strip()
+    gpu_type = (args.gpu or "L4").strip()
+    mount_drive = not bool(args.no_drive)
+    remote_ws = (
+        args.remote_dir.strip()
+        if args.remote_dir
+        else ("/content/drive/MyDrive/gp-newspaper-ocr" if mount_drive else "/content/gp-newspaper-ocr")
+    )
+    dry_run = bool(args.dry_run)
+
+    provider = ColabProvider(
+        workspace_dir=remote_ws,
+        session_name=session_name,
+        gpu_type=gpu_type,
+    )
+    sync = RemoteStorageSync(
+        local_input_dir=settings.dataset_input_dir,
+        local_output_dir=settings.dataset_output_dir,
+        local_db_path=settings.checkpoint_db_path,
+        provider=provider,
+        remote_workspace_dir=provider.workspace_dir,
+    )
+
+    repo_dir = "/content/gp-newspaper-ocr"
+    deploy_parts = [
+        "bash",
+        f"{repo_dir}/scripts/deploy_remote_gpu.sh",
+        "--profile",
+        args.profile,
+        "--phase",
+        args.phase,
+        "--provider",
+        "colab",
+        "--no-auto-stop",
+    ]
+    if args.limit is not None:
+        deploy_parts.extend(["--limit", str(int(args.limit))])
+    if args.commercial or settings.v2_commercial_license:
+        deploy_parts.append("--commercial")
+    if args.skip_install:
+        deploy_parts.append("--skip-install")
+
+    remote_script = (
+        f"set -e; "
+        f"if [ ! -d {shlex.quote(repo_dir)} ]; then git clone {shlex.quote(args.repo_url)} {shlex.quote(repo_dir)}; "
+        f"else git -C {shlex.quote(repo_dir)} pull --ff-only || true; fi; "
+        f"WORKSPACE_DIR={shlex.quote(remote_ws)} HF_HOME=/content/hf_cache "
+        + " ".join(shlex.quote(p) for p in deploy_parts)
+    )
+
+    session_created = False
+    try:
+        if not args.reuse_session:
+            ok, msg = asyncio.run(
+                provider.provision_session(
+                    gpu_type=gpu_type,
+                    mount_drive=mount_drive,
+                    high_mem=bool(args.high_mem),
+                    dry_run=dry_run,
+                )
+            )
+            print(f"[colab-launch provision] ok={ok} | {msg}")
+            if not ok:
+                sys.exit(1)
+            session_created = True
+        else:
+            print(f"[colab-launch] 기존 Colab 세션 재사용: {session_name}")
+
+        if args.push:
+            if dry_run:
+                print(
+                    f"[colab-launch push] [dry-run] Would push local inputs & DB to "
+                    f"colab:{session_name}:{remote_ws}"
+                )
+            else:
+                res_push = sync.push_to_remote(dry_run=False)
+                print(
+                    f"[colab-launch push] 전송 파일: {res_push.files_transferred}건 "
+                    f"({res_push.bytes_transferred:,} bytes) | DB 동기화: {res_push.db_synced}"
+                )
+
+        rc, out, err = asyncio.run(provider.run_remote_command(remote_script, dry_run=dry_run))
+        if out.strip():
+            print(out.strip())
+        if err.strip():
+            print(err.strip(), file=sys.stderr)
+        if rc != 0:
+            print(f"[colab-launch] 원격 실행 실패 (exit={rc})", file=sys.stderr)
+            sys.exit(rc)
+
+        if args.pull:
+            if dry_run:
+                print(
+                    f"[colab-launch pull] [dry-run] Would pull output_dataset & DB from "
+                    f"colab:{session_name}:{remote_ws}"
+                )
+            else:
+                res_pull = sync.pull_from_remote(dry_run=False)
+                print(
+                    f"[colab-launch pull] 수신 파일: {res_pull.files_transferred}건 "
+                    f"({res_pull.bytes_transferred:,} bytes) | DB 동기화: {res_pull.db_synced}"
+                )
+    finally:
+        if not args.keep and (session_created or args.reuse_session):
+            stopped, stop_msg = asyncio.run(provider.auto_stop_instance(dry_run=dry_run))
+            print(f"[colab-launch stop] stopped={stopped} | {stop_msg}")
 
 
 if __name__ == "__main__":

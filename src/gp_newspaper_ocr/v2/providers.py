@@ -646,12 +646,15 @@ class LocalProvider(CloudGPUProvider):
 
 
 class ColabProvider(CloudGPUProvider):
-    """Google Colab single-GPU provider (Google AI Pro / Colab Pro / Pro+ / Ultra).
+    """Google Colab single-GPU provider (in-notebook runtime & remote `google-colab-cli`).
 
-    - Uses `/content/hf_cache` by default so large Hugging Face weights do not exhaust Google Drive quota.
-    - Resolves to a single vLLM endpoint (`http://127.0.0.1:8000/v1`) by default.
-    - Attempts `google.colab.runtime.unassign()` on `auto_stop_instance()` when running inside an IPython kernel,
-      stopping Compute Unit (CCU) burn immediately after batch completion.
+    Supports two execution paths:
+    1. **In-Colab (`on_pod`)**: Running directly inside a Colab notebook/VM.
+       - Uses `/content/hf_cache` for model weights so Google Drive quota is preserved.
+       - Calls `google.colab.runtime.unassign()` on `auto_stop_instance()`.
+    2. **Remote CLI (`google-colab-cli`)**: Controlling a Colab GPU VM from a local Linux/macOS terminal
+       when `session_name` (`COLAB_SESSION_NAME`) is configured.
+       - Supports `colab new`, `colab drivemount`, `colab ssh`, `colab upload`, `colab download`, and `colab stop`.
     """
 
     provider_name = "colab"
@@ -661,19 +664,125 @@ class ColabProvider(CloudGPUProvider):
         self,
         workspace_dir: Optional[str] = None,
         hf_cache_dir: Optional[str] = None,
+        session_name: Optional[str] = None,
+        gpu_type: Optional[str] = None,
+        colab_bin: str = "colab",
         **kwargs: Any,
     ) -> None:
-        default_ws = os.getenv("COLAB_WORKSPACE_DIR") or (
-            "/content/drive/MyDrive/gp-newspaper-ocr"
-            if Path("/content/drive/MyDrive").exists()
-            else str(Path.cwd())
+        resolved_session = (
+            session_name
+            or kwargs.pop("colab_session", None)
+            or kwargs.pop("instance_id", None)
+            or os.getenv("COLAB_SESSION_NAME", "")
         )
+        resolved_gpu = (
+            gpu_type
+            or kwargs.pop("colab_gpu", None)
+            or os.getenv("COLAB_GPU_TYPE", "")
+        )
+        self.session_name: Optional[str] = str(resolved_session or "").strip() or None
+        self.gpu_type: Optional[str] = str(resolved_gpu or "").strip() or None
+        self.colab_bin: str = (colab_bin or "colab").strip() or "colab"
+
+        if workspace_dir:
+            default_ws = str(workspace_dir)
+        elif os.getenv("COLAB_WORKSPACE_DIR"):
+            default_ws = str(os.getenv("COLAB_WORKSPACE_DIR"))
+        elif self.session_name or Path("/content/drive/MyDrive").exists():
+            default_ws = "/content/drive/MyDrive/gp-newspaper-ocr"
+        else:
+            default_ws = str(Path.cwd())
+
         default_hf = hf_cache_dir or os.getenv("HF_HOME") or "/content/hf_cache"
         super().__init__(
-            workspace_dir=str(workspace_dir or default_ws),
+            workspace_dir=default_ws,
             hf_cache_dir=str(default_hf),
             **kwargs,
         )
+
+    def _resolve_colab_bin(self) -> str:
+        return shutil.which(self.colab_bin) or self.colab_bin
+
+    def _require_session_name(self, action: str) -> str:
+        if not self.session_name:
+            raise ValueError(
+                f"COLAB_SESSION_NAME (--colab-session) is required for remote `colab {action}`."
+            )
+        return self.session_name
+
+    def build_colab_new_command(
+        self,
+        gpu_type: Optional[str] = None,
+        high_mem: bool = False,
+    ) -> List[str]:
+        """Build a `colab new -s <session> [--gpu <GPU>] [--high-mem]` command list."""
+        sess = self._require_session_name("new")
+        cmd = [self._resolve_colab_bin(), "new", "-s", sess]
+        eff_gpu = (gpu_type or self.gpu_type or "").strip()
+        if eff_gpu:
+            cmd.extend(["--gpu", eff_gpu])
+        if high_mem:
+            cmd.append("--high-mem")
+        return cmd
+
+    def build_colab_drivemount_command(self) -> List[str]:
+        """Build a `colab drivemount -s <session>` command list."""
+        sess = self._require_session_name("drivemount")
+        return [self._resolve_colab_bin(), "drivemount", "-s", sess]
+
+    def build_colab_ssh_command(self, remote_cmd: Optional[str] = None) -> List[str]:
+        """Build a `colab ssh -s <session> [-- <cmd>]` command list."""
+        sess = self._require_session_name("ssh")
+        cmd = [self._resolve_colab_bin(), "ssh", "-s", sess]
+        if remote_cmd:
+            cmd.extend(["--", remote_cmd])
+        return cmd
+
+    def build_colab_upload_command(self, local_path: str | Path, remote_path: str) -> List[str]:
+        """Build a `colab upload -s <session> <local> <remote>` command list."""
+        sess = self._require_session_name("upload")
+        return [self._resolve_colab_bin(), "upload", "-s", sess, str(local_path), str(remote_path)]
+
+    def build_colab_download_command(self, remote_path: str, local_path: str | Path) -> List[str]:
+        """Build a `colab download -s <session> <remote> <local>` command list."""
+        sess = self._require_session_name("download")
+        return [self._resolve_colab_bin(), "download", "-s", sess, str(remote_path), str(local_path)]
+
+    def build_colab_stop_command(self) -> List[str]:
+        """Build a `colab stop -s <session>` command list."""
+        sess = self._require_session_name("stop")
+        return [self._resolve_colab_bin(), "stop", "-s", sess]
+
+    def _can_probe_remote(self) -> bool:
+        if self.ssh_host:
+            return True
+        if not self.session_name:
+            return False
+        from gp_newspaper_ocr.v2.colab_support import is_colab_runtime
+
+        return not is_colab_runtime()
+
+    async def _probe_remote_ssh(self) -> Tuple[List[str], List[int], float, List[str], List[str]]:
+        if self.ssh_host:
+            return await super()._probe_remote_ssh()
+        if not shutil.which(self.colab_bin):
+            return (
+                [],
+                [],
+                0.0,
+                [],
+                [
+                    f"google-colab-cli ('{self.colab_bin}') is not installed "
+                    "(install on Linux/macOS via `pip install google-colab-cli`)."
+                ],
+            )
+        remote_script = self._build_remote_preflight_script()
+        try:
+            cmd = self.build_colab_ssh_command(remote_script)
+            rc, out, err = await _run_subprocess(cmd, timeout_sec=30.0)
+        except Exception as exc:
+            return [], [], 0.0, [], [f"Colab CLI ssh preflight check failed: {exc}"]
+        return self._parse_remote_preflight_output(rc, out, err)
 
     def resolve_endpoints(self, ports: Tuple[int, ...] = (8000,)) -> List[str]:
         return super().resolve_endpoints(ports=ports)
@@ -704,22 +813,107 @@ class ColabProvider(CloudGPUProvider):
             errors=errors,
         )
 
+    async def provision_session(
+        self,
+        gpu_type: Optional[str] = None,
+        mount_drive: bool = True,
+        high_mem: bool = False,
+        dry_run: bool = False,
+    ) -> Tuple[bool, str]:
+        """Provision a remote Colab GPU runtime via `google-colab-cli` (and optionally mount Drive)."""
+        sess = self._require_session_name("new")
+        new_cmd = self.build_colab_new_command(gpu_type=gpu_type, high_mem=high_mem)
+        drive_cmd = self.build_colab_drivemount_command() if mount_drive else None
+        if dry_run:
+            parts = [" ".join(shlex.quote(c) for c in new_cmd)]
+            if drive_cmd:
+                parts.append(" ".join(shlex.quote(c) for c in drive_cmd))
+            return True, f"[dry-run] Would provision Colab session '{sess}': {' && '.join(parts)}"
+
+        if not shutil.which(self.colab_bin):
+            return (
+                False,
+                f"google-colab-cli ('{self.colab_bin}') is not installed "
+                "(install on Linux/macOS via `pip install google-colab-cli`).",
+            )
+
+        rc, out, err = await _run_subprocess(new_cmd, timeout_sec=120.0)
+        if rc != 0:
+            return False, f"colab new failed (exit={rc}): {(err or out).strip()}"
+
+        if drive_cmd is not None:
+            d_rc, d_out, d_err = await _run_subprocess(drive_cmd, timeout_sec=90.0)
+            if d_rc != 0:
+                return (
+                    False,
+                    f"Colab session '{sess}' created, but drivemount failed (exit={d_rc}): {(d_err or d_out).strip()}",
+                )
+
+        eff_gpu = (gpu_type or self.gpu_type or "default").strip()
+        return True, f"Provisioned Colab session '{sess}' (gpu={eff_gpu}, drive_mounted={mount_drive})."
+
+    async def run_remote_command(
+        self,
+        remote_cmd: str,
+        timeout_sec: float = 3600.0,
+        dry_run: bool = False,
+    ) -> Tuple[int, str, str]:
+        """Execute a shell command inside the remote Colab session via `colab ssh`."""
+        cmd = self.build_colab_ssh_command(remote_cmd)
+        if dry_run:
+            return 0, f"[dry-run] {' '.join(shlex.quote(c) for c in cmd)}", ""
+        if not shutil.which(self.colab_bin):
+            return (
+                127,
+                "",
+                f"google-colab-cli ('{self.colab_bin}') is not installed.",
+            )
+        return await _run_subprocess(cmd, timeout_sec=timeout_sec)
+
     async def auto_stop_instance(self, dry_run: bool = False) -> Tuple[bool, str]:
         if dry_run:
+            if self.session_name:
+                return (
+                    True,
+                    f"[dry-run] Would stop Colab session '{self.session_name}' via `colab stop -s {self.session_name}`.",
+                )
             return True, "[dry-run] ColabProvider would call google.colab.runtime.unassign() when inside a Colab kernel."
+
+        # 1. Inside an active Colab notebook kernel
         try:
             from google.colab import runtime  # type: ignore
 
             runtime.unassign()
             return True, "Unassigned Google Colab GPU runtime via google.colab.runtime.unassign() (CCU burn stopped)."
         except ImportError:
-            return (
-                False,
-                "google.colab.runtime is only available inside an active Colab notebook kernel; "
-                "call `from google.colab import runtime; runtime.unassign()` in the final notebook cell to stop CCU burn.",
-            )
+            pass
         except Exception as exc:  # noqa: BLE001
             return False, f"Colab runtime.unassign() failed: {exc}"
+
+        # 2. Remote control via official google-colab-cli (`colab stop -s <session>`)
+        if self.session_name:
+            colab_bin = shutil.which(self.colab_bin)
+            if not colab_bin:
+                return (
+                    False,
+                    f"google-colab-cli ('{self.colab_bin}') is not installed; cannot stop session '{self.session_name}'.",
+                )
+            try:
+                rc, out, err = await _run_subprocess(
+                    [colab_bin, "stop", "-s", self.session_name],
+                    timeout_sec=45.0,
+                )
+                if rc == 0:
+                    return True, f"Stopped Google Colab session '{self.session_name}' via google-colab-cli."
+                return False, f"colab stop failed (exit={rc}): {(err or out).strip()}"
+            except Exception as exc:  # noqa: BLE001
+                return False, f"Failed to execute colab stop: {exc}"
+
+        return (
+            False,
+            "Neither an active Colab kernel (`google.colab.runtime`) nor `COLAB_SESSION_NAME` (for `google-colab-cli`) "
+            "is available. Set COLAB_SESSION_NAME or call `runtime.unassign()` in your notebook to stop CCU burn.",
+        )
 
 
 _PROVIDER_MAP = {
@@ -755,6 +949,8 @@ def get_cloud_provider(provider_name: str, **kwargs: Any) -> CloudGPUProvider:
         ("v2_runpod_pod_id", "pod_id"),
         ("v2_vast_instance_id", "instance_id"),
         ("v2_thunder_instance_id", "instance_id"),
+        ("v2_colab_session", "session_name"),
+        ("v2_colab_gpu", "gpu_type"),
     )
     for src_k, dst_k in alias_pairs:
         if src_k in normalized:

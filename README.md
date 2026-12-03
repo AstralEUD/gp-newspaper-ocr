@@ -143,8 +143,16 @@ newspaper-ocr stats
 # Colab GPU 사양 진단, 최적 프로파일 추천 및 200 CCU 예산 추정
 newspaper-ocr colab-info
 
-# Google Colab 단일 GPU 자동 감지 실행 (T4 FP16 자동 폴백 · Drive 체크포인트 재개 지원)
+# Google Colab 단일 GPU 자동 감지 실행 (노트북/VM 내부)
 newspaper-ocr run-v2 --profile v2-colab-auto --provider colab --phase all --limit 10 --real-stage1a
+
+# 로컬 터미널에서 google-colab-cli로 원격 Colab 런타임 생성 → 푸시 → 실행 → 회수 → 자동 종료 (Linux/macOS)
+pip install google-colab-cli
+newspaper-ocr colab-launch --session gp-ocr --gpu L4 --profile v2-colab-auto --limit 10 --push --pull
+
+# 기존 Colab 세션 대상 원격 점검·동기화·종료
+newspaper-ocr v2-sync preflight --provider colab --colab-session gp-ocr
+newspaper-ocr v2-sync stop-pod --provider colab --colab-session gp-ocr
 
 # 전용 2x H100(Runpod/Vast.ai/Thunder) 풀 배치 실행
 newspaper-ocr run-v2 --profile v2-100k --provider runpod --phase all --auto-stop

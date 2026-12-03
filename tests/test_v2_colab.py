@@ -197,3 +197,142 @@ def test_colab_orchestrator_end_to_end_mock_and_cli(tmp_path: Path, monkeypatch:
     captured = capsys.readouterr().out
     parsed = json.loads(captured)
     assert parsed["recommended_profile"] == COLAB_PROFILE_L4
+
+
+def test_colab_cli_remote_provider_and_storage_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from gp_newspaper_ocr.v2.storage_sync import RemoteStorageSync
+
+    monkeypatch.setattr("gp_newspaper_ocr.v2.providers.shutil.which", lambda name: "/usr/local/bin/colab" if name == "colab" else None)
+
+    prov = get_cloud_provider("colab", v2_colab_session="gp-ocr", v2_colab_gpu="A100")
+    assert isinstance(prov, ColabProvider)
+    assert prov.session_name == "gp-ocr"
+    assert prov.gpu_type == "A100"
+    assert prov.workspace_dir == "/content/drive/MyDrive/gp-newspaper-ocr"
+
+    assert prov.build_colab_new_command(high_mem=True) == [
+        "/usr/local/bin/colab",
+        "new",
+        "-s",
+        "gp-ocr",
+        "--gpu",
+        "A100",
+        "--high-mem",
+    ]
+    assert prov.build_colab_drivemount_command() == ["/usr/local/bin/colab", "drivemount", "-s", "gp-ocr"]
+    assert prov.build_colab_ssh_command("nvidia-smi") == [
+        "/usr/local/bin/colab",
+        "ssh",
+        "-s",
+        "gp-ocr",
+        "--",
+        "nvidia-smi",
+    ]
+    assert prov.build_colab_upload_command("/tmp/a.tar.gz", "/content/a.tar.gz") == [
+        "/usr/local/bin/colab",
+        "upload",
+        "-s",
+        "gp-ocr",
+        "/tmp/a.tar.gz",
+        "/content/a.tar.gz",
+    ]
+    assert prov.build_colab_download_command("/content/b.tar.gz", "/tmp/b.tar.gz") == [
+        "/usr/local/bin/colab",
+        "download",
+        "-s",
+        "gp-ocr",
+        "/content/b.tar.gz",
+        "/tmp/b.tar.gz",
+    ]
+    assert prov.build_colab_stop_command() == ["/usr/local/bin/colab", "stop", "-s", "gp-ocr"]
+
+    # Remote preflight, provision, and stop via mocked _run_subprocess
+    recorded_cmds: list[list[str]] = []
+
+    async def _fake_run_subprocess(cmd: list[str], env=None, timeout_sec=30.0):
+        recorded_cmds.append(list(cmd))
+        if len(cmd) >= 2 and cmd[1] == "ssh":
+            out = (
+                "NVIDIA L4, 22400\n"
+                "__DISK_SEP__\n"
+                "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+                "/dev/sda1 104857600 20971520 83886080 20% /content\n"
+            )
+            return 0, out, ""
+        return 0, "ok", ""
+
+    monkeypatch.setattr("gp_newspaper_ocr.v2.providers._run_subprocess", _fake_run_subprocess)
+    monkeypatch.setattr("gp_newspaper_ocr.v2.colab_support.is_colab_runtime", lambda: False)
+
+    ok_prov, msg_prov = asyncio.run(prov.provision_session(gpu_type="L4", mount_drive=True))
+    assert ok_prov is True and "gp-ocr" in msg_prov
+    assert recorded_cmds[0][:4] == ["/usr/local/bin/colab", "new", "-s", "gp-ocr"]
+    assert recorded_cmds[1] == ["/usr/local/bin/colab", "drivemount", "-s", "gp-ocr"]
+
+    report = asyncio.run(prov.preflight_check())
+    assert report.ok is True
+    assert report.gpu_count == 1
+    assert report.gpus == ["NVIDIA L4"]
+    assert report.disk_free_gb >= 79.0
+
+    ok_stop, msg_stop = asyncio.run(prov.auto_stop_instance(dry_run=False))
+    assert ok_stop is True and "google-colab-cli" in msg_stop
+    assert recorded_cmds[-1] == ["/usr/local/bin/colab", "stop", "-s", "gp-ocr"]
+
+    # RemoteStorageSync switches transport seamlessly to colab ssh/upload/download
+    sync = RemoteStorageSync(
+        local_input_dir=tmp_path / "in",
+        local_output_dir=tmp_path / "out",
+        local_db_path=tmp_path / "out" / "run_state.sqlite",
+        provider=prov,
+    )
+    assert sync._uses_colab_cli() is True
+    assert sync._build_ssh_cmd("ls")[:4] == ["/usr/local/bin/colab", "ssh", "-s", "gp-ocr"]
+    assert sync._build_upload_cmd("/tmp/x", "/content/x")[:4] == [
+        "/usr/local/bin/colab",
+        "upload",
+        "-s",
+        "gp-ocr",
+    ]
+    assert sync._build_download_cmd("/content/y", "/tmp/y")[:4] == [
+        "/usr/local/bin/colab",
+        "download",
+        "-s",
+        "gp-ocr",
+    ]
+
+    # CLI colab-launch --dry-run smoke test
+    from gp_newspaper_ocr.cli import main
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "newspaper-ocr",
+            "colab-launch",
+            "--session",
+            "gp-ocr",
+            "--gpu",
+            "L4",
+            "--profile",
+            "v2-colab-auto",
+            "--limit",
+            "5",
+            "--push",
+            "--pull",
+            "--dry-run",
+        ],
+    )
+    main()
+    out_txt = capsys.readouterr().out
+    assert "[colab-launch provision]" in out_txt
+    assert "colab new -s gp-ocr --gpu L4" in out_txt or "/usr/local/bin/colab new -s gp-ocr --gpu L4" in out_txt
+    assert "[colab-launch push]" in out_txt
+    assert "deploy_remote_gpu.sh" in out_txt
+    assert "[colab-launch pull]" in out_txt
+    assert "[colab-launch stop]" in out_txt
+

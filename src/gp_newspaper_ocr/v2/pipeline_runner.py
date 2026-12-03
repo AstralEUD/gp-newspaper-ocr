@@ -179,6 +179,11 @@ class V2SequentialBatchOrchestrator:
                 prov_kwargs["instance_id"] = settings.v2_vast_instance_id
             elif norm_prov == "thunder" and getattr(settings, "v2_thunder_instance_id", ""):
                 prov_kwargs["instance_id"] = settings.v2_thunder_instance_id
+            elif norm_prov in {"colab", "google_colab", "google-colab"}:
+                if getattr(settings, "v2_colab_session", ""):
+                    prov_kwargs["session_name"] = settings.v2_colab_session
+                if getattr(settings, "v2_colab_gpu", ""):
+                    prov_kwargs["gpu_type"] = settings.v2_colab_gpu
             self.provider = get_cloud_provider(norm_prov, **prov_kwargs)
 
         norm_default_phase = (default_phase or "all").strip().lower()

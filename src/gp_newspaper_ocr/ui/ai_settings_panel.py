@@ -156,6 +156,8 @@ def get_current_ai_config() -> Dict[str, Any]:
         "v2_thunder_instance_id": st.session_state.get(
             "custom_v2_thunder_instance_id", settings.v2_thunder_instance_id
         ),
+        "v2_colab_session": st.session_state.get("custom_v2_colab_session", settings.v2_colab_session),
+        "v2_colab_gpu": st.session_state.get("custom_v2_colab_gpu", settings.v2_colab_gpu),
         "v2_auto_stop_instance": bool(
             st.session_state.get("custom_v2_auto_stop_instance", settings.v2_auto_stop_instance)
         ),
@@ -237,6 +239,8 @@ def apply_and_save_ai_config(cfg: Dict[str, Any], *, save_env: bool = True) -> N
     settings.v2_runpod_pod_id = str(cfg.get("v2_runpod_pod_id", settings.v2_runpod_pod_id))
     settings.v2_vast_instance_id = str(cfg.get("v2_vast_instance_id", settings.v2_vast_instance_id))
     settings.v2_thunder_instance_id = str(cfg.get("v2_thunder_instance_id", settings.v2_thunder_instance_id))
+    settings.v2_colab_session = str(cfg.get("v2_colab_session", settings.v2_colab_session))
+    settings.v2_colab_gpu = str(cfg.get("v2_colab_gpu", settings.v2_colab_gpu) or "L4")
     settings.v2_auto_stop_instance = bool(cfg.get("v2_auto_stop_instance", settings.v2_auto_stop_instance))
     settings.v2_commercial_license = bool(cfg.get("v2_commercial_license", settings.v2_commercial_license))
 
@@ -281,6 +285,8 @@ def apply_and_save_ai_config(cfg: Dict[str, Any], *, save_env: bool = True) -> N
     st.session_state["custom_v2_runpod_pod_id"] = settings.v2_runpod_pod_id
     st.session_state["custom_v2_vast_instance_id"] = settings.v2_vast_instance_id
     st.session_state["custom_v2_thunder_instance_id"] = settings.v2_thunder_instance_id
+    st.session_state["custom_v2_colab_session"] = settings.v2_colab_session
+    st.session_state["custom_v2_colab_gpu"] = settings.v2_colab_gpu
     st.session_state["custom_v2_auto_stop_instance"] = bool(settings.v2_auto_stop_instance)
     st.session_state["custom_v2_commercial_license"] = bool(settings.v2_commercial_license)
 
@@ -334,6 +340,8 @@ def apply_and_save_ai_config(cfg: Dict[str, Any], *, save_env: bool = True) -> N
             "RUNPOD_POD_ID": settings.v2_runpod_pod_id,
             "VAST_INSTANCE_ID": settings.v2_vast_instance_id,
             "THUNDER_INSTANCE_ID": settings.v2_thunder_instance_id,
+            "COLAB_SESSION_NAME": settings.v2_colab_session,
+            "COLAB_GPU_TYPE": settings.v2_colab_gpu,
             "V2_AUTO_STOP_INSTANCE": str(bool(settings.v2_auto_stop_instance)).lower(),
             "V2_COMMERCIAL_LICENSE": str(bool(settings.v2_commercial_license)).lower(),
         }
@@ -593,21 +601,45 @@ def _render_v2_settings_body(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 value=str(cfg.get("v2_vast_instance_id", "")),
                 key="ai_cfg_v2_vast_id",
             )
+            v2_colab_session_input = st.text_input(
+                "Google Colab CLI 세션 이름 (COLAB_SESSION_NAME)",
+                value=str(cfg.get("v2_colab_session", "")),
+                key="ai_cfg_v2_colab_session",
+                placeholder="예: gp-ocr (google-colab-cli 원격 제어 시 입력)",
+            )
         with id2:
             v2_thunder_id_input = st.text_input(
                 "Thunder Compute Instance ID (THUNDER_INSTANCE_ID)",
                 value=str(cfg.get("v2_thunder_instance_id", "")),
                 key="ai_cfg_v2_thunder_id",
             )
+            colab_gpu_opts = ["L4", "A100", "T4", "H100"]
+            curr_cgpu = str(cfg.get("v2_colab_gpu", "L4") or "L4").strip().upper()
+            if curr_cgpu not in colab_gpu_opts:
+                colab_gpu_opts.insert(0, curr_cgpu)
+            v2_colab_gpu_choice = st.selectbox(
+                "Colab CLI 요청 GPU (COLAB_GPU_TYPE)",
+                options=colab_gpu_opts,
+                index=colab_gpu_opts.index(curr_cgpu),
+                key="ai_cfg_v2_colab_gpu",
+            )
 
     auto_flag = "--auto-stop" if v2_auto_stop_choice else "--no-auto-stop"
     comm_flag = " --commercial" if v2_commercial_choice else ""
-    st.code(
-        f"newspaper-ocr v2-sync push --provider {v2_provider_choice}\n"
-        f"newspaper-ocr run-v2 --profile {v2_profile_choice} --provider {v2_provider_choice} --phase all {auto_flag}{comm_flag}\n"
-        f"newspaper-ocr v2-sync pull --provider {v2_provider_choice}",
-        language="bash",
-    )
+    if v2_provider_choice == "colab" and v2_colab_session_input.strip():
+        sess_arg = v2_colab_session_input.strip()
+        st.code(
+            f"newspaper-ocr colab-launch --session {sess_arg} --gpu {v2_colab_gpu_choice} "
+            f"--profile {v2_profile_choice} --phase all --push --pull{comm_flag}",
+            language="bash",
+        )
+    else:
+        st.code(
+            f"newspaper-ocr v2-sync push --provider {v2_provider_choice}\n"
+            f"newspaper-ocr run-v2 --profile {v2_profile_choice} --provider {v2_provider_choice} --phase all {auto_flag}{comm_flag}\n"
+            f"newspaper-ocr v2-sync pull --provider {v2_provider_choice}",
+            language="bash",
+        )
 
     new_cfg = dict(cfg)
     new_cfg.update(
@@ -626,6 +658,8 @@ def _render_v2_settings_body(cfg: Dict[str, Any]) -> Dict[str, Any]:
             "v2_runpod_pod_id": v2_runpod_id_input.strip(),
             "v2_vast_instance_id": v2_vast_id_input.strip(),
             "v2_thunder_instance_id": v2_thunder_id_input.strip(),
+            "v2_colab_session": v2_colab_session_input.strip(),
+            "v2_colab_gpu": v2_colab_gpu_choice,
             "v2_auto_stop_instance": bool(v2_auto_stop_choice),
             "v2_commercial_license": bool(v2_commercial_choice),
         }

@@ -174,12 +174,23 @@ def build_v2_provider_from_cfg(ai_cfg: Dict[str, Any]) -> CloudGPUProvider:
     thunder_id = str(
         ai_cfg.get("v2_thunder_instance_id") or getattr(settings, "v2_thunder_instance_id", "") or ""
     ).strip()
+    colab_session = str(
+        ai_cfg.get("v2_colab_session") or getattr(settings, "v2_colab_session", "") or ""
+    ).strip()
+    colab_gpu = str(
+        ai_cfg.get("v2_colab_gpu") or getattr(settings, "v2_colab_gpu", "") or ""
+    ).strip()
     if provider_name == "runpod" and pod_id:
         kwargs["pod_id"] = pod_id
     elif provider_name == "vastai" and vast_id:
         kwargs["instance_id"] = vast_id
     elif provider_name == "thunder" and thunder_id:
         kwargs["instance_id"] = thunder_id
+    elif provider_name in {"colab", "google_colab", "google-colab"}:
+        if colab_session:
+            kwargs["session_name"] = colab_session
+        if colab_gpu:
+            kwargs["gpu_type"] = colab_gpu
 
     return get_cloud_provider(provider_name, **kwargs)
 

@@ -363,6 +363,12 @@ class Settings(BaseModel):
     v2_thunder_instance_id: str = Field(
         default_factory=lambda: os.getenv("THUNDER_INSTANCE_ID", "")
     )
+    v2_colab_session: str = Field(
+        default_factory=lambda: os.getenv("COLAB_SESSION_NAME", "")
+    )
+    v2_colab_gpu: str = Field(
+        default_factory=lambda: os.getenv("COLAB_GPU_TYPE", "L4")
+    )
     v2_auto_stop_instance: bool = Field(
         default_factory=lambda: os.getenv("V2_AUTO_STOP_INSTANCE", "true").lower() in {"1", "true", "yes"}
     )
