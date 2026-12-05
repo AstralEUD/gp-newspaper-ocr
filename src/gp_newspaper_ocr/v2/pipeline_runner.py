@@ -686,7 +686,10 @@ class V2SequentialBatchOrchestrator:
                     raise FileNotFoundError(f"stage1a.json not found in {st_dir}")
                 stage1a = V2Stage1AResult.model_validate_json(s1a_path.read_text(encoding="utf-8"))
 
-                som_img, som_marks = await asyncio.to_thread(render_som_overlay, vlm_img, stage1a)
+                som_max_dim = 1400 if int(spec1b.max_model_len) <= 8192 else 2400
+                som_img, som_marks = await asyncio.to_thread(
+                    render_som_overlay, vlm_img, stage1a, max_dim=som_max_dim
+                )
                 await asyncio.to_thread(
                     lambda: som_img.save(st_dir / "som_overlay.jpg", format="JPEG", quality=85)
                 )
