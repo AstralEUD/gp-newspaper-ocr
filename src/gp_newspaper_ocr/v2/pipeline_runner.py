@@ -5,8 +5,10 @@ import gc
 import hashlib
 import json
 import logging
+import multiprocessing
 import os
 import re
+import subprocess
 import tempfile
 import threading
 from pathlib import Path
@@ -52,6 +54,9 @@ from gp_newspaper_ocr.v2.stage3_verifier import run_stage3_visual_verification_f
 from gp_newspaper_ocr.v2.vllm_controller import VLLMPhaseLifecycleManager
 
 logger = logging.getLogger(__name__)
+
+# 테스트에서 `pipeline_runner.PPDocLayoutV4Detector`가 monkeypatch되었는지 판별하기 위한 원본 참조입니다.
+_ORIGINAL_PPDOCLAYOUT_DETECTOR = PPDocLayoutV4Detector
 
 _T = TypeVar("_T")
 
@@ -114,8 +119,78 @@ def _release_torch_cache() -> None:
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[V2 Phase 1A] torch 캐시 해제 생략: %s", exc)
+
+
+def _nvidia_smi_reports_gpu() -> bool:
+    """torch를 초기화하지 않고 nvidia-smi로 GPU 존재 여부만 확인합니다."""
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "-L"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        if res.returncode != 0:
+            return False
+        return any(line.strip().startswith("GPU ") for line in res.stdout.splitlines())
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[V2 Phase 1A] nvidia-smi GPU 감지 실패: %s", exc)
+        return False
+
+
+def _layout_detect_worker(
+    model_id: str,
+    image_paths: List[str],
+    stage1a_paths: List[str],
+    error_paths: List[str],
+) -> None:
+    """spawn 서브프로세스에서 PP-DocLayoutV4 추론을 일괄 수행하고 결과를 파일로 기록합니다."""
+    from gp_newspaper_ocr.v2.stage1_layout import PPDocLayoutV4Detector
+
+    detector = PPDocLayoutV4Detector(model_id=model_id, mock_mode=False)
+    for image_path, stage1a_path, error_path in zip(image_paths, stage1a_paths, error_paths):
+        try:
+            image = _open_rgb_sync(Path(image_path))
+            try:
+                result = detector.detect(image)
+            finally:
+                image.close()
+            Path(stage1a_path).write_text(result.model_dump_json(indent=2), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            try:
+                Path(error_path).write_text(f"{type(exc).__name__}: {exc}", encoding="utf-8")
+            except OSError as write_exc:
+                logger.warning("[V2 Phase 1A] 서브프로세스 오류 기록 실패: %s", write_exc)
+
+
+def _run_layout_detection_subprocess(
+    model_id: str,
+    image_paths: List[str],
+    stage1a_paths: List[str],
+    error_paths: List[str],
+    timeout_sec: float,
+) -> int:
+    """레이아웃 검출용 spawn 서브프로세스를 실행하고 종료 코드를 반환합니다."""
+    ctx = multiprocessing.get_context("spawn")
+    proc = ctx.Process(
+        target=_layout_detect_worker,
+        args=(model_id, image_paths, stage1a_paths, error_paths),
+        daemon=False,
+    )
+    proc.start()
+    proc.join(timeout=max(60.0, float(timeout_sec)))
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=10)
+        if proc.is_alive() and hasattr(proc, "kill"):
+            proc.kill()
+            proc.join(timeout=5)
+        return -9
+    return int(proc.exitcode if proc.exitcode is not None else -1)
 
 
 class V2SequentialBatchOrchestrator:
@@ -520,6 +595,20 @@ class V2SequentialBatchOrchestrator:
         await asyncio.to_thread(_save_cached)
         return image_vlm, image_archive, float(applied_angle), meta, embedded_images
 
+    def _should_isolate_layout_detection(self) -> bool:
+        """Phase 1A 레이아웃 검출을 spawn 서브프로세스로 격리해야 하는지 판정합니다.
+
+        실제 CUDA 환경에서 기본 detector를 쓸 때만 격리하며, mock_mode/환경변수 비활성/
+        detector monkeypatch/GPU 미감지 상황에서는 기존 in-process 경로를 그대로 사용합니다.
+        """
+        if self.mock_mode:
+            return False
+        if os.environ.get("V2_LAYOUT_SUBPROCESS", "1") == "0":
+            return False
+        if PPDocLayoutV4Detector is not _ORIGINAL_PPDOCLAYOUT_DETECTOR:
+            return False
+        return _nvidia_smi_reports_gpu()
+
     async def _run_phase_1a(self, tasks: List[TaskRecord]) -> Dict[str, int]:
         stats = {"total": len(tasks), "succeeded": 0, "failed": 0}
         if not tasks or self._stop_event.is_set():
@@ -528,67 +617,230 @@ class V2SequentialBatchOrchestrator:
         layout_spec: StageModelSpec = self.profile.get_stage("stage1a_layout")
         visual_spec: StageModelSpec = self.profile.get_stage("stage1a_visual")
         detector_mock = bool(self.mock_mode and not self.real_stage1a)
+        isolate_layout = self._should_isolate_layout_detection()
 
         self.log(
-            f"[V2 Phase 1A] 레이아웃 검출 시작 ({len(tasks)}건, 모델={layout_spec.repo_id}, mock={detector_mock})"
+            f"[V2 Phase 1A] 레이아웃 검출 시작 ({len(tasks)}건, 모델={layout_spec.repo_id}, "
+            f"mock={detector_mock}, isolated={isolate_layout})"
         )
-        detector = PPDocLayoutV4Detector(
-            model_id=layout_spec.repo_id,
-            mock_mode=detector_mock,
-        )
+        detector: Optional[PPDocLayoutV4Detector] = None
 
         prepared: List[Tuple[TaskRecord, Path, V2Stage1AResult]] = []
         try:
-            for idx, task in enumerate(tasks, start=1):
-                if self._stop_event.is_set():
-                    self.log(f"[V2 Phase 1A] 중지 요청 감지 -> 레이아웃 검출 중단 ({idx - 1}/{len(tasks)})")
-                    break
-                st_dir = self._get_staging_dir(task)
-                s1a_path = st_dir / "stage1a.json"
-                vlm_cache = st_dir / "deskewed_vlm.jpg"
-                if s1a_path.is_file() and vlm_cache.is_file():
-                    try:
-                        existing_s1a = V2Stage1AResult.model_validate_json(
-                            s1a_path.read_text(encoding="utf-8")
+            if isolate_layout:
+                # 메인 프로세스는 CPU 전처리만 수행하고, PP-DocLayoutV4 추론은 spawn 서브프로세스에서
+                # 일괄 처리해 PyTorch CUDA 컨텍스트가 메인에 잔류하지 않도록 격리합니다.
+                pending: List[Tuple[int, TaskRecord, Path, Path, Path]] = []
+                for idx, task in enumerate(tasks, start=1):
+                    if self._stop_event.is_set():
+                        self.log(
+                            f"[V2 Phase 1A] 중지 요청 감지 -> 레이아웃 검출 중단 ({idx - 1}/{len(tasks)})"
                         )
-                        if existing_s1a.blocks:
-                            prepared.append((task, st_dir, existing_s1a))
-                            if self.progress_callback:
-                                self.progress_callback(idx, len(tasks), f"[1a-layout] {task.task_id}")
-                            continue
-                    except Exception:
-                        pass
+                        break
+                    st_dir = self._get_staging_dir(task)
+                    s1a_path = st_dir / "stage1a.json"
+                    vlm_cache = st_dir / "deskewed_vlm.jpg"
+                    if s1a_path.is_file() and vlm_cache.is_file():
+                        try:
+                            existing_s1a = V2Stage1AResult.model_validate_json(
+                                s1a_path.read_text(encoding="utf-8")
+                            )
+                            if existing_s1a.blocks:
+                                prepared.append((task, st_dir, existing_s1a))
+                                if self.progress_callback:
+                                    self.progress_callback(
+                                        idx, len(tasks), f"[1a-layout] {task.task_id}"
+                                    )
+                                continue
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug(
+                                "[V2 Phase 1A] 캐시된 stage1a.json 파싱 실패(%s): %s",
+                                task.task_id,
+                                exc,
+                            )
 
-                vlm_img: Optional[Image.Image] = None
-                arch_img: Optional[Image.Image] = None
-                try:
-                    vlm_img, arch_img, _, _, _ = await self._load_and_preprocess(task, st_dir)
-                    s1a_res = await asyncio.to_thread(detector.detect, vlm_img)
-                    await asyncio.to_thread(
-                        (st_dir / "stage1a.json").write_text,
-                        s1a_res.model_dump_json(indent=2),
-                        "utf-8",
+                    vlm_img: Optional[Image.Image] = None
+                    arch_img: Optional[Image.Image] = None
+                    try:
+                        vlm_img, arch_img, _, _, _ = await self._load_and_preprocess(task, st_dir)
+                    except Exception as exc:
+                        stats["failed"] += 1
+                        self.log(f"[V2 Phase 1A] '{task.task_id}' 전처리 실패: {exc}")
+                        self.db.set_task_status(
+                            task.task_id,
+                            status="failed",
+                            error_message=f"Phase 1A preprocess failed: {exc}",
+                            increment_retry=True,
+                        )
+                        continue
+                    finally:
+                        if vlm_img is not None:
+                            vlm_img.close()
+                        if arch_img is not None and arch_img is not vlm_img:
+                            arch_img.close()
+                    pending.append(
+                        (
+                            idx,
+                            task,
+                            st_dir,
+                            vlm_cache,
+                            st_dir / "stage1a.layout_error.txt",
+                        )
                     )
-                    prepared.append((task, st_dir, s1a_res))
-                    if self.progress_callback:
-                        self.progress_callback(idx, len(tasks), f"[1a-layout] {task.task_id}")
-                except Exception as exc:
-                    stats["failed"] += 1
-                    self.log(f"[V2 Phase 1A] '{task.task_id}' 레이아웃 검출 실패: {exc}")
-                    self.db.set_task_status(
-                        task.task_id,
-                        status="failed",
-                        error_message=f"Phase 1A layout failed: {exc}",
-                        increment_retry=True,
+
+                if pending and not self._stop_event.is_set():
+                    # 이전 실행의 불완전한 결과/오류 파일이 성공으로 오인되지 않도록 정리합니다.
+                    for _, _, st_dir, _, error_path in pending:
+                        (st_dir / "stage1a.json").unlink(missing_ok=True)
+                        error_path.unlink(missing_ok=True)
+                    exit_code = await asyncio.to_thread(
+                        _run_layout_detection_subprocess,
+                        layout_spec.repo_id,
+                        [str(item[3]) for item in pending],
+                        [str(item[2] / "stage1a.json") for item in pending],
+                        [str(item[4]) for item in pending],
+                        max(120.0, 60.0 * len(pending)),
                     )
-                finally:
-                    if vlm_img is not None:
-                        vlm_img.close()
-                    if arch_img is not None and arch_img is not vlm_img:
-                        arch_img.close()
+                    if exit_code != 0:
+                        self.log(
+                            f"[V2 Phase 1A] 레이아웃 서브프로세스 비정상 종료(code={exit_code}); "
+                            "미완료 항목은 in-process로 폴백합니다."
+                        )
+
+                    fallback_items: List[Tuple[int, TaskRecord, Path, Path, Path]] = []
+                    for item in pending:
+                        idx, task, st_dir, _, error_path = item
+                        s1a_path = st_dir / "stage1a.json"
+                        if s1a_path.is_file():
+                            try:
+                                s1a_res = V2Stage1AResult.model_validate_json(
+                                    s1a_path.read_text(encoding="utf-8")
+                                )
+                                prepared.append((task, st_dir, s1a_res))
+                                error_path.unlink(missing_ok=True)
+                                if self.progress_callback:
+                                    self.progress_callback(
+                                        idx, len(tasks), f"[1a-layout] {task.task_id}"
+                                    )
+                                continue
+                            except Exception as exc:  # noqa: BLE001
+                                self.log(
+                                    f"[V2 Phase 1A] '{task.task_id}' 레이아웃 결과 파싱 실패: {exc}"
+                                )
+                        if error_path.is_file():
+                            err_text = error_path.read_text(
+                                encoding="utf-8", errors="replace"
+                            ).strip()
+                            stats["failed"] += 1
+                            self.log(f"[V2 Phase 1A] '{task.task_id}' 레이아웃 검출 실패: {err_text}")
+                            self.db.set_task_status(
+                                task.task_id,
+                                status="failed",
+                                error_message=f"Phase 1A layout failed: {err_text}",
+                                increment_retry=True,
+                            )
+                            error_path.unlink(missing_ok=True)
+                            continue
+                        fallback_items.append(item)
+
+                    if fallback_items:
+                        self.log(
+                            f"[V2 Phase 1A] 서브프로세스 미완료 {len(fallback_items)}건을 "
+                            "in-process 검출로 폴백합니다."
+                        )
+                        detector = PPDocLayoutV4Detector(
+                            model_id=layout_spec.repo_id,
+                            mock_mode=False,
+                        )
+                        for idx, task, st_dir, vlm_cache, _ in fallback_items:
+                            if self._stop_event.is_set():
+                                break
+                            vlm_img = None
+                            try:
+                                vlm_img = await asyncio.to_thread(_open_rgb_sync, vlm_cache)
+                                s1a_res = await asyncio.to_thread(detector.detect, vlm_img)
+                                await asyncio.to_thread(
+                                    (st_dir / "stage1a.json").write_text,
+                                    s1a_res.model_dump_json(indent=2),
+                                    "utf-8",
+                                )
+                                prepared.append((task, st_dir, s1a_res))
+                                if self.progress_callback:
+                                    self.progress_callback(
+                                        idx, len(tasks), f"[1a-layout] {task.task_id}"
+                                    )
+                            except Exception as exc:
+                                stats["failed"] += 1
+                                self.log(f"[V2 Phase 1A] '{task.task_id}' 레이아웃 검출 실패: {exc}")
+                                self.db.set_task_status(
+                                    task.task_id,
+                                    status="failed",
+                                    error_message=f"Phase 1A layout failed: {exc}",
+                                    increment_retry=True,
+                                )
+                            finally:
+                                if vlm_img is not None:
+                                    vlm_img.close()
+            else:
+                detector = PPDocLayoutV4Detector(
+                    model_id=layout_spec.repo_id,
+                    mock_mode=detector_mock,
+                )
+                for idx, task in enumerate(tasks, start=1):
+                    if self._stop_event.is_set():
+                        self.log(f"[V2 Phase 1A] 중지 요청 감지 -> 레이아웃 검출 중단 ({idx - 1}/{len(tasks)})")
+                        break
+                    st_dir = self._get_staging_dir(task)
+                    s1a_path = st_dir / "stage1a.json"
+                    vlm_cache = st_dir / "deskewed_vlm.jpg"
+                    if s1a_path.is_file() and vlm_cache.is_file():
+                        try:
+                            existing_s1a = V2Stage1AResult.model_validate_json(
+                                s1a_path.read_text(encoding="utf-8")
+                            )
+                            if existing_s1a.blocks:
+                                prepared.append((task, st_dir, existing_s1a))
+                                if self.progress_callback:
+                                    self.progress_callback(idx, len(tasks), f"[1a-layout] {task.task_id}")
+                                continue
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug(
+                                "[V2 Phase 1A] 캐시된 stage1a.json 파싱 실패(%s): %s",
+                                task.task_id,
+                                exc,
+                            )
+
+                    vlm_img: Optional[Image.Image] = None
+                    arch_img: Optional[Image.Image] = None
+                    try:
+                        vlm_img, arch_img, _, _, _ = await self._load_and_preprocess(task, st_dir)
+                        s1a_res = await asyncio.to_thread(detector.detect, vlm_img)
+                        await asyncio.to_thread(
+                            (st_dir / "stage1a.json").write_text,
+                            s1a_res.model_dump_json(indent=2),
+                            "utf-8",
+                        )
+                        prepared.append((task, st_dir, s1a_res))
+                        if self.progress_callback:
+                            self.progress_callback(idx, len(tasks), f"[1a-layout] {task.task_id}")
+                    except Exception as exc:
+                        stats["failed"] += 1
+                        self.log(f"[V2 Phase 1A] '{task.task_id}' 레이아웃 검출 실패: {exc}")
+                        self.db.set_task_status(
+                            task.task_id,
+                            status="failed",
+                            error_message=f"Phase 1A layout failed: {exc}",
+                            increment_retry=True,
+                        )
+                    finally:
+                        if vlm_img is not None:
+                            vlm_img.close()
+                        if arch_img is not None and arch_img is not vlm_img:
+                            arch_img.close()
         finally:
-            del detector
-            await asyncio.to_thread(_release_torch_cache)
+            if detector is not None:
+                del detector
+                await asyncio.to_thread(_release_torch_cache)
 
         if not prepared or self._stop_event.is_set():
             return stats

@@ -89,6 +89,56 @@ def _query_gpu_memory_total_mb() -> Optional[List[int]]:
         return None
 
 
+def _query_gpu_free_ratio(gpu_index: int = 0) -> Optional[float]:
+    """nvidia-smi로 지정 GPU의 여유 VRAM 비율(free / total)을 조회합니다(미설치/실패 시 None)."""
+    try:
+        res = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,memory.free,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        if res.returncode != 0:
+            return None
+        for line in res.stdout.strip().splitlines():
+            parts = [part.strip() for part in line.split(",")]
+            if len(parts) < 3:
+                continue
+            try:
+                idx = int(float(parts[0]))
+                free_mb = float(parts[1])
+                total_mb = float(parts[2])
+            except ValueError:
+                continue
+            if idx == gpu_index and total_mb > 0:
+                return max(0.0, min(1.0, free_mb / total_mb))
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _extract_worker_error_excerpt(log_path: Optional[Path], tail_lines: int = 250) -> str:
+    """워커 로그 마지막 N줄에서 핵심 에러 라인만 발췌합니다(파일 없음/실패 시 빈 문자열)."""
+    if log_path is None:
+        return ""
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    tail = lines[-max(1, int(tail_lines)) :]
+    keywords = ("ValueError", "RuntimeError", "OutOfMemory", "Available KV cache", "Free memory", "ERROR")
+    matched = [line.rstrip() for line in tail if any(k.lower() in line.lower() for k in keywords)]
+    if matched:
+        return "\n".join(matched[-20:])
+    return "\n".join(line.rstrip() for line in tail[-8:] if line.strip())
+
+
 def _vram_release_threshold_mb(total_mb: Optional[int]) -> int:
     """GPU 총 메모리를 알면 5%(최소 2048 MiB)를, 모르면 기존 2048 MiB를 반환합니다."""
     if total_mb is None or total_mb <= 0:
@@ -107,6 +157,11 @@ def _remote_daemon_headers() -> Dict[str, str]:
 def _terminate_process_tree_sync(proc: subprocess.Popen[Any], grace_sec: float = 8.0) -> None:
     """단일 프로세스 트리를 정상 종료(SIGTERM) 후 필요 시 강제 종료(SIGKILL/taskkill)합니다."""
     if proc.poll() is not None:
+        # 이미 종료된 자식도 좀비로 남지 않도록 회수(reap)합니다.
+        try:
+            proc.wait(timeout=1)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("vLLM 프로세스(pid=%s) 회수 경고: %s", getattr(proc, "pid", "?"), exc)
         return
 
     try:
@@ -198,6 +253,7 @@ class VLLMPhaseLifecycleManager:
 
         self._processes: List[subprocess.Popen[Any]] = []
         self._log_handles: List[Any] = []
+        self._log_paths: List[Optional[Path]] = []
         self._active_endpoints: List[str] = []
         self._current_spec: Optional[StageModelSpec] = None
 
@@ -332,6 +388,52 @@ class VLLMPhaseLifecycleManager:
             bool(getattr(spec, "multimodal", True)),
         )
 
+    def _apply_gpu_memory_clamp(
+        self,
+        spec: StageModelSpec,
+        commands: List[Tuple[List[str], Dict[str, str]]],
+    ) -> List[Tuple[List[str], Dict[str, str]]]:
+        """실제 GPU 여유 VRAM이 부족하면 실행 직전 gpu_memory_utilization을 자동 클램프합니다.
+
+        `build_serve_commands`는 순수하게 명령만 생성하도록 두고, 실제 기동 경로에서만 적용해
+        단위 테스트의 기존 동작을 보존합니다.
+        """
+        requested = float(spec.gpu_memory_utilization)
+        adjusted: List[Tuple[List[str], Dict[str, str]]] = []
+        for cmd, env in commands:
+            visible = (env.get("CUDA_VISIBLE_DEVICES") or "0").split(",")[0].strip()
+            try:
+                gpu_index = int(visible)
+            except ValueError:
+                gpu_index = 0
+            free_ratio = _query_gpu_free_ratio(gpu_index)
+            if free_ratio is None or free_ratio >= requested + 0.02:
+                adjusted.append((cmd, env))
+                continue
+            clamped = max(0.50, round(free_ratio - 0.02, 2))
+            logger.warning(
+                "[v2-vllm] GPU %d free VRAM %.1f%% < requested %.2f (+0.02); "
+                "clamping gpu_memory_utilization %.2f -> %.2f for %s",
+                gpu_index,
+                free_ratio * 100.0,
+                requested,
+                requested,
+                clamped,
+                spec.stage_id,
+            )
+            new_cmd = list(cmd)
+            try:
+                pos = new_cmd.index("--gpu-memory-utilization")
+                new_cmd[pos + 1] = str(clamped)
+            except ValueError as exc:
+                logger.debug(
+                    "[v2-vllm] --gpu-memory-utilization 플래그를 찾지 못해 클램프 생략: %s", exc
+                )
+                adjusted.append((cmd, env))
+                continue
+            adjusted.append((new_cmd, env))
+        return adjusted
+
     def build_serve_commands(
         self,
         spec: StageModelSpec,
@@ -390,6 +492,16 @@ class VLLMPhaseLifecycleManager:
             f"http://{connect_host}:{self.base_ports[1]}/v1",
         ]
 
+    def _premature_exit_message(self, idx: int, rc: int, spec: StageModelSpec) -> str:
+        """워커 조기 종료 메시지에 실제 로그 파일의 핵심 에러 발췌를 덧붙입니다."""
+        self._flush_log_handles()
+        log_path = self._log_paths[idx] if idx < len(self._log_paths) else None
+        excerpt = _extract_worker_error_excerpt(log_path)
+        message = f"vLLM worker #{idx} ({spec.repo_id}) exited prematurely with code {rc}"
+        if excerpt:
+            message = f"{message}\n[worker log tail]\n{excerpt}"
+        return message
+
     async def _wait_for_endpoints_ready(self, endpoints: List[str], spec: StageModelSpec) -> None:
         deadline = time.monotonic() + self.startup_timeout_sec
         timeout = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
@@ -400,9 +512,7 @@ class VLLMPhaseLifecycleManager:
                 for idx, proc in enumerate(self._processes):
                     rc = proc.poll()
                     if rc is not None:
-                        raise RuntimeError(
-                            f"vLLM worker #{idx} ({spec.repo_id}) exited prematurely with code {rc}"
-                        )
+                        raise RuntimeError(self._premature_exit_message(idx, rc, spec))
 
                 all_ready = True
                 for ep in endpoints:
@@ -432,9 +542,7 @@ class VLLMPhaseLifecycleManager:
                     for idx, proc in enumerate(self._processes):
                         rc = proc.poll()
                         if rc is not None:
-                            raise RuntimeError(
-                                f"vLLM worker #{idx} ({spec.repo_id}) exited prematurely with code {rc}"
-                            )
+                            raise RuntimeError(self._premature_exit_message(idx, rc, spec))
                     return
                 await asyncio.sleep(self.poll_interval_sec)
 
@@ -540,6 +648,7 @@ class VLLMPhaseLifecycleManager:
 
         detected_cc = await asyncio.to_thread(detect_min_compute_capability)
         commands = self.build_serve_commands(spec, compute_cap=detected_cc)
+        commands = self._apply_gpu_memory_clamp(spec, commands)
         log_dir = Path(tempfile.gettempdir()) / "gp_newspaper_ocr_vllm_logs"
         log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -549,6 +658,7 @@ class VLLMPhaseLifecycleManager:
                 log_path = log_dir / f"{spec.stage_id}_worker{idx}_{os.getpid()}.log"
                 log_fh = open(log_path, "a", encoding="utf-8")
                 self._log_handles.append(log_fh)
+                self._log_paths.append(log_path)
 
                 popen_kwargs: Dict[str, Any] = {
                     "env": proc_env,
@@ -614,15 +724,34 @@ class VLLMPhaseLifecycleManager:
             self._close_log_handles()
 
         if procs:
-            await self._verify_vram_released()
+            for proc in procs:
+                if proc.poll() is None:
+                    continue
+                try:
+                    await asyncio.to_thread(proc.wait, 5)
+                except subprocess.TimeoutExpired as exc:
+                    logger.warning("[v2-vllm] 종료된 워커 회수 대기 시간 초과: %s", exc)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("[v2-vllm] 워커 회수 경고: %s", exc)
+            # 커널이 GPU 메모리를 반환할 시간을 잠깐 준 뒤 실제 VRAM 해제를 확인합니다.
+            await asyncio.sleep(0.5)
+            await self._verify_vram_released(wait_sec=8.0)
+
+    def _flush_log_handles(self) -> None:
+        for fh in self._log_handles:
+            try:
+                fh.flush()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[v2-vllm] 로그 flush 경고: %s", exc)
 
     def _close_log_handles(self) -> None:
         for fh in self._log_handles:
             try:
                 fh.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[v2-vllm] 로그 핸들 종료 경고: %s", exc)
         self._log_handles.clear()
+        self._log_paths.clear()
 
     async def _verify_vram_released(self, wait_sec: float = 6.0) -> None:
         """프로세스 종료 후 nvidia-smi를 통해 GPU VRAM 점유 해제를 확인합니다(실패 시 안전 무시)."""

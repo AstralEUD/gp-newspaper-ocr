@@ -961,25 +961,35 @@ async def group_articles_and_reading_order(
         {
             "mark_id": m.mark_id,
             "category": m.category,
-            "box": [round(m.box.ymin, 1), round(m.box.xmin, 1), round(m.box.ymax, 1), round(m.box.xmax, 1)],
+            "box": [
+                int(round(m.box.ymin)),
+                int(round(m.box.xmin)),
+                int(round(m.box.ymax)),
+                int(round(m.box.xmax)),
+            ],
             "reading_order": m.reading_order,
         }
         for m in som_marks
     ]
     enclosed_payload = [
-        [round(eb.ymin, 1), round(eb.xmin, 1), round(eb.ymax, 1), round(eb.xmax, 1)]
+        [
+            int(round(eb.ymin)),
+            int(round(eb.xmin)),
+            int(round(eb.ymax)),
+            int(round(eb.xmax)),
+        ]
         for eb in stage1a.rule_lines.enclosed_boxes[:20]
     ]
-    hint_json = json.dumps(page_hints or {}, ensure_ascii=False)
+    hint_json = json.dumps(page_hints or {}, ensure_ascii=False, separators=(",", ":"))
 
     user_prompt = (
         "첨부된 Set-of-Mark(SoM) 신문 지면 이미지와 아래 마크 목록을 대조하여 모든 기사와 독립 요소, 시각 자산을 "
         "V2Stage1BGroupingSchema JSON으로 그룹핑하십시오.\n\n"
         f"[페이지 힌트]\n{hint_json}\n\n"
         f"[SoM 마크 목록 ({len(marks_payload)}개, 0~1000 ymin/xmin/ymax/xmax)]\n"
-        f"{json.dumps(marks_payload, ensure_ascii=False)}\n\n"
+        f"{json.dumps(marks_payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
         f"[검출된 폐쇄 테두리 박스 ({len(enclosed_payload)}개, 박스형 광고/공고 참고)]\n"
-        f"{json.dumps(enclosed_payload, ensure_ascii=False)}"
+        f"{json.dumps(enclosed_payload, ensure_ascii=False, separators=(',', ':'))}"
     )
 
     try:

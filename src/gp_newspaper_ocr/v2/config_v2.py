@@ -405,6 +405,7 @@ def _build_24g_stages() -> Dict[str, StageModelSpec]:
                 "0",
                 "--max-num-batched-tokens",
                 "8192",
+                "--enforce-eager",
             ],
         ),
         "stage2b_ocr": StageModelSpec(
