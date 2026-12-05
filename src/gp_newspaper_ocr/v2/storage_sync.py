@@ -1345,10 +1345,15 @@ class RemoteStorageSync:
         self,
         staging_dir: Path,
         completed_task_ids: List[str],
+        remove_intermediate_artifacts: bool = False,
     ) -> Dict[str, int]:
         """
         Remove heavy intermediate `crops/` directories for completed pages while preserving
         `stage1b_layout.json`, `stage2b_page_result.json`, and other metadata JSONs.
+
+        When `remove_intermediate_artifacts=True`, also delete large intermediate artifacts
+        (`som_overlay.jpg`, `deskewed_*.jpg`, `stage1a.json`, `stage1b_layout.json`,
+        `stage2a_draft.json`, `preprocess_meta.json`) for completed pages.
         """
         root = Path(staging_dir)
         stats = {
@@ -1360,8 +1365,19 @@ class RemoteStorageSync:
         if not root.exists():
             return stats
 
+        intermediate_names = (
+            "som_overlay.jpg",
+            "deskewed_vlm.jpg",
+            "deskewed_archive.jpg",
+            "stage1a.json",
+            "stage1b_layout.json",
+            "stage2a_draft.json",
+            "preprocess_meta.json",
+        )
+
         root_resolved = root.resolve()
         cleaned_crops_dirs: set[Path] = set()
+        processed_page_dirs: set[Path] = set()
 
         for task_id in completed_task_ids:
             safe_tid = (task_id or "").strip()
@@ -1376,34 +1392,58 @@ class RemoteStorageSync:
             if sanitized not in candidates:
                 candidates.append(sanitized)
 
-            crops_dir: Optional[Path] = None
+            page_dir: Optional[Path] = None
             for cand in candidates:
                 cand_page_dir = (root_resolved / cand).resolve()
                 if not cand_page_dir.is_relative_to(root_resolved):
                     continue
-                cand_crops = cand_page_dir / "crops"
-                if cand_crops.is_dir():
-                    crops_dir = cand_crops
+                if cand_page_dir.is_dir():
+                    page_dir = cand_page_dir
                     break
 
-            if crops_dir is None or crops_dir in cleaned_crops_dirs:
+            if page_dir is None or page_dir in processed_page_dirs:
                 continue
-            cleaned_crops_dirs.add(crops_dir)
+            processed_page_dirs.add(page_dir)
 
-            file_count = 0
-            byte_count = 0
-            for item in crops_dir.rglob("*"):
-                if item.is_file():
-                    file_count += 1
+            cleaned_this_page = False
+            crops_dir = page_dir / "crops"
+            if crops_dir.is_dir() and crops_dir not in cleaned_crops_dirs:
+                cleaned_crops_dirs.add(crops_dir)
+
+                file_count = 0
+                byte_count = 0
+                for item in crops_dir.rglob("*"):
+                    if item.is_file():
+                        file_count += 1
+                        try:
+                            byte_count += int(item.stat().st_size)
+                        except OSError:
+                            pass
+
+                shutil.rmtree(crops_dir)
+                stats["dirs_removed"] += 1
+                stats["files_removed"] += file_count
+                stats["bytes_freed"] += byte_count
+                cleaned_this_page = True
+
+            if remove_intermediate_artifacts:
+                for name in intermediate_names:
+                    target = page_dir / name
+                    if not target.is_file():
+                        continue
                     try:
-                        byte_count += int(item.stat().st_size)
+                        byte_count = int(target.stat().st_size)
                     except OSError:
-                        pass
+                        byte_count = 0
+                    try:
+                        target.unlink()
+                    except OSError:
+                        continue
+                    stats["files_removed"] += 1
+                    stats["bytes_freed"] += byte_count
+                    cleaned_this_page = True
 
-            shutil.rmtree(crops_dir)
-            stats["pages_cleaned"] += 1
-            stats["dirs_removed"] += 1
-            stats["files_removed"] += file_count
-            stats["bytes_freed"] += byte_count
+            if cleaned_this_page:
+                stats["pages_cleaned"] += 1
 
         return stats

@@ -754,6 +754,9 @@ class DualVLLMLoadBalancer:
                         )
                         cur_max_tokens = next_max
                         token_downgrades += 1
+                        # 컨텍스트 길이 복구는 스키마 문제가 아니므로,
+                        # 이후 스키마 400 폴백 기회가 줄지 않도록 카운터를 리셋합니다.
+                        schema_downgrades = 0
                         continue
                     if (
                         response_schema is not None

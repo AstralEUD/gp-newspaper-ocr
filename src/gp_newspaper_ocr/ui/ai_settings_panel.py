@@ -449,15 +449,16 @@ _PIPELINE_VERSION_LABELS: Dict[str, str] = {
 }
 
 _V2_PROFILE_LABELS: Dict[str, str] = {
-    "v2-100k": "v2-100k (권장 · Qwen3.5-122B TP=2 + Qwen3.8-27B BF16 + EXAONE-4.5-33B BF16)",
-    "v2-50k": "v2-50k (고속/경제형 · Qwen3.8-27B-FP8 + EXAONE-4.5-33B-FP8 DP=2)",
-    "v2-commercial": "v2-commercial (상업용 허용 · HyperCLOVAX-SEED-Think-32B DP=2)",
-    "v2-24g": "v2-24g (단일 24GB 실험용 · RTX PRO 4000 / 4090 / L4 · Qwen3.5-9B + PaddleOCR-VL-1.6)",
+    "v2-100k": "v2-100k (권장 · Qwen4-35B-A3B-FP8 DP=2 + PaddleOCR-VL-1.8 + EXAONE-4.5-33B BF16)",
+    "v2-50k": "v2-50k (고속/경제형 · Qwen4-35B-A3B-FP8 DP=2 + PaddleOCR-VL-1.8 + EXAONE-4.5-33B-FP8)",
+    "v2-commercial": "v2-commercial (상업용 허용 · Qwen4-35B-A3B-FP8 + HyperCLOVAX-SEED-Think-32B)",
+    "v2-flash-next": "v2-flash-next (실험용 · 2x H100 · Qwen3.8-Flash-Next-FP8 TP=2 + 51GB host RAM)",
+    "v2-24g": "v2-24g (단일 24GB 실험용 · RTX PRO 4000 / 4090 / L4 · Qwen3.5-9B + PaddleOCR-VL-1.8)",
     "v2-colab-auto": "v2-colab-auto (Google Colab GPU 자동 감지 → T4/L4/A100 최적 선택)",
-    "v2-colab-t4": "v2-colab-t4 (Colab T4 16GB · FP16 전용 · Qwen3.5-4B + PaddleOCR-VL-1.6)",
-    "v2-colab-l4": "v2-colab-l4 (Colab L4 24GB · Qwen3.5-9B + PaddleOCR-VL-1.6)",
-    "v2-colab-a100-40g": "v2-colab-a100-40g (Colab A100 40GB · Qwen3.8-27B-FP8 + Qwen3.5-9B)",
-    "v2-colab-a100-80g": "v2-colab-a100-80g (Colab A100 80GB · Qwen3.8-27B BF16 + EXAONE-4.5-33B BF16)",
+    "v2-colab-t4": "v2-colab-t4 (Colab T4 16GB · FP16 전용 · Qwen3.5-4B + PaddleOCR-VL-1.8)",
+    "v2-colab-l4": "v2-colab-l4 (Colab L4 24GB · Qwen3.5-9B + PaddleOCR-VL-1.8)",
+    "v2-colab-a100-40g": "v2-colab-a100-40g (Colab A100 40GB · Qwen3.8-27B-FP8 + PaddleOCR-VL-1.8 + Qwen3.5-9B)",
+    "v2-colab-a100-80g": "v2-colab-a100-80g (Colab A100 80GB · Qwen3.8-27B BF16 + PaddleOCR-VL-1.8 + EXAONE-4.5-33B BF16)",
 }
 
 _V2_PROVIDER_LABELS: Dict[str, str] = {
@@ -478,8 +479,8 @@ def _render_v2_settings_body(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """v2 원격 GPU 클러스터(2x H100 순차 배치) 설정 UI를 렌더링하고 새 설정 딕셔너리를 반환합니다."""
     st.markdown("##### 🚀 v2 순차 배치 · 원격 GPU 클러스터 설정")
     st.caption(
-        "Stage 1A(PP-DocLayoutV3 + Qwen3.8-27B) → Stage 1B(SoM + Qwen3.5-122B/27B) → "
-        "Stage 2A(PaddleOCR-VL-1.6) → Stage 2B(Qwen3.8-27B) → Stage 3(EXAONE-4.5-33B / HyperCLOVAX) 순차 모델 로드·언로드 파이프라인입니다."
+        "Stage 1A(PP-DocLayoutV4 + Qwen4/Qwen3.8) → Stage 1B(SoM 기사 그룹핑) → "
+        "Stage 2A(PaddleOCR-VL-1.8) → Stage 2B(Qwen4/Qwen3.8 정밀 전사) → Stage 3(EXAONE-4.5-33B / HyperCLOVAX) 순차 모델 로드·언로드 파이프라인입니다."
     )
 
     c1, c2 = st.columns(2)

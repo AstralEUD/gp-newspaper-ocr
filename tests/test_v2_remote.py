@@ -961,3 +961,252 @@ def test_storage_sync_security_fts_merge_and_daemon_edge_cases(tmp_path: Path, m
     r_stop = client.post("/phase/stop")
     assert r_stop.status_code == 200
     assert not (ws / ".v2_active_phase").exists()
+
+
+# ---------------------------------------------------------------------------
+# v2 진단 수정 회귀 테스트 (데몬 인증 / 플래그 화이트리스트 / 헤더 / 스테이징 정리)
+# ---------------------------------------------------------------------------
+
+
+def test_remote_daemon_requires_bearer_token(tmp_path: Path):
+    ws = tmp_path / "ws_auth"
+    daemon = RemoteControlDaemon(workspace_dir=ws, mock_mode=True, auth_token="s3cr3t-token")
+    client = TestClient(daemon.app)
+    payload = {"profile": "v2-24g", "stage_id": "stage1b_grouping"}
+
+    r_missing = client.post("/phase/start", json=payload)
+    assert r_missing.status_code == 401
+
+    r_wrong = client.post(
+        "/phase/start", json=payload, headers={"Authorization": "Bearer wrong"}
+    )
+    assert r_wrong.status_code == 401
+
+    r_ok = client.post(
+        "/phase/start",
+        json=payload,
+        headers={"Authorization": "Bearer s3cr3t-token"},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["status"] == "ok"
+
+    assert client.post("/phase/stop").status_code == 401
+    assert (
+        client.post(
+            "/phase/stop", headers={"Authorization": "Bearer s3cr3t-token"}
+        ).status_code
+        == 200
+    )
+
+
+def test_remote_daemon_reads_token_from_env(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("V2_REMOTE_DAEMON_TOKEN", "env-token")
+    ws = tmp_path / "ws_env"
+    daemon = RemoteControlDaemon(workspace_dir=ws, mock_mode=True)
+    client = TestClient(daemon.app)
+    payload = {"profile": "v2-24g", "stage_id": "stage1b_grouping"}
+
+    assert client.post("/phase/start", json=payload).status_code == 401
+    r_ok = client.post(
+        "/phase/start", json=payload, headers={"Authorization": "Bearer env-token"}
+    )
+    assert r_ok.status_code == 200
+
+
+def test_remote_daemon_extra_vllm_args_whitelist(tmp_path: Path):
+    from gp_newspaper_ocr.v2.remote_daemon import validate_extra_vllm_args
+
+    for bad in (
+        ["--model", "evil/model"],
+        ["--host", "0.0.0.0"],
+        ["--port", "9999"],
+        ["--api-key", "leak"],
+        ["--unknown-flag", "x"],
+    ):
+        with pytest.raises(ValueError):
+            validate_extra_vllm_args(bad)
+
+    validate_extra_vllm_args(
+        [
+            "--max-num-seqs",
+            "4",
+            "--attention-config.indexer_kv_dtype",
+            "fp8",
+            "--kv-offloading-size",
+            "8",
+            "--disable-hybrid-kv-cache-manager",
+        ]
+    )
+
+    ws = tmp_path / "ws_args"
+    daemon = RemoteControlDaemon(workspace_dir=ws, mock_mode=True)
+    client = TestClient(daemon.app)
+    base = {
+        "stage_id": "stage3_verify",
+        "repo_id": "org/custom-verifier",
+        "parallel_mode": "single",
+        "dtype": "bfloat16",
+    }
+
+    r_bad = client.post("/phase/start", json={**base, "extra_vllm_args": ["--model", "evil"]})
+    assert r_bad.status_code == 400
+    assert "Disallowed" in r_bad.json()["error"]
+
+    r_good = client.post(
+        "/phase/start",
+        json={
+            **base,
+            "extra_vllm_args": [
+                "--max-num-seqs",
+                "2",
+                "--attention-config.indexer_kv_dtype",
+                "fp8",
+            ],
+        },
+    )
+    assert r_good.status_code == 200
+
+
+def test_vllm_manager_sends_bearer_token_to_daemon(monkeypatch):
+    import httpx
+    from gp_newspaper_ocr.v2.config_v2 import get_v2_profile
+    from gp_newspaper_ocr.v2.vllm_controller import VLLMPhaseLifecycleManager
+
+    monkeypatch.setenv("V2_REMOTE_DAEMON_TOKEN", "abc123")
+    seen_headers: List[dict] = []
+
+    class _FakeResp:
+        status_code = 200
+        text = "{}"
+
+        def json(self):
+            return {"status": "ok"}
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url: str, json=None, headers=None, **kwargs):
+            seen_headers.append(dict(headers or {}))
+            return _FakeResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    spec = get_v2_profile("v2-24g").get_stage("stage1b_grouping")
+    mgr = VLLMPhaseLifecycleManager(
+        endpoints=["http://127.0.0.1:18000/v1"],
+        external_managed=True,
+        daemon_url="http://127.0.0.1:18090",
+    )
+
+    async def _run():
+        await mgr.start_phase_servers(spec)
+        await mgr.stop_current_phase()
+
+    asyncio.run(_run())
+    assert seen_headers
+    assert all(h.get("Authorization") == "Bearer abc123" for h in seen_headers)
+
+
+def test_storage_sync_cleanup_intermediate_artifacts(tmp_path: Path):
+    staging = tmp_path / ".v2_staging"
+    done_dir = staging / "task_done"
+    (done_dir / "crops").mkdir(parents=True)
+    (done_dir / "crops" / "art_01.jpg").write_bytes(b"12345")
+    (done_dir / "stage2b_page_result.json").write_text("{}", encoding="utf-8")
+
+    intermediate = [
+        "som_overlay.jpg",
+        "deskewed_vlm.jpg",
+        "deskewed_archive.jpg",
+        "stage1a.json",
+        "stage1b_layout.json",
+        "stage2a_draft.json",
+        "preprocess_meta.json",
+    ]
+    for name in intermediate:
+        (done_dir / name).write_bytes(b"abc")
+
+    sync = RemoteStorageSync(
+        local_input_dir=tmp_path / "in",
+        local_output_dir=tmp_path / "out",
+        local_db_path=tmp_path / "out" / "run_state.sqlite",
+    )
+    stats = sync.cleanup_completed_staging(
+        staging, ["task_done"], remove_intermediate_artifacts=True
+    )
+    assert stats["pages_cleaned"] == 1
+    assert not (done_dir / "crops").exists()
+    for name in intermediate:
+        assert not (done_dir / name).exists()
+    assert (done_dir / "stage2b_page_result.json").is_file()
+    assert stats["files_removed"] == 1 + len(intermediate)
+    assert stats["bytes_freed"] == 5 + 3 * len(intermediate)
+
+    # 기본값(False)에서는 중간 산출물을 보존합니다.
+    def_dir = staging / "task_keep"
+    def_dir.mkdir(parents=True)
+    (def_dir / "stage1a.json").write_text("{}", encoding="utf-8")
+    sync.cleanup_completed_staging(staging, ["task_keep"])
+    assert (def_dir / "stage1a.json").is_file()
+
+
+def test_load_balancer_resets_schema_downgrades_after_context_400(monkeypatch):
+    import httpx
+    from pydantic import BaseModel
+    from gp_newspaper_ocr.v2.client_pool import DualVLLMLoadBalancer
+
+    class _Schema(BaseModel):
+        answer: str
+
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        n = calls["n"]
+        if n in (1, 2):
+            return httpx.Response(400, text="invalid guided_json response_format schema")
+        if n == 3:
+            return httpx.Response(400, text="maximum context length exceeded")
+        if n in (4, 5):
+            return httpx.Response(400, text="invalid response_format schema")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"answer": "ok"}'}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    monkeypatch.setattr(
+        DualVLLMLoadBalancer,
+        "_next_schema_mode_on_400",
+        staticmethod(lambda mode, body: "json_object" if mode != "json_object" else "json_schema"),
+    )
+    pool = DualVLLMLoadBalancer(
+        endpoints=["http://127.0.0.1:8000/v1"],
+        transport=httpx.MockTransport(handler),
+        max_retries=2,
+    )
+
+    async def _run():
+        try:
+            return await pool.chat_completion_json(
+                model="test-model",
+                messages=[{"role": "user", "content": "hello"}],
+                response_schema=_Schema,
+                max_tokens=2048,
+            )
+        finally:
+            await pool.aclose()
+
+    text, usage = asyncio.run(_run())
+    assert "ok" in text
+    assert usage["total_tokens"] == 2
+    # 리셋이 없으면 두 번째 컨텍스트 400 이후 세 번째 스키마 400에서 실패합니다.
+    assert calls["n"] == 6

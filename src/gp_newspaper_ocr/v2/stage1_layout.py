@@ -1,11 +1,11 @@
-"""V2 Stage 1-A: PP-DocLayoutV3 레이아웃 검출, OpenCV/NumPy 괘선 검출 및 VLM 시각자산 정밀 보정.
+"""V2 Stage 1-A: PP-DocLayoutV4 레이아웃 검출, OpenCV/NumPy 괘선 검출 및 VLM 시각자산 정밀 보정.
 
 1950년대~2000년대 한국 대학신문 스캔본에서:
-1. PP-DocLayoutV3(또는 OpenCV/NumPy 폴백)로 초기 블록(제목, 본문, 사진, 캡션, 헤더/푸터)과 폴리곤을 검출합니다.
+1. PP-DocLayoutV4(또는 OpenCV/NumPy 폴백)로 초기 블록(제목, 본문, 사진, 캡션, 헤더/푸터)과 폴리곤을 검출합니다.
 2. Class-aware NMS로 동종 클래스 중복/내포 박스를 제거합니다.
 3. 수평/수직 괘선 및 테두리 박스(enclosed_boxes)를 검출해 블록 경계를 괘선에 스냅합니다.
 4. 흑백 반전 텍스트 배너('대학 교육 목표 설정', '國立安東大에 바란다' 등)를 픽셀 휴리스틱으로 탐지해
-   VLM(Qwen3.8-27B) Step 1-A Part 2로 재분류·타이트 크롭 검증을 수행합니다.
+   VLM(Qwen4-35B-A3B / Qwen3.8-27B) Step 1-A Part 2로 재분류·타이트 크롭 검증을 수행합니다.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from PIL import Image
 from pydantic import BaseModel, Field, field_validator
 
 from gp_newspaper_ocr.models.schemas import Box, Point
+from gp_newspaper_ocr.v2.config_v2 import PADDLE_LAYOUT_MODEL, QWEN4_MOE_FP8
 
 try:
     from gp_newspaper_ocr.extractor.image_utils import (
@@ -790,12 +791,12 @@ def is_suspected_inverted_banner(image: Image.Image, box: Box) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# PP-DocLayoutV3 검출기 (Lazy-load + OpenCV/NumPy 폴백 내장)
+# PP-DocLayoutV4 검출기 (Lazy-load + OpenCV/NumPy 폴백 내장)
 # ---------------------------------------------------------------------------
 
 
-class PPDocLayoutV3Detector:
-    """PaddlePaddle/PP-DocLayoutV3_safetensors 레이아웃 검출기 래퍼.
+class PPDocLayoutV4Detector:
+    """PaddlePaddle/PP-DocLayoutV4_safetensors 레이아웃 검출기 래퍼.
 
     `transformers`와 `torch`는 `mock_mode=False`이고 실제 `detect()`가 호출될 때만 지연 로드합니다.
     라이브러리 미설치 환경이나 `mock_mode=True`에서는 OpenCV/NumPy 투영·괘선 분할기로 안전하게 폴백합니다.
@@ -803,7 +804,7 @@ class PPDocLayoutV3Detector:
 
     def __init__(
         self,
-        model_id: str = "PaddlePaddle/PP-DocLayoutV3_safetensors",
+        model_id: str = PADDLE_LAYOUT_MODEL,
         threshold: float = 0.30,
         device: Optional[str] = None,
         mock_mode: bool = False,
@@ -850,7 +851,7 @@ class PPDocLayoutV3Detector:
             return True
         except Exception as exc:
             self._fallback_reason = f"model load error: {exc}"
-            logger.warning(f"[Stage1A] PP-DocLayoutV3 모델 로드 실패 ({exc}), 폴백 검출기로 전환합니다.")
+            logger.warning(f"[Stage1A] PP-DocLayoutV4 모델 로드 실패 ({exc}), 폴백 검출기로 전환합니다.")
             return False
 
     def _run_transformer_single(self, rgb_image: Image.Image) -> List[DetectedLayoutBlock]:
@@ -1101,7 +1102,7 @@ class PPDocLayoutV3Detector:
                 )
                 if not raw_blocks or (not has_text_or_title and len(raw_blocks) <= 2):
                     logger.info(
-                        "[Stage1A] PP-DocLayoutV3 텍스트/제목 검출 부족(count=%d)으로 OpenCV/NumPy 폴백 검출기로 보완합니다.",
+                        "[Stage1A] PP-DocLayoutV4 텍스트/제목 검출 부족(count=%d)으로 OpenCV/NumPy 폴백 검출기로 보완합니다.",
                         len(raw_blocks),
                     )
                     fb_blocks = self._detect_fallback(rgb_image, rule_lines)
@@ -1139,6 +1140,10 @@ class PPDocLayoutV3Detector:
         finally:
             if owns_rgb:
                 rgb_image.close()
+
+
+# 하위 호환 별칭: 기존 테스트/호출부는 V3 이름을 그대로 사용할 수 있습니다.
+PPDocLayoutV3Detector = PPDocLayoutV4Detector
 
 
 def detect_bottom_advertisement_boxes(
@@ -1496,9 +1501,9 @@ async def refine_visual_assets_with_vlm(
     image: Image.Image,
     stage1a: V2Stage1AResult,
     client_pool: Any,
-    model_id: str = "Qwen/Qwen3.8-27B-FP8",
+    model_id: str = QWEN4_MOE_FP8,
 ) -> Tuple[V2Stage1AResult, Dict[str, int]]:
-    """VLM(Qwen3.8-27B)으로 Stage 1-A 시각 후보(반전 배너 의심 포함)를 검증·재분류·타이트 크롭합니다."""
+    """VLM(Qwen4-35B-A3B / Qwen3.8-27B)으로 Stage 1-A 시각 후보(반전 배너 의심 포함)를 검증·재분류·타이트 크롭합니다."""
     total_usage = _empty_usage()
     candidates = [
         blk
@@ -1645,6 +1650,7 @@ __all__ = [
     "V2Stage1AResult",
     "V2VisualRefinementItem",
     "V2VisualRefinementResult",
+    "PPDocLayoutV4Detector",
     "PPDocLayoutV3Detector",
     "detect_newspaper_rule_lines",
     "snap_boxes_to_rule_lines",

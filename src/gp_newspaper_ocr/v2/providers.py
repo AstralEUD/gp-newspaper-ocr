@@ -165,6 +165,13 @@ class CloudGPUProvider(ABC):
         self.ssh_key_path = (ssh_key_path or "").strip() or None
         self.tunnel_port_offset = int(tunnel_port_offset)
 
+    def _redact(self, text: str) -> str:
+        """예외/로그 문자열에서 API 키·SSH 키 경로 등 민감 값을 즉시 마스킹합니다."""
+        return _redact_secrets(
+            text,
+            [getattr(self, "api_key", None), self.ssh_key_path],
+        )
+
     def resolve_endpoints(self, ports: Tuple[int, ...] = (8000, 8001)) -> List[str]:
         """Return OpenAI-compatible vLLM base URLs for the active execution mode."""
         if self.endpoints_override:
@@ -311,7 +318,7 @@ class CloudGPUProvider(ABC):
             cmd = self.build_ssh_base_args() + [remote_script]
             rc, out, err = await _run_subprocess(cmd, timeout_sec=20.0)
         except Exception as exc:
-            return [], [], 0.0, [], [f"SSH preflight check failed: {exc}"]
+            return [], [], 0.0, [], [self._redact(f"SSH preflight check failed: {exc}")]
 
         return self._parse_remote_preflight_output(rc, out, err)
 
@@ -781,7 +788,7 @@ class ColabProvider(CloudGPUProvider):
             cmd = self.build_colab_ssh_command(remote_script)
             rc, out, err = await _run_subprocess(cmd, timeout_sec=30.0)
         except Exception as exc:
-            return [], [], 0.0, [], [f"Colab CLI ssh preflight check failed: {exc}"]
+            return [], [], 0.0, [], [self._redact(f"Colab CLI ssh preflight check failed: {exc}")]
         return self._parse_remote_preflight_output(rc, out, err)
 
     def resolve_endpoints(self, ports: Tuple[int, ...] = (8000,)) -> List[str]:
@@ -839,14 +846,16 @@ class ColabProvider(CloudGPUProvider):
 
         rc, out, err = await _run_subprocess(new_cmd, timeout_sec=120.0)
         if rc != 0:
-            return False, f"colab new failed (exit={rc}): {(err or out).strip()}"
+            return False, self._redact(f"colab new failed (exit={rc}): {(err or out).strip()}")
 
         if drive_cmd is not None:
             d_rc, d_out, d_err = await _run_subprocess(drive_cmd, timeout_sec=90.0)
             if d_rc != 0:
                 return (
                     False,
-                    f"Colab session '{sess}' created, but drivemount failed (exit={d_rc}): {(d_err or d_out).strip()}",
+                    self._redact(
+                        f"Colab session '{sess}' created, but drivemount failed (exit={d_rc}): {(d_err or d_out).strip()}"
+                    ),
                 )
 
         eff_gpu = (gpu_type or self.gpu_type or "default").strip()
@@ -870,7 +879,11 @@ class ColabProvider(CloudGPUProvider):
             )
         return await _run_subprocess(cmd, timeout_sec=timeout_sec)
 
-    async def auto_stop_instance(self, dry_run: bool = False) -> Tuple[bool, str]:
+    async def auto_stop_instance(
+        self,
+        dry_run: bool = False,
+        allow_kernel_unassign: Optional[bool] = None,
+    ) -> Tuple[bool, str]:
         if dry_run:
             if self.session_name:
                 return (
@@ -879,16 +892,31 @@ class ColabProvider(CloudGPUProvider):
                 )
             return True, "[dry-run] ColabProvider would call google.colab.runtime.unassign() when inside a Colab kernel."
 
-        # 1. Inside an active Colab notebook kernel
-        try:
-            from google.colab import runtime  # type: ignore
+        # on_pod(Colab 커널 내부)에서 실수로 커널을 종료하지 않도록 하는 안전장치:
+        # - allow_kernel_unassign 인자(우선) 또는 환경변수 V2_COLAB_ALLOW_UNASSIGN=0/false로 비활성화
+        # - 원격 세션(session_name)이 구성된 경우 로컬 커널을 건드리지 않고 CLI 중지 경로를 사용
+        eff_allow_unassign = allow_kernel_unassign
+        if eff_allow_unassign is None:
+            env_val = (os.getenv("V2_COLAB_ALLOW_UNASSIGN") or "").strip().lower()
+            if env_val in {"0", "false", "no", "off"}:
+                eff_allow_unassign = False
+            elif env_val in {"1", "true", "yes", "on"}:
+                eff_allow_unassign = True
+            else:
+                # 기존 동작(커널 내부에서 unassign) 하위 호환 유지
+                eff_allow_unassign = not bool(self.session_name)
 
-            runtime.unassign()
-            return True, "Unassigned Google Colab GPU runtime via google.colab.runtime.unassign() (CCU burn stopped)."
-        except ImportError:
-            pass
-        except Exception as exc:  # noqa: BLE001
-            return False, f"Colab runtime.unassign() failed: {exc}"
+        # 1. Inside an active Colab notebook kernel
+        if eff_allow_unassign:
+            try:
+                from google.colab import runtime  # type: ignore
+
+                runtime.unassign()
+                return True, "Unassigned Google Colab GPU runtime via google.colab.runtime.unassign() (CCU burn stopped)."
+            except ImportError:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                return False, self._redact(f"Colab runtime.unassign() failed: {exc}")
 
         # 2. Remote control via official google-colab-cli (`colab stop -s <session>`)
         if self.session_name:
@@ -905,9 +933,9 @@ class ColabProvider(CloudGPUProvider):
                 )
                 if rc == 0:
                     return True, f"Stopped Google Colab session '{self.session_name}' via google-colab-cli."
-                return False, f"colab stop failed (exit={rc}): {(err or out).strip()}"
+                return False, self._redact(f"colab stop failed (exit={rc}): {(err or out).strip()}")
             except Exception as exc:  # noqa: BLE001
-                return False, f"Failed to execute colab stop: {exc}"
+                return False, self._redact(f"Failed to execute colab stop: {exc}")
 
         return (
             False,

@@ -34,6 +34,7 @@ from gp_newspaper_ocr.models.schemas import (
     StandaloneContent,
 )
 from gp_newspaper_ocr.v2.client_pool import DualVLLMLoadBalancer
+from gp_newspaper_ocr.v2.config_v2 import PADDLE_OCR_MODEL, QWEN4_MOE_FP8
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +70,7 @@ class Stage2ADraftItem(BaseModel):
 class Stage2ADraftManifest(BaseModel):
     """Manifest of all Stage 2-A draft OCR outputs for a single page."""
 
-    model_id: str = "PaddlePaddle/PaddleOCR-VL-1.6"
+    model_id: str = PADDLE_OCR_MODEL
     items: List[Stage2ADraftItem] = Field(default_factory=list)
     total_usage: Dict[str, int] = Field(default_factory=dict)
 
@@ -330,13 +331,13 @@ def _build_stage2a_prompt(target_type: str, target_id: str, entry: Dict[str, Any
 async def run_stage2a_draft_for_page(
     staging_dir: Path,
     client_pool: DualVLLMLoadBalancer,
-    model_id: str = "PaddlePaddle/PaddleOCR-VL-1.6",
+    model_id: str = PADDLE_OCR_MODEL,
     max_concurrency: int = 8,
     guided_json: bool = False,
 ) -> Stage2ADraftManifest:
     """
     Stage 2-A: Read `crops_manifest.json` and dispatch each crop image in parallel to
-    `PaddleOCR-VL-1.6` (DP=2) to extract anti-hallucination raw draft text.
+    `PaddleOCR-VL-1.8` (DP=2) to extract anti-hallucination raw draft text.
     Saves `staging_dir / "stage2a_draft.json"`.
     """
     staging_dir = Path(staging_dir)
@@ -551,13 +552,13 @@ def _assemble_article_from_chunks(
 async def run_stage2b_precision_for_page(
     staging_dir: Path,
     client_pool: DualVLLMLoadBalancer,
-    model_id: str = "Qwen/Qwen3.8-27B",
+    model_id: str = QWEN4_MOE_FP8,
     max_concurrency: int = 8,
     max_tokens: int = 4096,
 ) -> Tuple[PageLayoutResult, Dict[str, int]]:
     """
     Stage 2-B: Read `stage1b_layout.json`, `crops_manifest.json`, and `stage2a_draft.json`,
-    transcribe all articles, standalones, and visual captions using Qwen3.8-27B with
+    transcribe all articles, standalones, and visual captions using Qwen4-35B-A3B / Qwen3.8-27B with
     Stage 2-A draft anchoring, and save `staging_dir / "stage2b_page_result.json"`.
     """
     staging_dir = Path(staging_dir)

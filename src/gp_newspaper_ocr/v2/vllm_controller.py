@@ -66,6 +66,44 @@ def _query_gpu_memory_used_mb() -> Optional[List[int]]:
         return None
 
 
+def _query_gpu_memory_total_mb() -> Optional[List[int]]:
+    """nvidia-smi로 GPU별 총 VRAM(MiB) 목록을 조회합니다(미설치/실패 시 None)."""
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        if res.returncode != 0:
+            return None
+        values: List[int] = []
+        for line in res.stdout.strip().splitlines():
+            line = line.strip()
+            if line:
+                values.append(int(float(line)))
+        return values or None
+    except Exception:
+        return None
+
+
+def _vram_release_threshold_mb(total_mb: Optional[int]) -> int:
+    """GPU 총 메모리를 알면 5%(최소 2048 MiB)를, 모르면 기존 2048 MiB를 반환합니다."""
+    if total_mb is None or total_mb <= 0:
+        return 2048
+    return max(2048, int(total_mb * 0.05))
+
+
+def _remote_daemon_headers() -> Dict[str, str]:
+    """`V2_REMOTE_DAEMON_TOKEN`이 있으면 Bearer 인증 헤더를 반환합니다."""
+    token = (os.getenv("V2_REMOTE_DAEMON_TOKEN") or "").strip()
+    if not token:
+        return {}
+    return {"Authorization": f"Bearer {token}"}
+
+
 def _terminate_process_tree_sync(proc: subprocess.Popen[Any], grace_sec: float = 8.0) -> None:
     """단일 프로세스 트리를 정상 종료(SIGTERM) 후 필요 시 강제 종료(SIGKILL/taskkill)합니다."""
     if proc.poll() is not None:
@@ -233,16 +271,29 @@ class VLLMPhaseLifecycleManager:
                 )
                 eff_dtype = "float16"
             if compute_cap < 8.9:
-                for idx_a, tok in enumerate(extra):
-                    if (tok == "--kv-cache-dtype" and idx_a + 1 < len(extra) and extra[idx_a + 1] == "fp8") or (
-                        tok == "--kv-cache-dtype=fp8"
-                    ):
-                        logger.info(
-                            "[v2-vllm] Stripping '--kv-cache-dtype fp8' on GPU compute capability %.1f (< 8.9)",
-                            compute_cap,
-                        )
-                        extra = self._strip_flag_with_value(extra, "--kv-cache-dtype")
-                        break
+                unsupported_kv_dtypes = {"fp8", "nvfp4"}
+                # FP8/NVFP4 KV-cache 및 attention indexer KV dtype은 CC >= 8.9에서만 지원됩니다.
+                for kv_flag in ("--kv-cache-dtype", "--attention-config.indexer_kv_dtype"):
+                    while True:
+                        removed = False
+                        for idx_a, tok in enumerate(extra):
+                            value: Optional[str] = None
+                            if tok == kv_flag and idx_a + 1 < len(extra):
+                                value = str(extra[idx_a + 1])
+                            elif tok.startswith(f"{kv_flag}="):
+                                value = tok.partition("=")[2]
+                            if value is not None and value.lower() in unsupported_kv_dtypes:
+                                logger.info(
+                                    "[v2-vllm] Stripping '%s %s' on GPU compute capability %.1f (< 8.9)",
+                                    kv_flag,
+                                    value,
+                                    compute_cap,
+                                )
+                                extra = self._strip_flag_with_value(extra, kv_flag)
+                                removed = True
+                                break
+                        if not removed:
+                            break
 
         def _has_flag(flag: str) -> bool:
             return any(a == flag or a.startswith(f"{flag}=") for a in extra)
@@ -437,6 +488,7 @@ class VLLMPhaseLifecycleManager:
                         resp = await client.post(
                             f"{self.daemon_url}/phase/start",
                             json=daemon_payload,
+                            headers=_remote_daemon_headers(),
                         )
                     body: Dict[str, Any] = {}
                     try:
@@ -532,7 +584,10 @@ class VLLMPhaseLifecycleManager:
             if self.daemon_url:
                 try:
                     async with httpx.AsyncClient(timeout=30.0) as client:
-                        await client.post(f"{self.daemon_url}/phase/stop")
+                        await client.post(
+                            f"{self.daemon_url}/phase/stop",
+                            headers=_remote_daemon_headers(),
+                        )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("[v2-vllm] RemoteControlDaemon /phase/stop warning: %s", exc)
             return
@@ -564,13 +619,25 @@ class VLLMPhaseLifecycleManager:
 
     async def _verify_vram_released(self, wait_sec: float = 6.0) -> None:
         """프로세스 종료 후 nvidia-smi를 통해 GPU VRAM 점유 해제를 확인합니다(실패 시 안전 무시)."""
+        gpu_totals = await asyncio.to_thread(_query_gpu_memory_total_mb)
         deadline = time.monotonic() + wait_sec
         while time.monotonic() < deadline:
             mem_used = await asyncio.to_thread(_query_gpu_memory_used_mb)
             if mem_used is None:
                 return
-            if all(mb < 2048 for mb in mem_used):
-                logger.info("[v2-vllm] GPU VRAM released (used MiB: %s)", mem_used)
+            if gpu_totals is not None and len(gpu_totals) >= len(mem_used):
+                thresholds = [
+                    _vram_release_threshold_mb(total)
+                    for total in gpu_totals[: len(mem_used)]
+                ]
+            else:
+                thresholds = [2048 for _ in mem_used]
+            if all(mb < th for mb, th in zip(mem_used, thresholds)):
+                logger.info(
+                    "[v2-vllm] GPU VRAM released (used MiB: %s, thresholds: %s)",
+                    mem_used,
+                    thresholds,
+                )
                 return
             await asyncio.sleep(0.5)
 

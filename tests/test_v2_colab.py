@@ -105,6 +105,12 @@ def test_vllm_compute_capability_safeguards() -> None:
     cmd_l4, _ = mgr.build_serve_commands(l4_spec, compute_cap=8.9)[0]
     assert "--kv-cache-dtype" in cmd_l4
 
+    # Qwen4 NVFP4 KV cache는 CC < 8.9(A100 SM80 등)에서 자동 제거되어야 한다.
+    qwen4_spec = get_v2_profile("v2-100k").get_stage("stage2b_ocr")
+    assert "nvfp4" in qwen4_spec.extra_vllm_args
+    cmd_a100_qwen4, _ = mgr.build_serve_commands(qwen4_spec, compute_cap=8.0)[0]
+    assert "--kv-cache-dtype" not in cmd_a100_qwen4
+
 
 def test_colab_provider_and_env_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     drive_root = tmp_path / "drive_ws"
@@ -336,3 +342,67 @@ def test_colab_cli_remote_provider_and_storage_sync(
     assert "[colab-launch pull]" in out_txt
     assert "[colab-launch stop]" in out_txt
 
+
+
+# ---------------------------------------------------------------------------
+# v2 진단 수정 회귀 테스트 (on_pod 커널 unassign 안전장치 / 비밀값 마스킹)
+# ---------------------------------------------------------------------------
+
+
+def test_colab_auto_stop_respects_allow_kernel_unassign_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prov = ColabProvider(workspace_dir=str(tmp_path), hf_cache_dir=str(tmp_path / "hf"))
+
+    calls = {"unassigned": False}
+    fake_colab = types.ModuleType("google.colab")
+    fake_runtime = types.ModuleType("google.colab.runtime")
+    fake_runtime.unassign = lambda: calls.__setitem__("unassigned", True)  # type: ignore[attr-defined]
+    fake_colab.runtime = fake_runtime  # type: ignore[attr-defined]
+
+    with patch.dict(sys.modules, {"google.colab": fake_colab, "google.colab.runtime": fake_runtime}):
+        ok, _msg = asyncio.run(prov.auto_stop_instance(dry_run=False, allow_kernel_unassign=False))
+        assert ok is False
+        assert calls["unassigned"] is False
+
+        monkeypatch.setenv("V2_COLAB_ALLOW_UNASSIGN", "0")
+        ok_env, _msg_env = asyncio.run(prov.auto_stop_instance(dry_run=False))
+        assert ok_env is False
+        assert calls["unassigned"] is False
+
+    # 원격 세션이 구성된 경우 기본적으로 로컬 커널을 unassign하지 않습니다.
+    remote_prov = ColabProvider(
+        workspace_dir=str(tmp_path),
+        hf_cache_dir=str(tmp_path / "hf"),
+        session_name="gp-ocr",
+    )
+    calls["unassigned"] = False
+    monkeypatch.setattr("gp_newspaper_ocr.v2.providers.shutil.which", lambda _name: None)
+    with patch.dict(sys.modules, {"google.colab": fake_colab, "google.colab.runtime": fake_runtime}):
+        monkeypatch.delenv("V2_COLAB_ALLOW_UNASSIGN", raising=False)
+        ok_remote, _msg_remote = asyncio.run(remote_prov.auto_stop_instance(dry_run=False))
+        assert ok_remote is False
+        assert calls["unassigned"] is False
+
+
+def test_colab_auto_stop_redacts_secret_in_unassign_error(tmp_path: Path) -> None:
+    prov = ColabProvider(
+        workspace_dir=str(tmp_path),
+        hf_cache_dir=str(tmp_path / "hf"),
+        ssh_key_path="TOP_SECRET_KEY",
+    )
+    fake_colab = types.ModuleType("google.colab")
+    fake_runtime = types.ModuleType("google.colab.runtime")
+
+    def _boom() -> None:
+        raise RuntimeError("unassign failed for TOP_SECRET_KEY")
+
+    fake_runtime.unassign = _boom  # type: ignore[attr-defined]
+    fake_colab.runtime = fake_runtime  # type: ignore[attr-defined]
+
+    with patch.dict(sys.modules, {"google.colab": fake_colab, "google.colab.runtime": fake_runtime}):
+        ok, msg = asyncio.run(prov.auto_stop_instance(dry_run=False))
+
+    assert ok is False
+    assert "TOP_SECRET_KEY" not in msg
+    assert "***REDACTED***" in msg

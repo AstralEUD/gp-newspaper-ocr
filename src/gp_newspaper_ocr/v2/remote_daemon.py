@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hmac
 import logging
+import os
 import shlex
 import shutil
 import sqlite3
@@ -32,6 +34,71 @@ from gp_newspaper_ocr.v2.storage_sync import RemoteStorageSync
 from gp_newspaper_ocr.v2.vllm_controller import VLLMPhaseLifecycleManager
 
 logger = logging.getLogger(__name__)
+
+
+# `/phase/start`의 `extra_vllm_args`로 전달 가능한 합법적 vLLM 플래그 화이트리스트.
+# `config_v2.py`의 실제 사용 플래그 + 운영상 필요한 표준 vLLM 플래그를 포함합니다.
+ALLOWED_EXTRA_VLLM_FLAGS = frozenset(
+    {
+        "--kv-cache-dtype",
+        "--quantization",
+        "--attention-config.indexer_kv_dtype",
+        "--max-num-seqs",
+        "--max-num-batched-tokens",
+        "--enable-chunked-prefill",
+        "--enable-prefix-caching",
+        "--no-enable-prefix-caching",
+        "--enforce-eager",
+        "--disable-mm-preprocessor-cache",
+        "--mm-processor-kwargs",
+        "--mm-processor-cache-gb",
+        "--reasoning-parser",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "--gpu-memory-utilization",
+        "--swap-space",
+        "--cpu-offload-gb",
+        "--dtype",
+        "--limit-mm-per-prompt",
+        "--trust-remote-code",
+        "--tensor-parallel-size",
+        "--data-parallel-size",
+        "--pipeline-parallel-size",
+        "--speculative-config",
+        "--kv-offloading-size",
+        "--kv-offloading-backend",
+        "--disable-hybrid-kv-cache-manager",
+        "--language-model-only",
+        "--served-model-name",
+        "--max-model-len",
+        # config_v2.py에서 실제 사용하는 추가 플래그
+        "--disable-flashinfer-autotune",
+        "--enable-expert-parallel",
+        "--engram-config",
+        "--moe-backend",
+    }
+)
+
+# 원격 제어 권한을 우회할 수 있는 위험 플래그는 화이트리스트에 있더라도 거부합니다.
+DANGEROUS_EXTRA_VLLM_FLAGS = frozenset(
+    {"--model", "--host", "--port", "--api-key", "--api-key-file", "--tokenizer"}
+)
+
+
+def validate_extra_vllm_args(args: List[str]) -> None:
+    """`extra_vllm_args`에 위험/미허용 플래그가 없으면 통과하고, 있으면 ValueError를 발생시킵니다."""
+    for token in args:
+        text = str(token)
+        if not text or not text.startswith("-"):
+            continue
+        flag = text.split("=", 1)[0]
+        if flag in DANGEROUS_EXTRA_VLLM_FLAGS:
+            raise ValueError(f"Disallowed extra_vllm_args flag: {flag}")
+        if flag.startswith("--attention-config."):
+            continue
+        if flag in ALLOWED_EXTRA_VLLM_FLAGS:
+            continue
+        raise ValueError(f"Unsupported extra_vllm_args flag: {flag}")
 
 
 def build_ssh_tunnel_command(
@@ -156,6 +223,7 @@ class RemoteControlDaemon:
         active_phase_provider: Optional[Callable[[], Optional[str]]] = None,
         hf_home: Optional[str] = None,
         mock_mode: bool = False,
+        auth_token: Optional[str] = None,
     ) -> None:
         self.workspace_dir = Path(workspace_dir)
         self.output_dir = Path(output_dir) if output_dir else self.workspace_dir / "output_dataset"
@@ -166,6 +234,14 @@ class RemoteControlDaemon:
         self.active_phase_provider = active_phase_provider
         self.hf_home = hf_home
         self.mock_mode = bool(mock_mode)
+        self.auth_token = (
+            auth_token if auth_token is not None else os.getenv("V2_REMOTE_DAEMON_TOKEN", "")
+        ).strip()
+        if not self.auth_token:
+            logger.warning(
+                "[v2-daemon] V2_REMOTE_DAEMON_TOKEN is not set; /phase/start and /phase/stop "
+                "will accept unauthenticated local requests (compatibility mode)."
+            )
         self._sync = RemoteStorageSync(
             local_input_dir=self.input_dir,
             local_output_dir=self.output_dir,
@@ -186,6 +262,23 @@ class RemoteControlDaemon:
             self._phase_lock = asyncio.Lock()
             self._phase_lock_loop = loop
         return self._phase_lock
+
+    def _unauthorized_response(self, request: Request) -> Optional[JSONResponse]:
+        """토큰이 설정된 경우 Bearer 인증 실패 시 HTTP 401 응답을 반환합니다."""
+        if not self.auth_token:
+            return None
+        header = request.headers.get("authorization", "") or ""
+        provided = ""
+        if header.lower().startswith("bearer "):
+            provided = header[len("Bearer ") :].strip()
+        if provided and hmac.compare_digest(
+            provided.encode("utf-8"), self.auth_token.encode("utf-8")
+        ):
+            return None
+        return JSONResponse(
+            {"status": "error", "error": "unauthorized"},
+            status_code=401,
+        )
 
     def _get_vllm_manager(self) -> VLLMPhaseLifecycleManager:
         if self._vllm_manager is None:
@@ -286,6 +379,9 @@ class RemoteControlDaemon:
         return JSONResponse(self.get_sync_manifest(target=target))
 
     async def _http_phase_start(self, request: Request) -> JSONResponse:
+        unauthorized = self._unauthorized_response(request)
+        if unauthorized is not None:
+            return unauthorized
         try:
             body = await request.json()
         except Exception:
@@ -304,6 +400,8 @@ class RemoteControlDaemon:
                     extra_args = [str(a) for a in raw_extra]
                 else:
                     raise ValueError("extra_vllm_args must be a list of strings")
+
+                validate_extra_vllm_args(extra_args)
 
                 spec = StageModelSpec(
                     stage_id=str(body.get("stage_id") or "custom"),
@@ -349,6 +447,9 @@ class RemoteControlDaemon:
             return JSONResponse({"status": "error", "error": str(exc)}, status_code=500)
 
     async def _http_phase_stop(self, request: Request) -> JSONResponse:
+        unauthorized = self._unauthorized_response(request)
+        if unauthorized is not None:
+            return unauthorized
         async with self._get_phase_lock():
             await self._get_vllm_manager().stop_current_phase()
             self._phase_override = None

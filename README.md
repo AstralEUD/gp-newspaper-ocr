@@ -114,7 +114,7 @@ newspaper-ocr serve --no-llm          # Streamlit만 기동
 * 설정의 2차 교열 모델 기본값은 `ollama/gemma4:12b-it-qat`입니다(`.env`의 `VERIFIER_MODEL`).
 * 로컬 서버 장애 시 `VERIFIER_FALLBACK_MODEL`(기본 `k-exaone_v2.5`)로 자동 전환되며, 폴백이 없으면 배치를 시작하지 않고 원인을 안내합니다.
 * 로그: `output_dataset/logs/launcher.log`, `output_dataset/logs/ollama_server.log`
-* 로컬 GPU 레이아웃 단독 검출 테스트: `newspaper-ocr detect-layout <이미지또는PDF> --overlay-out layout_debug.jpg` (`onnxruntime-directml` 필요, VLM Stage-1 사전 힌트 및 캡션 침범 보정에도 자동 연동됨)
+* 로컬 GPU 레이아웃 단독 검출 테스트: `newspaper-ocr detect-layout <이미지또는PDF> --overlay-out layout_debug.jpg` (`transformers>=5.25.0` + `torch` 필요, 미설치 시 OpenCV/NumPy 괘선 폴백으로 자동 전환)
 
 ### 2. 터미널 CLI 명령어
 ```bash
@@ -157,6 +157,9 @@ newspaper-ocr v2-sync stop-pod --provider colab --colab-session gp-ocr
 # 전용 2x H100(Runpod/Vast.ai/Thunder) 풀 배치 실행
 newspaper-ocr run-v2 --profile v2-100k --provider runpod --phase all --auto-stop
 ```
+* **v2 최신 모델(2026-12)**: `PP-DocLayoutV4` + `PaddleOCR-VL-1.8` + `Qwen4-35B-A3B-FP8`(H100 80GB) + `EXAONE-4.5-33B` 교열. 24GB/T4/A100 40·80GB는 VRAM 제약상 `Qwen3.5-9B/4B` 또는 `Qwen3.8-27B`를 유지합니다.
+* **`v2-flash-next`(실험)**: `Qwen3.8-Flash-Next-FP8` TP=2 프로파일. 2x H100 80GB와 51GB 이상 host RAM이 필요하며, vLLM 공식 검증 구성은 4x H100/GB300(TEP)입니다.
+* **의존성**: `PP-DocLayoutV4`는 `transformers>=5.25.0`, Qwen4/Flash-Next는 `vllm>=0.34.0` 이상이 필요합니다. `scripts/deploy_remote_gpu.sh`가 이를 자동 설치·검증합니다.
 * 원클릭 실행 노트북: [`notebooks/colab_v2_runner.ipynb`](notebooks/colab_v2_runner.ipynb) (Google Drive 영속 마운트, `/content/hf_cache` 로컬 캐시, Ollama Gemma 4 무료 교열 터널 포함)
 
 ### 3. 단위 테스트 실행

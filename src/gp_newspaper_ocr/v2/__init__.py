@@ -24,6 +24,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
         "gp_newspaper_ocr.v2.vllm_controller",
         "VLLMPhaseLifecycleManager",
     ),
+    "PPDocLayoutV4Detector": ("gp_newspaper_ocr.v2.stage1_layout", "PPDocLayoutV4Detector"),
     "PPDocLayoutV3Detector": ("gp_newspaper_ocr.v2.stage1_layout", "PPDocLayoutV3Detector"),
     "V2Stage1AResult": ("gp_newspaper_ocr.v2.stage1_layout", "V2Stage1AResult"),
     "refine_visual_assets_with_vlm": (

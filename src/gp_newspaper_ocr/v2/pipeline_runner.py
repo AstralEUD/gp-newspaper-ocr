@@ -37,7 +37,7 @@ from gp_newspaper_ocr.v2.som_renderer import (
     save_stage1_crops,
 )
 from gp_newspaper_ocr.v2.stage1_layout import (
-    PPDocLayoutV3Detector,
+    PPDocLayoutV4Detector,
     VISUAL_CANDIDATE_LABELS,
     V2Stage1AResult,
     refine_visual_assets_with_vlm,
@@ -121,8 +121,8 @@ def _release_torch_cache() -> None:
 class V2SequentialBatchOrchestrator:
     """
     Sequential phase batch orchestrator for dual-GPU (2x H100) v2 pipeline:
-    1a (PP-DocLayoutV3 + visual refinement) -> 1b (SoM + grouping + crops)
-    -> 2a (PaddleOCR-VL-1.6 draft) -> 2b (Qwen3.8-27B precision OCR)
+    1a (PP-DocLayoutV4 + visual refinement) -> 1b (SoM + grouping + crops)
+    -> 2a (PaddleOCR-VL-1.8 draft) -> 2b (Qwen4-35B-A3B / Qwen3.8-27B precision OCR)
     -> 3 (EXAONE-4.5-33B / HyperCLOVAX visual verification + asset export + FTS5 index).
     Strictly unloads the previous phase's vLLM server before loading the next model.
     """
@@ -251,16 +251,25 @@ class V2SequentialBatchOrchestrator:
         self._fallback_staging_dirs: Dict[str, str] = {}
         self._is_running: bool = False
         self._stop_event = threading.Event()
+        self._active_tasks: set[asyncio.Task] = set()
 
     @property
     def is_running(self) -> bool:
         return self._is_running
 
     def stop(self) -> None:
-        """v2 배치 작업의 안전한 중지를 요청합니다."""
+        """v2 배치 작업의 안전한 중지를 요청하고 실행 중인 워커 태스크를 취소합니다."""
         self._is_running = False
         self._stop_event.set()
-        self.log("v2 배치 중지 요청 수신 (현재 작업 저장 후 중단)")
+        for task in list(self._active_tasks):
+            if task.done():
+                continue
+            try:
+                loop = task.get_loop()
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                task.cancel()
+        self.log("v2 배치 중지 요청 수신 (진행 중 워커 취소 및 정리)")
 
     def reset_stop(self) -> None:
         """중지 요청 플래그를 해제해 다음 배치 실행이 정상 진행되도록 합니다."""
@@ -362,7 +371,19 @@ class V2SequentialBatchOrchestrator:
                     queue.task_done()
 
         worker_cnt = min(max(1, int(max_workers)), len(items))
-        await asyncio.gather(*[_worker() for _ in range(worker_cnt)])
+        worker_tasks = [asyncio.create_task(_worker()) for _ in range(worker_cnt)]
+        self._active_tasks.update(worker_tasks)
+        try:
+            await asyncio.gather(*worker_tasks)
+        except asyncio.CancelledError:
+            for task in worker_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*worker_tasks, return_exceptions=True)
+            if not self._stop_event.is_set():
+                raise
+        finally:
+            self._active_tasks.difference_update(worker_tasks)
 
     def _get_tasks_for_phase(self, phase: str, limit: Optional[int] = None) -> List[TaskRecord]:
         if hasattr(self.db, "get_tasks_for_v2_phase"):
@@ -427,7 +448,17 @@ class V2SequentialBatchOrchestrator:
             meta = json.loads(meta_cache.read_text(encoding="utf-8"))
             vlm_img = await asyncio.to_thread(_open_rgb_sync, vlm_cache)
             arch_img = await asyncio.to_thread(_open_rgb_sync, arch_cache)
-            return vlm_img, arch_img, float(meta.get("applied_deskew_angle", 0.0)), meta, None
+            cached_embedded: Optional[List[Any]] = None
+            if "has_embedded_images" in meta and not meta.get("has_embedded_images"):
+                # 임베디드 이미지가 없는 PDF는 Phase 3에서 재프로빙하지 않도록 빈 리스트를 반환합니다.
+                cached_embedded = []
+            return (
+                vlm_img,
+                arch_img,
+                float(meta.get("applied_deskew_angle", 0.0)),
+                meta,
+                cached_embedded,
+            )
 
         file_path = Path(task.file_path)
         if not file_path.is_file():
@@ -477,6 +508,7 @@ class V2SequentialBatchOrchestrator:
             "pdf_idx": int(pdf_idx),
             "page_hints": page_hints,
             "digital_text_hint": digital_hint,
+            "has_embedded_images": bool(embedded_images),
         }
 
         def _save_cached() -> None:
@@ -499,7 +531,7 @@ class V2SequentialBatchOrchestrator:
         self.log(
             f"[V2 Phase 1A] 레이아웃 검출 시작 ({len(tasks)}건, 모델={layout_spec.repo_id}, mock={detector_mock})"
         )
-        detector = PPDocLayoutV3Detector(
+        detector = PPDocLayoutV4Detector(
             model_id=layout_spec.repo_id,
             mock_mode=detector_mock,
         )
@@ -1197,8 +1229,13 @@ class V2SequentialBatchOrchestrator:
         task_id: Optional[str] = None,
         page_num_hint: Optional[int] = None,
         pdf_idx: int = 0,
+        allow_auto_stop: bool = False,
     ) -> Tuple[PageLayoutResult, Path]:
-        """단일 파일/페이지를 v2 순차 파이프라인(1a->1b->2a->2b->3)으로 즉시 분석·저장합니다."""
+        """단일 파일/페이지를 v2 순차 파이프라인(1a->1b->2a->2b->3)으로 즉시 분석·저장합니다.
+
+        `allow_auto_stop`이 False(기본값)이면 단건 분석으로 원격 GPU/Colab 런타임을
+        자동 정지하지 않습니다. 배치 실행(`run_v2_batch`)만 기존 `auto_stop` 정책을 따릅니다.
+        """
         p = Path(file_path)
         task = self._resolve_or_register_single_task(
             p,
@@ -1266,7 +1303,7 @@ class V2SequentialBatchOrchestrator:
                 await self.vllm_manager.stop_current_phase()
             except Exception as stop_err:
                 logger.warning("[V2] Failed to stop vLLM servers cleanly: %s", stop_err)
-            if self.auto_stop and not self.mock_mode:
+            if allow_auto_stop and self.auto_stop and not self.mock_mode:
                 try:
                     stopped, msg = await self.provider.auto_stop_instance()
                     self.log(f"[V2 AutoStop] provider={self.provider_name}, stopped={stopped}: {msg}")
@@ -1281,6 +1318,7 @@ class V2SequentialBatchOrchestrator:
         task_id: Optional[str] = None,
         page_num_hint: Optional[int] = None,
         pdf_idx: int = 0,
+        allow_auto_stop: bool = False,
     ) -> Tuple[PageLayoutResult, Path]:
         """`analyze_single_file_v2_async`의 동기 래퍼 (UI Tab 1 즉시 분석용)."""
         return _run_async_sync(
@@ -1289,6 +1327,7 @@ class V2SequentialBatchOrchestrator:
                 task_id=task_id,
                 page_num_hint=page_num_hint,
                 pdf_idx=pdf_idx,
+                allow_auto_stop=allow_auto_stop,
             )
         )
 

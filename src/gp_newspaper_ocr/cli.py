@@ -56,6 +56,23 @@ def main():
     scan_parser = subparsers.add_parser("scan", help="입력 디렉토리의 신문 이미지 파일 색인")
     scan_parser.add_argument("--dir", type=str, default=str(settings.dataset_input_dir), help="입력 폴더 경로")
 
+    # detect-layout 명령어 (v2 PP-DocLayoutV4 단독 검출)
+    detect_parser = subparsers.add_parser(
+        "detect-layout",
+        help="v2 PP-DocLayoutV4 레이아웃 단독 검출 및 오버레이/JSON 저장",
+    )
+    detect_parser.add_argument("input", type=str, help="입력 이미지 또는 PDF/TIFF 경로")
+    detect_parser.add_argument(
+        "--overlay-out",
+        type=str,
+        default="layout_debug.jpg",
+        help="검출 결과 오버레이 이미지 저장 경로 (기본: layout_debug.jpg)",
+    )
+    detect_parser.add_argument("--json-out", type=str, default=None, help="검출 원본 JSON 저장 경로")
+    detect_parser.add_argument("--model", type=str, default=None, help="레이아웃 모델 ID (기본: PP-DocLayoutV4)")
+    detect_parser.add_argument("--threshold", type=float, default=0.30, help="검출 신뢰도 임계값")
+    detect_parser.add_argument("--mock", action="store_true", help="모델 로드 없이 괘선 폴백 검출기만 사용")
+
     # serve 명령어 (로컬 GPU LLM + Streamlit 동시 기동)
     serve_parser = subparsers.add_parser(
         "serve", help="로컬 GPU LLM(Ollama) 서버와 Streamlit UI를 함께 기동·감시"
@@ -467,7 +484,65 @@ def main():
         parser.print_help()
         sys.exit(0)
 
-    if args.command == "serve":
+    if args.command == "detect-layout":
+        import tempfile
+        from PIL import Image
+        from gp_newspaper_ocr.importer.pdf_importer import import_newspaper_document
+        from gp_newspaper_ocr.v2.config_v2 import PADDLE_LAYOUT_MODEL
+        from gp_newspaper_ocr.v2.som_renderer import render_som_overlay
+        from gp_newspaper_ocr.v2.stage1_layout import PPDocLayoutV4Detector
+
+        src = Path(args.input)
+        if not src.exists():
+            print(f"[오류] 입력 파일을 찾을 수 없습니다: {src}", file=sys.stderr)
+            sys.exit(2)
+
+        temp_dir = None
+        try:
+            if src.suffix.lower() in {".pdf", ".tif", ".tiff"}:
+                temp_dir = tempfile.TemporaryDirectory()
+                page_paths = import_newspaper_document(src, Path(temp_dir.name))
+                if not page_paths:
+                    print("[오류] 문서에서 지면 이미지를 추출하지 못했습니다.", file=sys.stderr)
+                    sys.exit(2)
+                target = page_paths[0]
+                if len(page_paths) > 1:
+                    print(f"[안내] 다중 페이지 문서 중 첫 지면만 검출합니다: {target.name}")
+            else:
+                target = src
+
+            detector = PPDocLayoutV4Detector(
+                model_id=args.model or PADDLE_LAYOUT_MODEL,
+                threshold=float(args.threshold),
+                mock_mode=bool(args.mock),
+            )
+            with Image.open(target) as im:
+                rgb = im.convert("RGB")
+                result = detector.detect(rgb)
+                overlay, marks = render_som_overlay(rgb, result, max_dim=2400)
+                overlay_path = Path(args.overlay_out)
+                overlay_path.parent.mkdir(parents=True, exist_ok=True)
+                overlay.save(overlay_path, format="JPEG", quality=88)
+                if args.json_out:
+                    json_path = Path(args.json_out)
+                    json_path.parent.mkdir(parents=True, exist_ok=True)
+                    json_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
+                rgb.close()
+                overlay.close()
+
+            print(
+                f"[레이아웃 검출 완료] 모델={detector.model_id} | 블록 {len(result.blocks)}개 | "
+                f"괘선 {len(result.rule_lines.horizontal_lines)}x{len(result.rule_lines.vertical_lines)} | "
+                f"SoM 마크 {len(marks)}개"
+            )
+            print(f" - 오버레이: {Path(args.overlay_out)}")
+            if args.json_out:
+                print(f" - JSON    : {Path(args.json_out)}")
+        finally:
+            if temp_dir is not None:
+                temp_dir.cleanup()
+
+    elif args.command == "serve":
         from gp_newspaper_ocr.launcher import run_serve
 
         sys.exit(run_serve(model=args.model, profile=args.profile, port=args.port, no_llm=args.no_llm))

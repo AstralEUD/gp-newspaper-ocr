@@ -8,6 +8,20 @@ from typing import Dict, List, Literal, Tuple
 
 DEFAULT_V2_PROFILE = "v2-100k"
 COMMERCIAL_VERIFIER_MODEL = "naver-hyperclovax/HyperCLOVAX-SEED-Think-32B"
+
+# 2026-12 기준 최신 공개 모델 ID (vLLM/Transformers에서 실제 사용하는 HF repo)
+PADDLE_LAYOUT_MODEL = "PaddlePaddle/PP-DocLayoutV4_safetensors"
+PADDLE_OCR_MODEL = "PaddlePaddle/PaddleOCR-VL-1.8"
+QWEN4_MOE_FP8 = "Qwen/Qwen4-35B-A3B-FP8"
+QWEN4_MOE_BF16 = "Qwen/Qwen4-35B-A3B"
+QWEN38_FLASH_NEXT_FP8 = "Qwen/Qwen3.8-Flash-Next-FP8"
+QWEN38_FLASH_NEXT_BF16 = "Qwen/Qwen3.8-Flash-Next"
+QWEN38_27B_FP8 = "Qwen/Qwen3.8-27B-FP8"
+QWEN38_27B_BF16 = "Qwen/Qwen3.8-27B"
+QWEN35_9B = "Qwen/Qwen3.5-9B"
+QWEN35_4B = "Qwen/Qwen3.5-4B"
+EXAONE_VERIFIER_FP8 = "LGAI-EXAONE/EXAONE-4.5-33B-FP8"
+EXAONE_VERIFIER_BF16 = "LGAI-EXAONE/EXAONE-4.5-33B"
 V2_STAGE_ORDER: Tuple[str, ...] = (
     "stage1a_layout",
     "stage1a_visual",
@@ -19,6 +33,14 @@ V2_STAGE_ORDER: Tuple[str, ...] = (
 
 _VALID_PARALLEL_MODES = {"dp2", "tp2", "single", "local_cv"}
 _VALID_DTYPES = {"fp8", "bfloat16", "float16", "half", "auto", "float32"}
+
+# vLLM 요구사항 메모:
+# - Qwen4-35B-A3B-FP8 등 Qwen4 계열은 vLLM>=0.34.0 및 최신 transformers(>=5.25.0)가 필요합니다.
+# - `--kv-cache-dtype nvfp4`는 NVIDIA Blackwell(CC 10.0+)급 GPU에서만 유효하며,
+#   Hopper(CC 8.9) 미만에서는 vllm_controller가 자동으로 해당 플래그를 제거합니다.
+# - `--attention-config.indexer_kv_dtype fp8`은 attention indexer KV 캐시 dtype을 지정하며
+#   FP8 KV 캐시를 지원하는 vLLM 빌드(대략 >= 0.34.0)와 CC >= 8.9 GPU를 전제로 합니다.
+#   지원하지 않는 환경에서는 위 플래그가 자동 제거됩니다.
 
 
 @dataclass
@@ -99,34 +121,56 @@ def _build_50k_stages() -> Dict[str, StageModelSpec]:
     return {
         "stage1a_layout": StageModelSpec(
             stage_id="stage1a_layout",
-            role="Deterministic layout block detection (PP-DocLayoutV3 + OpenCV rule lines)",
-            repo_id="PaddlePaddle/PP-DocLayoutV3_safetensors",
+            role="Deterministic layout block detection (PP-DocLayoutV4 + OpenCV rule lines)",
+            repo_id=PADDLE_LAYOUT_MODEL,
             parallel_mode="local_cv",
             dtype="float32",
             guided_json=False,
         ),
         "stage1a_visual": StageModelSpec(
             stage_id="stage1a_visual",
-            role="Visual asset vs inverted text banner refinement",
-            repo_id="Qwen/Qwen3.8-27B-FP8",
+            role="Visual asset vs inverted text banner refinement (Qwen4 MoE FP8)",
+            repo_id=QWEN4_MOE_FP8,
             parallel_mode="dp2",
             dtype="fp8",
+            max_model_len=32768,
+            gpu_memory_utilization=0.90,
             temperature=0.0,
             guided_json=True,
+            extra_vllm_args=[
+                "--kv-cache-dtype",
+                "nvfp4",
+                "--attention-config.indexer_kv_dtype",
+                "fp8",
+                "--disable-flashinfer-autotune",
+                "--max-num-seqs",
+                "8",
+            ],
         ),
         "stage1b_grouping": StageModelSpec(
             stage_id="stage1b_grouping",
-            role="SoM article grouping, reading order, and standalone separation",
-            repo_id="Qwen/Qwen3.8-27B-FP8",
+            role="SoM article grouping, reading order, and standalone separation (Qwen4 MoE FP8)",
+            repo_id=QWEN4_MOE_FP8,
             parallel_mode="dp2",
             dtype="fp8",
+            max_model_len=32768,
+            gpu_memory_utilization=0.90,
             temperature=0.0,
             guided_json=True,
+            extra_vllm_args=[
+                "--kv-cache-dtype",
+                "nvfp4",
+                "--attention-config.indexer_kv_dtype",
+                "fp8",
+                "--disable-flashinfer-autotune",
+                "--max-num-seqs",
+                "8",
+            ],
         ),
         "stage2a_draft": StageModelSpec(
             stage_id="stage2a_draft",
-            role="Fast anti-hallucination raw OCR draft per crop",
-            repo_id="PaddlePaddle/PaddleOCR-VL-1.6",
+            role="Fast anti-hallucination raw OCR draft per crop (PaddleOCR-VL-1.8)",
+            repo_id=PADDLE_OCR_MODEL,
             parallel_mode="dp2",
             dtype="bfloat16",
             temperature=0.0,
@@ -141,17 +185,28 @@ def _build_50k_stages() -> Dict[str, StageModelSpec]:
         ),
         "stage2b_ocr": StageModelSpec(
             stage_id="stage2b_ocr",
-            role="Precision crop OCR transcription anchored to Stage 2-A draft",
-            repo_id="Qwen/Qwen3.8-27B-FP8",
+            role="Precision crop OCR transcription anchored to Stage 2-A draft (Qwen4 MoE FP8)",
+            repo_id=QWEN4_MOE_FP8,
             parallel_mode="dp2",
             dtype="fp8",
+            max_model_len=32768,
+            gpu_memory_utilization=0.90,
             temperature=0.0,
             guided_json=True,
+            extra_vllm_args=[
+                "--kv-cache-dtype",
+                "nvfp4",
+                "--attention-config.indexer_kv_dtype",
+                "fp8",
+                "--disable-flashinfer-autotune",
+                "--max-num-seqs",
+                "8",
+            ],
         ),
         "stage3_verify": StageModelSpec(
             stage_id="stage3_verify",
             role="Visual-grounded snippet patch verification preserving historical orthography",
-            repo_id="LGAI-EXAONE/EXAONE-4.5-33B-FP8",
+            repo_id=EXAONE_VERIFIER_FP8,
             parallel_mode="dp2",
             dtype="fp8",
             temperature=0.0,
@@ -164,34 +219,56 @@ def _build_100k_stages() -> Dict[str, StageModelSpec]:
     return {
         "stage1a_layout": StageModelSpec(
             stage_id="stage1a_layout",
-            role="Deterministic layout block detection (PP-DocLayoutV3 + OpenCV rule lines)",
-            repo_id="PaddlePaddle/PP-DocLayoutV3_safetensors",
+            role="Deterministic layout block detection (PP-DocLayoutV4 + OpenCV rule lines)",
+            repo_id=PADDLE_LAYOUT_MODEL,
             parallel_mode="local_cv",
             dtype="float32",
             guided_json=False,
         ),
         "stage1a_visual": StageModelSpec(
             stage_id="stage1a_visual",
-            role="Visual asset vs inverted text banner refinement",
-            repo_id="Qwen/Qwen3.8-27B-FP8",
+            role="Visual asset vs inverted text banner refinement (Qwen4 MoE FP8)",
+            repo_id=QWEN4_MOE_FP8,
             parallel_mode="dp2",
             dtype="fp8",
+            max_model_len=32768,
+            gpu_memory_utilization=0.90,
             temperature=0.0,
             guided_json=True,
+            extra_vllm_args=[
+                "--kv-cache-dtype",
+                "nvfp4",
+                "--attention-config.indexer_kv_dtype",
+                "fp8",
+                "--disable-flashinfer-autotune",
+                "--max-num-seqs",
+                "8",
+            ],
         ),
         "stage1b_grouping": StageModelSpec(
             stage_id="stage1b_grouping",
-            role="SoM article grouping, reading order, and standalone separation",
-            repo_id="Qwen/Qwen3.5-122B-A10B-FP8",
-            parallel_mode="tp2",
+            role="SoM article grouping, reading order, and standalone separation (Qwen4 MoE FP8)",
+            repo_id=QWEN4_MOE_FP8,
+            parallel_mode="dp2",
             dtype="fp8",
+            max_model_len=32768,
+            gpu_memory_utilization=0.90,
             temperature=0.0,
             guided_json=True,
+            extra_vllm_args=[
+                "--kv-cache-dtype",
+                "nvfp4",
+                "--attention-config.indexer_kv_dtype",
+                "fp8",
+                "--disable-flashinfer-autotune",
+                "--max-num-seqs",
+                "8",
+            ],
         ),
         "stage2a_draft": StageModelSpec(
             stage_id="stage2a_draft",
-            role="Fast anti-hallucination raw OCR draft per crop",
-            repo_id="PaddlePaddle/PaddleOCR-VL-1.6",
+            role="Fast anti-hallucination raw OCR draft per crop (PaddleOCR-VL-1.8)",
+            repo_id=PADDLE_OCR_MODEL,
             parallel_mode="dp2",
             dtype="bfloat16",
             temperature=0.0,
@@ -206,17 +283,28 @@ def _build_100k_stages() -> Dict[str, StageModelSpec]:
         ),
         "stage2b_ocr": StageModelSpec(
             stage_id="stage2b_ocr",
-            role="Precision crop OCR transcription anchored to Stage 2-A draft",
-            repo_id="Qwen/Qwen3.8-27B",
+            role="Precision crop OCR transcription anchored to Stage 2-A draft (Qwen4 MoE FP8)",
+            repo_id=QWEN4_MOE_FP8,
             parallel_mode="dp2",
-            dtype="bfloat16",
+            dtype="fp8",
+            max_model_len=32768,
+            gpu_memory_utilization=0.90,
             temperature=0.0,
             guided_json=True,
+            extra_vllm_args=[
+                "--kv-cache-dtype",
+                "nvfp4",
+                "--attention-config.indexer_kv_dtype",
+                "fp8",
+                "--disable-flashinfer-autotune",
+                "--max-num-seqs",
+                "8",
+            ],
         ),
         "stage3_verify": StageModelSpec(
             stage_id="stage3_verify",
             role="Visual-grounded snippet patch verification preserving historical orthography",
-            repo_id="LGAI-EXAONE/EXAONE-4.5-33B",
+            repo_id=EXAONE_VERIFIER_BF16,
             parallel_mode="dp2",
             dtype="bfloat16",
             max_model_len=8192,
@@ -246,12 +334,17 @@ def _build_commercial_stages() -> Dict[str, StageModelSpec]:
 
 
 def _build_24g_stages() -> Dict[str, StageModelSpec]:
-    """단일 24GB GPU(RTX PRO 4000 24GB / RTX 4090 / L4) 시스템 실험·검증용 경량 모델 스테이지."""
+    """단일 24GB GPU(RTX PRO 4000 24GB / RTX 4090 / L4) 시스템 실험·검증용 경량 모델 스테이지.
+
+    모든 단계가 Qwen3.5-9B/PaddleOCR-VL-1.8 등 상업적 이용이 허용된 모델만 사용하므로
+    프로파일 `commercial_safe=True`가 유지됩니다. Qwen4/nvfp4/indexer_kv_dtype 플래그는
+    이 프로파일에서는 사용하지 않습니다(24GB VRAM 및 vLLM 버전 제약).
+    """
     return {
         "stage1a_layout": StageModelSpec(
             stage_id="stage1a_layout",
-            role="Deterministic layout block detection (PP-DocLayoutV3 + OpenCV rule lines)",
-            repo_id="PaddlePaddle/PP-DocLayoutV3_safetensors",
+            role="Deterministic layout block detection (PP-DocLayoutV4 + OpenCV rule lines)",
+            repo_id=PADDLE_LAYOUT_MODEL,
             parallel_mode="local_cv",
             dtype="float32",
             guided_json=False,
@@ -259,7 +352,7 @@ def _build_24g_stages() -> Dict[str, StageModelSpec]:
         "stage1a_visual": StageModelSpec(
             stage_id="stage1a_visual",
             role="Visual asset vs inverted text banner refinement (24GB single-GPU)",
-            repo_id="Qwen/Qwen3.5-9B",
+            repo_id=QWEN35_9B,
             parallel_mode="single",
             dtype="bfloat16",
             max_model_len=8192,
@@ -271,7 +364,7 @@ def _build_24g_stages() -> Dict[str, StageModelSpec]:
         "stage1b_grouping": StageModelSpec(
             stage_id="stage1b_grouping",
             role="SoM article grouping, reading order, and standalone separation (24GB single-GPU)",
-            repo_id="Qwen/Qwen3.5-9B",
+            repo_id=QWEN35_9B,
             parallel_mode="single",
             dtype="bfloat16",
             max_model_len=8192,
@@ -283,7 +376,7 @@ def _build_24g_stages() -> Dict[str, StageModelSpec]:
         "stage2a_draft": StageModelSpec(
             stage_id="stage2a_draft",
             role="Fast anti-hallucination raw OCR draft per crop (24GB single-GPU)",
-            repo_id="PaddlePaddle/PaddleOCR-VL-1.6",
+            repo_id=PADDLE_OCR_MODEL,
             parallel_mode="single",
             dtype="bfloat16",
             max_model_len=8192,
@@ -301,7 +394,7 @@ def _build_24g_stages() -> Dict[str, StageModelSpec]:
         "stage2b_ocr": StageModelSpec(
             stage_id="stage2b_ocr",
             role="Precision crop OCR transcription anchored to Stage 2-A draft (24GB single-GPU)",
-            repo_id="Qwen/Qwen3.5-9B",
+            repo_id=QWEN35_9B,
             parallel_mode="single",
             dtype="bfloat16",
             max_model_len=8192,
@@ -313,7 +406,7 @@ def _build_24g_stages() -> Dict[str, StageModelSpec]:
         "stage3_verify": StageModelSpec(
             stage_id="stage3_verify",
             role="Visual-grounded snippet patch verification preserving historical orthography (24GB single-GPU)",
-            repo_id="Qwen/Qwen3.5-9B",
+            repo_id=QWEN35_9B,
             parallel_mode="single",
             dtype="bfloat16",
             max_model_len=8192,
@@ -330,8 +423,8 @@ def _build_colab_t4_stages() -> Dict[str, StageModelSpec]:
     return {
         "stage1a_layout": StageModelSpec(
             stage_id="stage1a_layout",
-            role="Deterministic layout block detection (PP-DocLayoutV3 + OpenCV rule lines)",
-            repo_id="PaddlePaddle/PP-DocLayoutV3_safetensors",
+            role="Deterministic layout block detection (PP-DocLayoutV4 + OpenCV rule lines)",
+            repo_id=PADDLE_LAYOUT_MODEL,
             parallel_mode="local_cv",
             dtype="float32",
             guided_json=False,
@@ -339,7 +432,7 @@ def _build_colab_t4_stages() -> Dict[str, StageModelSpec]:
         "stage1a_visual": StageModelSpec(
             stage_id="stage1a_visual",
             role="Visual asset vs inverted text banner refinement (Colab T4 16GB FP16)",
-            repo_id="Qwen/Qwen3.5-4B",
+            repo_id=QWEN35_4B,
             parallel_mode="single",
             dtype="float16",
             max_model_len=8192,
@@ -351,7 +444,7 @@ def _build_colab_t4_stages() -> Dict[str, StageModelSpec]:
         "stage1b_grouping": StageModelSpec(
             stage_id="stage1b_grouping",
             role="SoM article grouping, reading order, and standalone separation (Colab T4 16GB FP16)",
-            repo_id="Qwen/Qwen3.5-4B",
+            repo_id=QWEN35_4B,
             parallel_mode="single",
             dtype="float16",
             max_model_len=8192,
@@ -363,7 +456,7 @@ def _build_colab_t4_stages() -> Dict[str, StageModelSpec]:
         "stage2a_draft": StageModelSpec(
             stage_id="stage2a_draft",
             role="Fast anti-hallucination raw OCR draft per crop (Colab T4 16GB FP16)",
-            repo_id="PaddlePaddle/PaddleOCR-VL-1.6",
+            repo_id=PADDLE_OCR_MODEL,
             parallel_mode="single",
             dtype="float16",
             max_model_len=6144,
@@ -382,7 +475,7 @@ def _build_colab_t4_stages() -> Dict[str, StageModelSpec]:
         "stage2b_ocr": StageModelSpec(
             stage_id="stage2b_ocr",
             role="Precision crop OCR transcription anchored to Stage 2-A draft (Colab T4 16GB FP16)",
-            repo_id="Qwen/Qwen3.5-4B",
+            repo_id=QWEN35_4B,
             parallel_mode="single",
             dtype="float16",
             max_model_len=8192,
@@ -394,7 +487,7 @@ def _build_colab_t4_stages() -> Dict[str, StageModelSpec]:
         "stage3_verify": StageModelSpec(
             stage_id="stage3_verify",
             role="Visual-grounded snippet patch verification preserving historical orthography (Colab T4 16GB FP16)",
-            repo_id="Qwen/Qwen3.5-4B",
+            repo_id=QWEN35_4B,
             parallel_mode="single",
             dtype="float16",
             max_model_len=8192,
@@ -407,12 +500,12 @@ def _build_colab_t4_stages() -> Dict[str, StageModelSpec]:
 
 
 def _build_colab_a100_40g_stages() -> Dict[str, StageModelSpec]:
-    """Google Colab A100 40GB 단일 GPU 스테이지 (Qwen3.8-27B-FP8 Marlin + Qwen3.5-9B BF16)."""
+    """Google Colab A100 40GB 단일 GPU 스테이지 (Qwen3.8-27B-FP8 + PaddleOCR-VL-1.8 + Qwen3.5-9B BF16)."""
     return {
         "stage1a_layout": StageModelSpec(
             stage_id="stage1a_layout",
-            role="Deterministic layout block detection (PP-DocLayoutV3 + OpenCV rule lines)",
-            repo_id="PaddlePaddle/PP-DocLayoutV3_safetensors",
+            role="Deterministic layout block detection (PP-DocLayoutV4 + OpenCV rule lines)",
+            repo_id=PADDLE_LAYOUT_MODEL,
             parallel_mode="local_cv",
             dtype="float32",
             guided_json=False,
@@ -420,7 +513,7 @@ def _build_colab_a100_40g_stages() -> Dict[str, StageModelSpec]:
         "stage1a_visual": StageModelSpec(
             stage_id="stage1a_visual",
             role="Visual asset vs inverted text banner refinement (Colab A100 40GB)",
-            repo_id="Qwen/Qwen3.8-27B-FP8",
+            repo_id=QWEN38_27B_FP8,
             parallel_mode="single",
             dtype="fp8",
             max_model_len=12288,
@@ -432,7 +525,7 @@ def _build_colab_a100_40g_stages() -> Dict[str, StageModelSpec]:
         "stage1b_grouping": StageModelSpec(
             stage_id="stage1b_grouping",
             role="SoM article grouping, reading order, and standalone separation (Colab A100 40GB)",
-            repo_id="Qwen/Qwen3.8-27B-FP8",
+            repo_id=QWEN38_27B_FP8,
             parallel_mode="single",
             dtype="fp8",
             max_model_len=12288,
@@ -444,7 +537,7 @@ def _build_colab_a100_40g_stages() -> Dict[str, StageModelSpec]:
         "stage2a_draft": StageModelSpec(
             stage_id="stage2a_draft",
             role="Fast anti-hallucination raw OCR draft per crop (Colab A100 40GB)",
-            repo_id="PaddlePaddle/PaddleOCR-VL-1.6",
+            repo_id=PADDLE_OCR_MODEL,
             parallel_mode="single",
             dtype="bfloat16",
             max_model_len=12288,
@@ -462,7 +555,7 @@ def _build_colab_a100_40g_stages() -> Dict[str, StageModelSpec]:
         "stage2b_ocr": StageModelSpec(
             stage_id="stage2b_ocr",
             role="Precision crop OCR transcription anchored to Stage 2-A draft (Colab A100 40GB)",
-            repo_id="Qwen/Qwen3.8-27B-FP8",
+            repo_id=QWEN38_27B_FP8,
             parallel_mode="single",
             dtype="fp8",
             max_model_len=12288,
@@ -474,7 +567,7 @@ def _build_colab_a100_40g_stages() -> Dict[str, StageModelSpec]:
         "stage3_verify": StageModelSpec(
             stage_id="stage3_verify",
             role="Visual-grounded snippet patch verification preserving historical orthography (Colab A100 40GB)",
-            repo_id="Qwen/Qwen3.5-9B",
+            repo_id=QWEN35_9B,
             parallel_mode="single",
             dtype="bfloat16",
             max_model_len=12288,
@@ -487,12 +580,12 @@ def _build_colab_a100_40g_stages() -> Dict[str, StageModelSpec]:
 
 
 def _build_colab_a100_80g_stages() -> Dict[str, StageModelSpec]:
-    """Google Colab A100 80GB / H100 / G4 단일 GPU 고정밀 스테이지 (Qwen3.8-27B BF16 + EXAONE-4.5-33B BF16)."""
+    """Google Colab A100 80GB / H100 / G4 단일 GPU 고정밀 스테이지 (Qwen3.8-27B BF16 + PaddleOCR-VL-1.8 + EXAONE-4.5-33B BF16)."""
     return {
         "stage1a_layout": StageModelSpec(
             stage_id="stage1a_layout",
-            role="Deterministic layout block detection (PP-DocLayoutV3 + OpenCV rule lines)",
-            repo_id="PaddlePaddle/PP-DocLayoutV3_safetensors",
+            role="Deterministic layout block detection (PP-DocLayoutV4 + OpenCV rule lines)",
+            repo_id=PADDLE_LAYOUT_MODEL,
             parallel_mode="local_cv",
             dtype="float32",
             guided_json=False,
@@ -500,7 +593,7 @@ def _build_colab_a100_80g_stages() -> Dict[str, StageModelSpec]:
         "stage1a_visual": StageModelSpec(
             stage_id="stage1a_visual",
             role="Visual asset vs inverted text banner refinement (Colab A100 80GB)",
-            repo_id="Qwen/Qwen3.8-27B",
+            repo_id=QWEN38_27B_BF16,
             parallel_mode="single",
             dtype="bfloat16",
             max_model_len=16384,
@@ -511,7 +604,7 @@ def _build_colab_a100_80g_stages() -> Dict[str, StageModelSpec]:
         "stage1b_grouping": StageModelSpec(
             stage_id="stage1b_grouping",
             role="SoM article grouping, reading order, and standalone separation (Colab A100 80GB)",
-            repo_id="Qwen/Qwen3.8-27B",
+            repo_id=QWEN38_27B_BF16,
             parallel_mode="single",
             dtype="bfloat16",
             max_model_len=16384,
@@ -522,7 +615,7 @@ def _build_colab_a100_80g_stages() -> Dict[str, StageModelSpec]:
         "stage2a_draft": StageModelSpec(
             stage_id="stage2a_draft",
             role="Fast anti-hallucination raw OCR draft per crop (Colab A100 80GB)",
-            repo_id="PaddlePaddle/PaddleOCR-VL-1.6",
+            repo_id=PADDLE_OCR_MODEL,
             parallel_mode="single",
             dtype="bfloat16",
             max_model_len=16384,
@@ -540,7 +633,7 @@ def _build_colab_a100_80g_stages() -> Dict[str, StageModelSpec]:
         "stage2b_ocr": StageModelSpec(
             stage_id="stage2b_ocr",
             role="Precision crop OCR transcription anchored to Stage 2-A draft (Colab A100 80GB)",
-            repo_id="Qwen/Qwen3.8-27B",
+            repo_id=QWEN38_27B_BF16,
             parallel_mode="single",
             dtype="bfloat16",
             max_model_len=16384,
@@ -551,7 +644,7 @@ def _build_colab_a100_80g_stages() -> Dict[str, StageModelSpec]:
         "stage3_verify": StageModelSpec(
             stage_id="stage3_verify",
             role="Visual-grounded snippet patch verification preserving historical orthography (Colab A100 80GB)",
-            repo_id="LGAI-EXAONE/EXAONE-4.5-33B",
+            repo_id=EXAONE_VERIFIER_BF16,
             parallel_mode="single",
             dtype="bfloat16",
             max_model_len=8192,
@@ -563,52 +656,154 @@ def _build_colab_a100_80g_stages() -> Dict[str, StageModelSpec]:
     }
 
 
+def _build_flash_next_stages() -> Dict[str, StageModelSpec]:
+    """실험용: Qwen3.8-Flash-Next(125B/6B active + 51B N-gram)를 2x H100 80GB TP=2로 서빙합니다.
+
+    N-gram/PLE 51B 테이블은 host RAM으로 offload하므로 최소 51GB 이상의 시스템 RAM이 필요합니다.
+    vLLM 공식 검증 구성은 4x H100/GB300/TEP4이므로, 2x H100 TP=2는 실험적 구성입니다.
+    """
+    flash_next_args = [
+        "--enable-expert-parallel",
+        "--moe-backend",
+        "triton",
+        "--max-num-seqs",
+        "8",
+        "--enable-prefix-caching",
+        "--kv-cache-dtype",
+        "fp8",
+        "--attention-config.indexer_kv_dtype",
+        "fp8",
+        "--engram-config",
+        '{"cpu_offload": true}',
+    ]
+    return {
+        "stage1a_layout": StageModelSpec(
+            stage_id="stage1a_layout",
+            role="Deterministic layout block detection (PP-DocLayoutV4 + OpenCV rule lines)",
+            repo_id=PADDLE_LAYOUT_MODEL,
+            parallel_mode="local_cv",
+            dtype="float32",
+            guided_json=False,
+        ),
+        "stage1a_visual": StageModelSpec(
+            stage_id="stage1a_visual",
+            role="Visual asset vs inverted text banner refinement (Qwen3.8-Flash-Next FP8)",
+            repo_id=QWEN38_FLASH_NEXT_FP8,
+            parallel_mode="tp2",
+            dtype="fp8",
+            max_model_len=32768,
+            gpu_memory_utilization=0.92,
+            temperature=0.0,
+            guided_json=True,
+            extra_vllm_args=list(flash_next_args),
+        ),
+        "stage1b_grouping": StageModelSpec(
+            stage_id="stage1b_grouping",
+            role="SoM article grouping, reading order, and standalone separation (Qwen3.8-Flash-Next FP8)",
+            repo_id=QWEN38_FLASH_NEXT_FP8,
+            parallel_mode="tp2",
+            dtype="fp8",
+            max_model_len=32768,
+            gpu_memory_utilization=0.92,
+            temperature=0.0,
+            guided_json=True,
+            extra_vllm_args=list(flash_next_args),
+        ),
+        "stage2a_draft": StageModelSpec(
+            stage_id="stage2a_draft",
+            role="Fast anti-hallucination raw OCR draft per crop (PaddleOCR-VL-1.8)",
+            repo_id=PADDLE_OCR_MODEL,
+            parallel_mode="dp2",
+            dtype="bfloat16",
+            temperature=0.0,
+            guided_json=False,
+            extra_vllm_args=[
+                "--no-enable-prefix-caching",
+                "--mm-processor-cache-gb",
+                "0",
+                "--max-num-batched-tokens",
+                "16384",
+            ],
+        ),
+        "stage2b_ocr": StageModelSpec(
+            stage_id="stage2b_ocr",
+            role="Precision crop OCR transcription anchored to Stage 2-A draft (Qwen3.8-Flash-Next FP8)",
+            repo_id=QWEN38_FLASH_NEXT_FP8,
+            parallel_mode="tp2",
+            dtype="fp8",
+            max_model_len=32768,
+            gpu_memory_utilization=0.92,
+            temperature=0.0,
+            guided_json=True,
+            extra_vllm_args=list(flash_next_args),
+        ),
+        "stage3_verify": StageModelSpec(
+            stage_id="stage3_verify",
+            role="Visual-grounded snippet patch verification preserving historical orthography",
+            repo_id=EXAONE_VERIFIER_BF16,
+            parallel_mode="dp2",
+            dtype="bfloat16",
+            max_model_len=8192,
+            gpu_memory_utilization=0.92,
+            temperature=0.0,
+            guided_json=True,
+            extra_vllm_args=["--kv-cache-dtype", "fp8", "--max-num-seqs", "4"],
+        ),
+    }
+
+
 V2_PROFILES: Dict[str, V2ProfileConfig] = {
     "v2-50k": V2ProfileConfig(
         name="v2-50k",
-        description="5만 면 이상 대량 고속 처리용 FP8/DP2 최적화 프로파일",
+        description="5만 면 이상 대량 고속 처리용 Qwen4-35B-A3B-FP8 / PaddleOCR-VL-1.8 / EXAONE-4.5-33B-FP8 DP2 프로파일",
         commercial_safe=False,
         stages=_build_50k_stages(),
     ),
     "v2-100k": V2ProfileConfig(
         name="v2-100k",
-        description="최고 정확도 2x H100(80GB) TP2/BF16 표준 프로파일",
+        description="최고 정확도 2x H100(80GB) 표준 프로파일 (Qwen4-35B-A3B-FP8 DP2 + PaddleOCR-VL-1.8 + EXAONE-4.5-33B BF16)",
         commercial_safe=False,
         stages=_build_100k_stages(),
     ),
+    "v2-flash-next": V2ProfileConfig(
+        name="v2-flash-next",
+        description="실험용 2x H100(80GB) Qwen3.8-Flash-Next-FP8 TP=2 프로파일 (N-gram 51B host offload, 51GB+ 시스템 RAM 필요)",
+        commercial_safe=False,
+        stages=_build_flash_next_stages(),
+    ),
     "v2-commercial": V2ProfileConfig(
         name="v2-commercial",
-        description="상업적 이용 허용 모델(HyperCLOVAX-SEED-Think-32B) 교열 프로파일",
+        description="상업적 이용 허용 모델(HyperCLOVAX-SEED-Think-32B) 교열 + Qwen4-35B-A3B-FP8 프로파일",
         commercial_safe=True,
         stages=_build_commercial_stages(),
     ),
     "v2-24g": V2ProfileConfig(
         name="v2-24g",
-        description="단일 24GB GPU(RTX PRO 4000 / RTX 4090 / L4) 시스템 실험·검증용 경량 프로파일 (Qwen3.5-9B + PaddleOCR-VL-1.6)",
+        description="단일 24GB GPU(RTX PRO 4000 / RTX 4090 / L4) 시스템 실험·검증용 경량 프로파일 (Qwen3.5-9B + PaddleOCR-VL-1.8)",
         commercial_safe=True,
         stages=_build_24g_stages(),
     ),
     "v2-colab-t4": V2ProfileConfig(
         name="v2-colab-t4",
-        description="Google Colab T4(16GB, FP16 전용) 샘플 실험용 초경량 프로파일 (Qwen3.5-4B + PaddleOCR-VL-1.6)",
+        description="Google Colab T4(16GB, FP16 전용) 샘플 실험용 초경량 프로파일 (Qwen3.5-4B + PaddleOCR-VL-1.8)",
         commercial_safe=True,
         stages=_build_colab_t4_stages(),
     ),
     "v2-colab-l4": V2ProfileConfig(
         name="v2-colab-l4",
-        description="Google Colab L4(24GB, Ada) 검증·튜닝용 경량 프로파일 (Qwen3.5-9B + PaddleOCR-VL-1.6)",
+        description="Google Colab L4(24GB, Ada) 검증·튜닝용 경량 프로파일 (Qwen3.5-9B + PaddleOCR-VL-1.8)",
         commercial_safe=True,
         stages=_build_24g_stages(),
     ),
     "v2-colab-a100-40g": V2ProfileConfig(
         name="v2-colab-a100-40g",
-        description="Google Colab A100 40GB 단일 GPU 고정밀 검증 프로파일 (Qwen3.8-27B-FP8 + Qwen3.5-9B)",
+        description="Google Colab A100 40GB 단일 GPU 고정밀 검증 프로파일 (Qwen3.8-27B-FP8 + PaddleOCR-VL-1.8 + Qwen3.5-9B)",
         commercial_safe=True,
         stages=_build_colab_a100_40g_stages(),
     ),
     "v2-colab-a100-80g": V2ProfileConfig(
         name="v2-colab-a100-80g",
-        description="Google Colab A100 80GB 단일 GPU 풀스케일 검증 프로파일 (Qwen3.8-27B BF16 + EXAONE-4.5-33B BF16)",
+        description="Google Colab A100 80GB 단일 GPU 풀스케일 검증 프로파일 (Qwen3.8-27B BF16 + PaddleOCR-VL-1.8 + EXAONE-4.5-33B BF16)",
         commercial_safe=False,
         stages=_build_colab_a100_80g_stages(),
     ),
@@ -628,6 +823,9 @@ _PROFILE_ALIASES = {
     "a100-40g": "v2-colab-a100-40g",
     "colab-a100-80g": "v2-colab-a100-80g",
     "a100-80g": "v2-colab-a100-80g",
+    "flash-next": "v2-flash-next",
+    "qwen3.8-flash-next": "v2-flash-next",
+    "v2-qwen38-flash-next": "v2-flash-next",
 }
 
 

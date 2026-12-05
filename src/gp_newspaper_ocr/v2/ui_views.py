@@ -552,10 +552,10 @@ def render_v2_batch_control_and_remote_center(
 
     phase_labels = {
         "all": "all (1A→1B→2A→2B→3 전체 순차)",
-        "1a": "1a (PP-DocLayoutV3 + 시각자산 보정)",
+        "1a": "1a (PP-DocLayoutV4 + 시각자산 보정)",
         "1b": "1b (SoM 기사 그룹핑 · 크롭)",
-        "2a": "2a (PaddleOCR-VL-1.6 1차 초안)",
-        "2b": "2b (Qwen3.8-27B 정밀 전사)",
+        "2a": "2a (PaddleOCR-VL-1.8 1차 초안)",
+        "2b": "2b (Qwen4 / Qwen3.8 정밀 전사)",
         "3": "3 (EXAONE / HyperCLOVAX 시각 교열)",
     }
 
@@ -592,10 +592,10 @@ def render_v2_batch_control_and_remote_center(
     o_c1, o_c2, o_c3, o_c4 = st.columns(4)
     with o_c1:
         sel_real_1a = st.checkbox(
-            "PP-DocLayoutV3 실제 검출 (Mock 시)",
+            "PP-DocLayoutV4 실제 검출 (Mock 시)",
             value=False,
             key="chk_v2_real_stage1a",
-            help="Mock 시뮬레이션 모드에서도 1단계 레이아웃 검출은 실제 PP-DocLayoutV3/괘선 분석을 실행합니다.",
+            help="Mock 시뮬레이션 모드에서도 1단계 레이아웃 검출은 실제 PP-DocLayoutV4/괘선 분석을 실행합니다.",
         )
     with o_c2:
         sel_mock = st.checkbox(
@@ -1028,7 +1028,7 @@ def render_v2_qa_staging_inspector(
 
         t_c1, t_c2, t_c3 = st.columns(3)
         with t_c1:
-            st.caption(f"Stage 2-A PaddleOCR-VL-1.6 초안 ({len(s2a_text):,}자)")
+            st.caption(f"Stage 2-A PaddleOCR-VL-1.8 초안 ({len(s2a_text):,}자)")
             st.text_area(
                 "Stage 2-A 초안",
                 value=s2a_text or "(기록 없음)",
@@ -1038,7 +1038,7 @@ def render_v2_qa_staging_inspector(
                 label_visibility="collapsed",
             )
         with t_c2:
-            st.caption(f"Stage 2-B Qwen3.8-27B 정밀 전사 ({len(s2b_text):,}자)")
+            st.caption(f"Stage 2-B 정밀 전사 ({len(s2b_text):,}자)")
             st.text_area(
                 "Stage 2-B 정밀 전사",
                 value=s2b_text or "(기록 없음)",

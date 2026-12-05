@@ -24,14 +24,31 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+test = [
+    "pytest>=8.0.0",
+    "pytest-cov>=4.0.0",
+    "reportlab>=4.0.0",
+    "anyio>=4.0.0",
+]
 dev = [
-    "pytest>=7.0.0",
+    "pytest>=8.0.0",
     "pytest-cov>=4.0.0",
     "reportlab>=4.0.0",
     "anyio>=4.0.0",
 ]
 gpu-win = [
     "onnxruntime-directml>=1.20.0",
+]
+v2-gpu = [
+    "vllm>=0.34.0",
+    "transformers>=5.25.0",
+    "torch",
+    "torchvision",
+    "opencv-python-headless>=4.8.0",
+    "safetensors>=0.4.0",
+    "accelerate>=0.27.0",
+    "zstandard>=0.22.0",
+    "huggingface-hub>=0.23.0",
 ]
 
 [project.scripts]

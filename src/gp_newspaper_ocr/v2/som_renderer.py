@@ -1,8 +1,8 @@
 """V2 Stage 1-B: Set-of-Mark (SoM) 오버레이 렌더링, VLM 기사/읽기순서 그룹핑 및 Stage-2 크롭 매니페스트 생성.
 
-Stage 1-A(PP-DocLayoutV3 + 괘선 + 시각자산 검증)의 블록들 위에 고대비 번호 마크([T01], [B01], [V01], [C01], [A01])를
+Stage 1-A(PP-DocLayoutV4 + 괘선 + 시각자산 검증)의 블록들 위에 고대비 번호 마크([T01], [B01], [V01], [C01], [A01])를
 시각화한 뒤:
-1. VLM(Qwen3.5-122B / Qwen3.8-27B) 또는 기하학적 폴백 그루퍼로 L자형/다단 기사 블록을 Article/LayoutSegment로 묶고
+1. VLM(Qwen4-35B-A3B / Qwen3.8-Flash-Next / Qwen3.8-27B) 또는 기하학적 폴백 그루퍼로 L자형/다단 기사 블록을 Article/LayoutSegment로 묶고
    가로/세로쓰기(text_direction), 읽기 순서, 사진-캡션 연결, 제호/광고(StandaloneContent)를 판별합니다.
 2. 확정된 레이아웃을 기준으로 고해상도 세그먼트 크롭(장문 다단 타일 분할 포함), 독립 요소 크롭, 캡션 문맥 크롭을
    `staging_dir/crops`에 저장하고 `stage1b_layout.json` 및 `crops_manifest.json`을 생성합니다.
@@ -21,6 +21,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, Field, field_validator
 
+from gp_newspaper_ocr.v2.config_v2 import QWEN4_MOE_FP8
 from gp_newspaper_ocr.models.schemas import (
     Article,
     Box,
@@ -936,7 +937,7 @@ async def group_articles_and_reading_order(
     som_marks: List[SoMMark],
     stage1a: V2Stage1AResult,
     client_pool: Optional[Any] = None,
-    model_id: str = "Qwen/Qwen3.5-122B-A10B-FP8",
+    model_id: str = QWEN4_MOE_FP8,
     page_hints: Optional[Dict[str, Any]] = None,
     max_tokens: int = 4096,
 ) -> Tuple[PageLayoutResult, Dict[str, int]]:

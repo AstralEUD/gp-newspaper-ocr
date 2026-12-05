@@ -44,7 +44,7 @@ from gp_newspaper_ocr.v2.som_renderer import (
 )
 from gp_newspaper_ocr.v2.stage1_layout import (
     DetectedLayoutBlock,
-    PPDocLayoutV3Detector,
+    PPDocLayoutV4Detector,
     V2Stage1AResult,
     V2VisualRefinementResult,
     apply_class_aware_nms,
@@ -111,6 +111,7 @@ def test_config_v2_defaults_and_profiles():
     assert V2_PROFILES == [
         "v2-100k",
         "v2-50k",
+        "v2-flash-next",
         "v2-commercial",
         "v2-24g",
         "v2-colab-auto",
@@ -129,17 +130,17 @@ def test_config_v2_defaults_and_profiles():
 
     p50 = get_v2_profile("v2-50k")
     assert p50.commercial_safe is False
-    assert p50.get_stage("stage1b_grouping").repo_id == "Qwen/Qwen3.8-27B-FP8"
+    assert p50.get_stage("stage1b_grouping").repo_id == "Qwen/Qwen4-35B-A3B-FP8"
     assert p50.get_stage("stage1b_grouping").parallel_mode == "dp2"
     assert p50.get_stage("stage3_verify").repo_id == "LGAI-EXAONE/EXAONE-4.5-33B-FP8"
 
     p100 = get_v2_profile("v2-100k")
     assert p100.get_stage("stage1a_layout").parallel_mode == "local_cv"
-    assert p100.get_stage("stage1b_grouping").repo_id == "Qwen/Qwen3.5-122B-A10B-FP8"
-    assert p100.get_stage("stage1b_grouping").parallel_mode == "tp2"
-    assert p100.get_stage("stage2a_draft").repo_id == "PaddlePaddle/PaddleOCR-VL-1.6"
-    assert p100.get_stage("stage2b_ocr").repo_id == "Qwen/Qwen3.8-27B"
-    assert p100.get_stage("stage2b_ocr").dtype == "bfloat16"
+    assert p100.get_stage("stage1b_grouping").repo_id == "Qwen/Qwen4-35B-A3B-FP8"
+    assert p100.get_stage("stage1b_grouping").parallel_mode == "dp2"
+    assert p100.get_stage("stage2a_draft").repo_id == "PaddlePaddle/PaddleOCR-VL-1.8"
+    assert p100.get_stage("stage2b_ocr").repo_id == "Qwen/Qwen4-35B-A3B-FP8"
+    assert p100.get_stage("stage2b_ocr").dtype == "fp8"
     assert p100.get_stage("stage3_verify").repo_id == "LGAI-EXAONE/EXAONE-4.5-33B"
 
     pcomm = get_v2_profile("v2-commercial")
@@ -168,23 +169,28 @@ def test_config_v2_defaults_and_profiles():
         assert sp.max_model_len == 8192
     sp24_draft = p24.get_stage("stage2a_draft")
     assert sp24_draft.parallel_mode == "single"
-    assert sp24_draft.repo_id == "PaddlePaddle/PaddleOCR-VL-1.6"
+    assert sp24_draft.repo_id == "PaddlePaddle/PaddleOCR-VL-1.8"
     assert sp24_draft.guided_json is False
 
     # Deduplicated repo list & validation errors
     assert p100.all_repo_ids() == [
-        "PaddlePaddle/PP-DocLayoutV3_safetensors",
-        "Qwen/Qwen3.8-27B-FP8",
-        "Qwen/Qwen3.5-122B-A10B-FP8",
-        "PaddlePaddle/PaddleOCR-VL-1.6",
-        "Qwen/Qwen3.8-27B",
+        "PaddlePaddle/PP-DocLayoutV4_safetensors",
+        "Qwen/Qwen4-35B-A3B-FP8",
+        "PaddlePaddle/PaddleOCR-VL-1.8",
         "LGAI-EXAONE/EXAONE-4.5-33B",
     ]
     assert p24.all_repo_ids() == [
-        "PaddlePaddle/PP-DocLayoutV3_safetensors",
+        "PaddlePaddle/PP-DocLayoutV4_safetensors",
         "Qwen/Qwen3.5-9B",
-        "PaddlePaddle/PaddleOCR-VL-1.6",
+        "PaddlePaddle/PaddleOCR-VL-1.8",
     ]
+
+    # Qwen3.8-Flash-Next 실험 프로파일은 TP=2 + host N-gram offload를 사용한다.
+    pfn = get_v2_profile("v2-flash-next")
+    assert pfn.name == "v2-flash-next"
+    assert pfn.get_stage("stage1b_grouping").repo_id == "Qwen/Qwen3.8-Flash-Next-FP8"
+    assert pfn.get_stage("stage1b_grouping").parallel_mode == "tp2"
+    assert any("engram-config" in a for a in pfn.get_stage("stage1b_grouping").extra_vllm_args)
     with pytest.raises(KeyError):
         p100.get_stage("unknown_stage")
     with pytest.raises(ValueError):
@@ -395,8 +401,10 @@ def test_vllm_lifecycle_command_generation_and_context():
     assert "8000" in cmd0 and "8001" in cmd1
     assert "--tensor-parallel-size" not in cmd0
 
-    # tp2 -> 1 command with CUDA_VISIBLE_DEVICES 0,1 and --tensor-parallel-size 2
-    tp_cmds = mgr.build_serve_commands(p100.get_stage("stage1b_grouping"))
+    # v2-100k 그룹핑은 이제 Qwen4 DP=2이므로, TP=2는 v2-flash-next에서 검증한다.
+    assert mgr.build_serve_commands(p100.get_stage("stage1b_grouping"))[0][1]["CUDA_VISIBLE_DEVICES"] == "0"
+    pfn = get_v2_profile("v2-flash-next")
+    tp_cmds = mgr.build_serve_commands(pfn.get_stage("stage1b_grouping"))
     assert len(tp_cmds) == 1
     tcmd, tenv = tp_cmds[0]
     assert tenv["CUDA_VISIBLE_DEVICES"] == "0,1"
@@ -826,7 +834,7 @@ def test_stage1_real_1979_scan_integration(tmp_path: Path):
     if not scans:
         pytest.skip(f"Real 1979 scans not available under: {base_dir}")
 
-    detector = PPDocLayoutV3Detector(mock_mode=False)
+    detector = PPDocLayoutV4Detector(mock_mode=False)
     for idx, real_scan in enumerate(scans, start=1):
         with Image.open(real_scan) as im:
             rgb = im.convert("RGB")
@@ -1309,7 +1317,7 @@ def test_stage2a_native_ocr_mode_and_cross_os_crop_path(tmp_path: Path):
         run_stage2a_draft_for_page(
             st_dir,
             _FakePool(),  # type: ignore[arg-type]
-            model_id="PaddlePaddle/PaddleOCR-VL-1.6",
+            model_id="PaddlePaddle/PaddleOCR-VL-1.8",
             guided_json=False,
         )
     )
@@ -1599,7 +1607,7 @@ def test_stage2a_and_stage2b_silent_failure_prevention(tmp_path: Path):
         )
         try:
             with pytest.raises(RuntimeError, match="Stage2A"):
-                await run_stage2a_draft_for_page(st_dir, fail_pool, model_id="PaddlePaddle/PaddleOCR-VL-1.6")
+                await run_stage2a_draft_for_page(st_dir, fail_pool, model_id="PaddlePaddle/PaddleOCR-VL-1.8")
 
             with pytest.raises(RuntimeError, match="Stage2B"):
                 await run_stage2b_precision_for_page(st_dir, fail_pool, model_id="Qwen/Qwen3.8-27B")
@@ -1634,7 +1642,7 @@ def test_stage2a_and_stage2b_silent_failure_prevention(tmp_path: Path):
             manifest = await run_stage2a_draft_for_page(
                 st_dir,
                 fb_pool,
-                model_id="PaddlePaddle/PaddleOCR-VL-1.6",
+                model_id="PaddlePaddle/PaddleOCR-VL-1.8",
                 guided_json=False,
             )
             assert len(calls) == 2
@@ -1768,7 +1776,7 @@ def test_v2_batch_limit_preserves_cohort_across_phases(tmp_path: Path):
 
     import gp_newspaper_ocr.v2.pipeline_runner as pr_mod
 
-    orig_detector = pr_mod.PPDocLayoutV3Detector
+    orig_detector = pr_mod.PPDocLayoutV4Detector
 
     class _ForbiddenDetector:
         def __init__(self, *args, **kwargs):
@@ -1777,7 +1785,7 @@ def test_v2_batch_limit_preserves_cohort_across_phases(tmp_path: Path):
         def detect(self, _img):
             raise AssertionError("detector.detect must not be called when stage1a.json cache exists")
 
-    pr_mod.PPDocLayoutV3Detector = _ForbiddenDetector  # type: ignore[assignment]
+    pr_mod.PPDocLayoutV4Detector = _ForbiddenDetector  # type: ignore[assignment]
     try:
         res_1a_cached = asyncio.run(cache_orch.run_v2_batch(phase="1a", limit=1))
         assert res_1a_cached["phases"]["1a"]["succeeded"] == 1
@@ -1793,7 +1801,7 @@ def test_v2_batch_limit_preserves_cohort_across_phases(tmp_path: Path):
             asyncio.run(cache_orch.run_v2_batch(phase="1b", limit=1))
         assert auto_stop_called["count"] == 2
     finally:
-        pr_mod.PPDocLayoutV3Detector = orig_detector
+        pr_mod.PPDocLayoutV4Detector = orig_detector
 
 
 def test_stage1_polygon_tight_crop_and_stage3_edge_cases(tmp_path: Path):
@@ -2058,7 +2066,7 @@ def test_stage1_highres_tiling_cross_label_nms_poly_clamp_and_som_edges(tmp_path
         pass
 
     big_img = Image.new("RGB", (2400, 3200), (245, 245, 245))
-    detector = PPDocLayoutV3Detector(mock_mode=False, tiled_highres=True)
+    detector = PPDocLayoutV4Detector(mock_mode=False, tiled_highres=True)
     call_sizes: List[tuple[int, int]] = []
     orig_crop = big_img.crop
 
@@ -2381,7 +2389,7 @@ def test_stage2b_multichunk_and_stage3_crop_visibility_and_captions(tmp_path: Pa
     (st_dir / "stage2a_draft.json").write_text(
         json.dumps(
             {
-                "model_id": "PaddlePaddle/PaddleOCR-VL-1.6",
+                "model_id": "PaddlePaddle/PaddleOCR-VL-1.8",
                 "items": [
                     {"crop_id": "article:art_01:t01", "target_type": "article", "target_id": "art_01", "tile_index": 1, "image_path": "crops/art_01_t1.jpg", "draft_text": "첫 구간 초안"},
                     {"crop_id": "article:art_01:t04", "target_type": "article", "target_id": "art_01", "tile_index": 4, "image_path": "crops/art_01_t4.jpg", "draft_text": "둘째 구간 초안"},
@@ -2494,7 +2502,7 @@ def test_vision_ocr_audit_regression_guards(tmp_path: Path):
 
     # 2. _detect_with_transformer skips seam-clipped tile fragments already covered >=0.85 by full-page block
     big_img = Image.new("RGB", (2400, 3200), (245, 245, 245))
-    detector = PPDocLayoutV3Detector(mock_mode=False, tiled_highres=True)
+    detector = PPDocLayoutV4Detector(mock_mode=False, tiled_highres=True)
     pass_idx = 0
 
     def _seam_single(_sub: Image.Image) -> List[DetectedLayoutBlock]:
@@ -2589,3 +2597,226 @@ def test_vision_ocr_audit_regression_guards(tmp_path: Path):
         },
     )
     assert low_conf_cap[0].caption == "▲ 유관계관 행사"
+
+
+# ---------------------------------------------------------------------------
+# v2 진단 수정 회귀 테스트 (CC 가드 / VRAM 임계값 / 캐시 / stop 취소 / 모델 ID)
+# ---------------------------------------------------------------------------
+
+
+def test_vllm_cc_guard_strips_indexer_kv_dtype_forms():
+    from gp_newspaper_ocr.v2.config_v2 import StageModelSpec
+    from gp_newspaper_ocr.v2.vllm_controller import _vram_release_threshold_mb
+
+    mgr = VLLMPhaseLifecycleManager(mock_mode=True)
+    spec = StageModelSpec(
+        stage_id="s",
+        role="r",
+        repo_id="Qwen/Qwen4-35B-A3B-FP8",
+        parallel_mode="single",
+        dtype="fp8",
+        max_model_len=4096,
+        extra_vllm_args=[
+            "--kv-cache-dtype",
+            "nvfp4",
+            "--attention-config.indexer_kv_dtype",
+            "fp8",
+            "--max-num-seqs",
+            "4",
+        ],
+    )
+    cmd = mgr._build_single_command(spec, port=8000, compute_cap=8.0)
+    assert "--kv-cache-dtype" not in cmd
+    assert "nvfp4" not in cmd
+    assert "--attention-config.indexer_kv_dtype" not in cmd
+    assert "fp8" not in cmd
+    assert "--max-num-seqs" in cmd
+
+    import dataclasses
+
+    eq_spec = dataclasses.replace(
+        spec,
+        extra_vllm_args=[
+            "--attention-config.indexer_kv_dtype=fp8",
+            "--max-num-seqs",
+            "4",
+        ],
+    )
+    eq_cmd = mgr._build_single_command(eq_spec, port=8000, compute_cap=8.0)
+    assert not any(a.startswith("--attention-config.indexer_kv_dtype") for a in eq_cmd)
+    assert "--max-num-seqs" in eq_cmd
+
+    keep_spec = dataclasses.replace(
+        spec, extra_vllm_args=["--attention-config.indexer_kv_dtype", "bf16"]
+    )
+    keep_cmd = mgr._build_single_command(keep_spec, port=8000, compute_cap=8.0)
+    assert "--attention-config.indexer_kv_dtype" in keep_cmd
+    assert "bf16" in keep_cmd
+
+    assert _vram_release_threshold_mb(None) == 2048
+    assert _vram_release_threshold_mb(0) == 2048
+    assert _vram_release_threshold_mb(16384) == 2048
+    assert _vram_release_threshold_mb(81920) == 4096
+
+
+def test_resolve_stage3_model_id_official_exaone_only():
+    assert resolve_stage3_model_id("myorg/my-exaone-finetune", commercial_mode=True) == (
+        "myorg/my-exaone-finetune"
+    )
+    assert resolve_stage3_model_id("myorg/my-exaone-finetune", commercial_mode=False) == (
+        "myorg/my-exaone-finetune"
+    )
+    assert resolve_stage3_model_id("SomeOrg/EXAONE-4.5-33B", commercial_mode=True) == (
+        COMMERCIAL_VERIFIER_MODEL
+    )
+    assert resolve_stage3_model_id("lgai-exaone/custom-repo", commercial_mode=True) == (
+        COMMERCIAL_VERIFIER_MODEL
+    )
+
+
+def test_load_and_preprocess_caches_has_embedded_images_flag(tmp_path: Path):
+    class _DummyDB:
+        pass
+
+    orch = V2SequentialBatchOrchestrator(
+        db=_DummyDB(),
+        profile_name="v2-24g",
+        provider_name="local",
+        staging_root=tmp_path / "staging",
+        output_dir=tmp_path / "out",
+        mock_mode=True,
+    )
+    st_dir = tmp_path / "staging" / "t1"
+    st_dir.mkdir(parents=True)
+    Image.new("RGB", (12, 12), (255, 255, 255)).save(st_dir / "deskewed_vlm.jpg", format="JPEG")
+    Image.new("RGB", (12, 12), (255, 255, 255)).save(st_dir / "deskewed_archive.jpg", format="JPEG")
+    task = TaskRecord(
+        task_id="t1",
+        file_path=str(tmp_path / "missing.jpg"),
+        status="pending",
+        created_at="2026-01-01",
+        updated_at="2026-01-01",
+    )
+    meta_path = st_dir / "preprocess_meta.json"
+
+    meta_path.write_text(
+        json.dumps({"applied_deskew_angle": 0.0, "has_embedded_images": False}),
+        encoding="utf-8",
+    )
+    vlm, arch, _angle, _meta, embedded = asyncio.run(orch._load_and_preprocess(task, st_dir))
+    vlm.close()
+    arch.close()
+    assert embedded == []
+
+    meta_path.write_text(
+        json.dumps({"applied_deskew_angle": 0.0, "has_embedded_images": True}),
+        encoding="utf-8",
+    )
+    vlm, arch, _angle, _meta, embedded = asyncio.run(orch._load_and_preprocess(task, st_dir))
+    vlm.close()
+    arch.close()
+    assert embedded is None
+
+    meta_path.write_text(json.dumps({"applied_deskew_angle": 0.0}), encoding="utf-8")
+    vlm, arch, _angle, _meta, embedded = asyncio.run(orch._load_and_preprocess(task, st_dir))
+    vlm.close()
+    arch.close()
+    assert embedded is None
+
+
+def test_analyze_single_file_default_skips_auto_stop(tmp_path: Path):
+    from gp_newspaper_ocr.models.schemas import PageLayoutResult
+
+    class _DummyDB:
+        pass
+
+    auto_stop_calls = {"count": 0}
+
+    class _AutoStopProvider:
+        async def auto_stop_instance(self, dry_run: bool = False):
+            auto_stop_calls["count"] += 1
+            return True, "stopped"
+
+        def resolve_workspace_paths(self):
+            return {"hf_cache": tmp_path / "hf"}
+
+    orch = V2SequentialBatchOrchestrator(
+        db=_DummyDB(),
+        profile_name="v2-24g",
+        provider_name="runpod",
+        provider=_AutoStopProvider(),
+        auto_stop=True,
+        staging_root=tmp_path / "staging",
+        output_dir=tmp_path / "out",
+        mock_mode=False,
+    )
+    st_dir = tmp_path / "staging" / "t1"
+    st_dir.mkdir(parents=True)
+    task = TaskRecord(
+        task_id="t1",
+        file_path=str(tmp_path / "x.jpg"),
+        issue_date="1979-05-28",
+        page_num=1,
+        status="pending",
+        created_at="2026-01-01",
+        updated_at="2026-01-01",
+    )
+    (st_dir / "stage3_verified_page.json").write_text(
+        PageLayoutResult(issue_date="1979-05-28", page_num=1).model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+
+    async def _noop_phase(_tasks):
+        return {"total": 1, "succeeded": 1, "failed": 0}
+
+    async def _noop_stop():
+        return None
+
+    orch._resolve_or_register_single_task = lambda *a, **k: task  # type: ignore[method-assign]
+    orch._get_staging_dir = lambda _t: st_dir  # type: ignore[method-assign]
+    orch._run_phase_1a = _noop_phase  # type: ignore[method-assign]
+    orch._run_phase_1b = _noop_phase  # type: ignore[method-assign]
+    orch._run_phase_2a = _noop_phase  # type: ignore[method-assign]
+    orch._run_phase_2b = _noop_phase  # type: ignore[method-assign]
+    orch._run_phase_3 = _noop_phase  # type: ignore[method-assign]
+    orch.vllm_manager.stop_current_phase = _noop_stop  # type: ignore[method-assign]
+
+    asyncio.run(orch.analyze_single_file_v2_async(tmp_path / "x.jpg"))
+    assert auto_stop_calls["count"] == 0
+
+    asyncio.run(
+        orch.analyze_single_file_v2_async(tmp_path / "x.jpg", allow_auto_stop=True)
+    )
+    assert auto_stop_calls["count"] == 1
+
+
+def test_orchestrator_stop_cancels_active_workers(tmp_path: Path):
+    class _DummyDB:
+        pass
+
+    orch = V2SequentialBatchOrchestrator(
+        db=_DummyDB(),
+        profile_name="v2-24g",
+        provider_name="local",
+        staging_root=tmp_path / "staging",
+        output_dir=tmp_path / "out",
+        mock_mode=True,
+    )
+    stats = {"succeeded": 0, "failed": 0}
+
+    async def _slow(_idx, _item):
+        await asyncio.sleep(10)
+        return True
+
+    async def _scenario():
+        run_task = asyncio.create_task(
+            orch._run_bounded_phase_workers([1, 2, 3], _slow, stats, max_workers=2)
+        )
+        await asyncio.sleep(0.1)
+        assert orch._active_tasks
+        orch.stop()
+        await asyncio.wait_for(run_task, timeout=3.0)
+        assert not orch._active_tasks
+
+    asyncio.run(_scenario())
+    assert orch._stop_event.is_set()

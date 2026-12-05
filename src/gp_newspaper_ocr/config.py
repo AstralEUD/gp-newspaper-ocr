@@ -105,6 +105,7 @@ SERVICE_TIER_OPTIONS = ["flex", "standard", "priority"]
 V2_PROFILES = [
     "v2-100k",
     "v2-50k",
+    "v2-flash-next",
     "v2-commercial",
     "v2-24g",
     "v2-colab-auto",

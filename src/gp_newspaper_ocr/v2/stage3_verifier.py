@@ -21,6 +21,7 @@ from gp_newspaper_ocr.engine.verifier import (
 from gp_newspaper_ocr.extractor.hanja_utils import annotate_page_hanja, normalize_page_ocr_text
 from gp_newspaper_ocr.models.schemas import Article, ImageAsset, PageLayoutResult
 from gp_newspaper_ocr.v2.client_pool import DualVLLMLoadBalancer
+from gp_newspaper_ocr.v2.config_v2 import EXAONE_VERIFIER_BF16
 from gp_newspaper_ocr.v2.stage2_ocr import (
     _clean_model_json_text,
     _load_rgb_image,
@@ -55,8 +56,19 @@ STAGE3_VISUAL_VERIFIER_SYSTEM_PROMPT = (
 
 
 def resolve_stage3_model_id(model_id: str, commercial_mode: bool) -> str:
-    """Swap EXAONE models to HyperCLOVAX-SEED-Think-32B when commercial_mode=True."""
-    if commercial_mode and "exaone" in (model_id or "").lower():
+    """Swap official LGAI EXAONE models to HyperCLOVAX-SEED-Think-32B when commercial_mode=True.
+
+    Only official `lgai-exaone/` repositories or basenames starting with `exaone-` are treated
+    as EXAONE. Custom derivatives such as `myorg/my-exaone-finetune` are left untouched.
+    """
+    if not commercial_mode:
+        return model_id
+    normalized = (model_id or "").strip().lower()
+    if not normalized:
+        return model_id
+    basename = normalized.rsplit("/", 1)[-1]
+    is_official_exaone = normalized.startswith("lgai-exaone/") or basename.startswith("exaone-")
+    if is_official_exaone:
         return "naver-hyperclovax/HyperCLOVAX-SEED-Think-32B"
     return model_id
 
@@ -100,7 +112,9 @@ def _is_disallowed_stage3_patch(
 
     # Digit / Arabic numeral guardrail (always preserve numbers/years)
     if re.findall(r"\d+", o) != re.findall(r"\d+", c):
-        return False  # Handled as hard_block in report sanitization
+        # 호출부에서 hard_block으로 사전 처리되므로 여기서는 중복 플래그를 피하려고 False를 반환합니다.
+        # (False = "이 가드레일 자체는 patch를 disallow하지 않음"이며, hard_block 판정이 우선합니다.)
+        return False
 
     if "\n" in o:
         return True
@@ -590,7 +604,7 @@ async def run_stage3_visual_verification_for_page(
     staging_dir: Path,
     page_result: PageLayoutResult,
     client_pool: DualVLLMLoadBalancer,
-    model_id: str = "LGAI-EXAONE/EXAONE-4.5-33B",
+    model_id: str = EXAONE_VERIFIER_BF16,
     commercial_mode: bool = False,
     max_concurrency: int = 4,
     max_tokens: int = 3072,

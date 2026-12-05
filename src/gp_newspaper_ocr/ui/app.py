@@ -654,10 +654,10 @@ hero_desc_text, engine_pills_html = (
 pipeline_strip_html = (
     '<div style="display:flex; align-items:center; flex-wrap:wrap; gap:6px;">'
     '<span style="font-weight:600; color:#18181b;">⚡ v2 5-Phase 순차 GPU 파이프라인:</span>'
-    '<span class="shadcn-badge badge-blue">1A PP-DocLayoutV3 + 괘선</span>'
+    '<span class="shadcn-badge badge-blue">1A PP-DocLayoutV4 + 괘선</span>'
     '<span class="shadcn-badge badge-sky">1B SoM 기사 그룹핑</span>'
-    '<span class="shadcn-badge badge-success">2A PaddleOCR-VL-1.6 초안</span>'
-    '<span class="shadcn-badge badge-success">2B 정밀 원문 전사</span>'
+    '<span class="shadcn-badge badge-success">2A PaddleOCR-VL-1.8 초안</span>'
+    '<span class="shadcn-badge badge-success">2B Qwen4 / Qwen3.8 정밀 원문 전사</span>'
     '<span class="shadcn-badge badge-sky">3 시각 대조 교열 · 한자 병기</span>'
     '</div>'
     if curr_pipeline_version == "v2"

@@ -1,3 +1,6 @@
+# v2 GPU 런타임(vLLM/transformers/opencv 등)은 아래 extras로 설치하세요:
+#   pip install -e ".[v2-gpu]"
+# 이 파일은 CPU/UI 및 원격 제어에 필요한 기본 의존성만 나열합니다.
 google-genai>=0.1.1
 httpx>=0.27.0
 pydantic>=2.5.0

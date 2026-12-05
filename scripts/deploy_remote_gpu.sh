@@ -17,7 +17,7 @@ usage() {
 Usage: deploy_remote_gpu.sh [OPTIONS]
 
 Options:
-  --profile <name>    v2-100k | v2-50k | v2-commercial | v2-24g | v2-colab-auto | v2-colab-t4 | v2-colab-l4 | v2-colab-a100-40g | v2-colab-a100-80g (default: v2-100k)
+  --profile <name>    v2-100k | v2-50k | v2-flash-next | v2-commercial | v2-24g | v2-colab-auto | v2-colab-t4 | v2-colab-l4 | v2-colab-a100-40g | v2-colab-a100-80g (default: v2-100k)
   --phase <phase>     all | 1a | 1b | 2a | 2b | 3 (default: all)
   --provider <name>   runpod | vastai | thunder | colab | local (auto-detected from env if omitted)
   --limit <N>         Maximum number of pages to process
@@ -76,7 +76,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${PROFILE}" in
-  v2-100k|v2-50k|v2-commercial|v2-24g|v2-colab-auto|v2-colab-t4|v2-colab-l4|v2-colab-a100-40g|v2-colab-a100-80g) ;;
+  v2-100k|v2-50k|v2-flash-next|v2-commercial|v2-24g|v2-colab-auto|v2-colab-t4|v2-colab-l4|v2-colab-a100-40g|v2-colab-a100-80g) ;;
   *)
     echo "[error] Invalid --profile '${PROFILE}'." >&2
     exit 2
@@ -175,13 +175,17 @@ if [[ "${SKIP_INSTALL}" != "true" ]]; then
   if command -v apt-get >/dev/null 2>&1; then
     echo "[v2-deploy] Ensuring zstd and Korean/CJK SoM fonts via apt-get..."
     apt-get update -qq || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zstd fonts-dejavu-core fonts-nanum || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zstd fonts-dejavu-core || true
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fonts-nanum; then
+      echo "[v2-deploy] WARNING: fonts-nanum install failed; falling back to fonts-dejavu-core."
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fonts-dejavu-core || true
+    fi
   fi
   echo "[v2-deploy] Installing v2 GPU runtime dependencies..."
   "${PYTHON_BIN}" -m pip install --upgrade pip
   "${PYTHON_BIN}" -m pip install \
-    "vllm" \
-    "transformers>=5.0.0" \
+    "vllm>=0.34.0" \
+    "transformers>=5.25.0" \
     "torchvision" \
     "opencv-python-headless" \
     "safetensors" \
@@ -190,8 +194,8 @@ if [[ "${SKIP_INSTALL}" != "true" ]]; then
     "huggingface_hub" \
     "starlette" \
     "uvicorn"
-  "${PYTHON_BIN}" -c "from transformers import PPDocLayoutV3ForObjectDetection, PPDocLayoutV3ImageProcessor; print('[v2-deploy] PP-DocLayoutV3 transformers support OK')" || \
-    echo "[v2-deploy] WARNING: installed transformers lacks PPDocLayoutV3 classes; Stage 1-A will fall back to rule-line detector."
+  "${PYTHON_BIN}" -c "from transformers import PPDocLayoutV4ForObjectDetection, AutoImageProcessor; print('[v2-deploy] PP-DocLayoutV4 transformers support OK')" || \
+    echo "[v2-deploy] WARNING: installed transformers lacks PP-DocLayoutV4 classes; Stage 1-A will fall back to rule-line detector. Use transformers>=5.25.0."
   if [[ -f "${WORKSPACE_DIR}/pyproject.toml" ]]; then
     echo "[v2-deploy] Installing gp-newspaper-ocr package from ${WORKSPACE_DIR}..."
     "${PYTHON_BIN}" -m pip install --upgrade-strategy only-if-needed -e "${WORKSPACE_DIR}"
@@ -206,62 +210,85 @@ resolve_profile_repos() {
   local commercial="$2"
   local repos=()
 
+  # Single source of truth: prefer Python profile definition when the package is importable.
+  if [[ -n "${PYTHON_BIN:-}" ]]; then
+    local py_repos=""
+    if py_repos="$(PYTHONPATH="${WORKSPACE_DIR}/src:${PYTHONPATH:-}" "${PYTHON_BIN}" - "$profile" "$commercial" <<'PY'
+import sys
+from gp_newspaper_ocr.v2.config_v2 import get_v2_profile
+prof = get_v2_profile(sys.argv[1], commercial_license=(sys.argv[2].lower() == "true"))
+for repo in prof.all_repo_ids():
+    print(repo)
+PY
+)" 2>/dev/null; then
+      if [[ -n "${py_repos}" ]]; then
+        printf '%s\n' "${py_repos}" | awk '!seen[$0]++'
+        return 0
+      fi
+    fi
+  fi
+
+  # Fallback: static case table when Python or the module is unavailable.
   case "${profile}" in
     v2-50k)
       repos=(
-        "PaddlePaddle/PP-DocLayoutV3_safetensors"
-        "Qwen/Qwen3.8-27B-FP8"
-        "PaddlePaddle/PaddleOCR-VL-1.6"
+        "PaddlePaddle/PP-DocLayoutV4_safetensors"
+        "Qwen/Qwen4-35B-A3B-FP8"
+        "PaddlePaddle/PaddleOCR-VL-1.8"
         "LGAI-EXAONE/EXAONE-4.5-33B-FP8"
       )
       ;;
     v2-100k)
       repos=(
-        "PaddlePaddle/PP-DocLayoutV3_safetensors"
-        "Qwen/Qwen3.8-27B-FP8"
-        "Qwen/Qwen3.5-122B-A10B-FP8"
-        "PaddlePaddle/PaddleOCR-VL-1.6"
-        "Qwen/Qwen3.8-27B"
+        "PaddlePaddle/PP-DocLayoutV4_safetensors"
+        "Qwen/Qwen4-35B-A3B-FP8"
+        "PaddlePaddle/PaddleOCR-VL-1.8"
+        "LGAI-EXAONE/EXAONE-4.5-33B"
+      )
+      ;;
+    v2-flash-next)
+      repos=(
+        "PaddlePaddle/PP-DocLayoutV4_safetensors"
+        "Qwen/Qwen3.8-Flash-Next-FP8"
+        "PaddlePaddle/PaddleOCR-VL-1.8"
         "LGAI-EXAONE/EXAONE-4.5-33B"
       )
       ;;
     v2-commercial)
       repos=(
-        "PaddlePaddle/PP-DocLayoutV3_safetensors"
-        "Qwen/Qwen3.8-27B-FP8"
-        "Qwen/Qwen3.5-122B-A10B-FP8"
-        "PaddlePaddle/PaddleOCR-VL-1.6"
-        "Qwen/Qwen3.8-27B"
+        "PaddlePaddle/PP-DocLayoutV4_safetensors"
+        "Qwen/Qwen4-35B-A3B-FP8"
+        "PaddlePaddle/PaddleOCR-VL-1.8"
         "naver-hyperclovax/HyperCLOVAX-SEED-Think-32B"
       )
       ;;
     v2-24g|v2-colab-l4)
       repos=(
-        "PaddlePaddle/PP-DocLayoutV3_safetensors"
+        "PaddlePaddle/PP-DocLayoutV4_safetensors"
         "Qwen/Qwen3.5-9B"
-        "PaddlePaddle/PaddleOCR-VL-1.6"
+        "PaddlePaddle/PaddleOCR-VL-1.8"
       )
       ;;
     v2-colab-t4)
       repos=(
-        "PaddlePaddle/PP-DocLayoutV3_safetensors"
+        "PaddlePaddle/PP-DocLayoutV4_safetensors"
         "Qwen/Qwen3.5-4B"
-        "PaddlePaddle/PaddleOCR-VL-1.6"
+        "PaddlePaddle/PaddleOCR-VL-1.8"
       )
       ;;
     v2-colab-a100-40g)
       repos=(
-        "PaddlePaddle/PP-DocLayoutV3_safetensors"
+        "PaddlePaddle/PP-DocLayoutV4_safetensors"
         "Qwen/Qwen3.8-27B-FP8"
-        "PaddlePaddle/PaddleOCR-VL-1.6"
+        "PaddlePaddle/PaddleOCR-VL-1.8"
         "Qwen/Qwen3.5-9B"
       )
       ;;
     v2-colab-a100-80g)
       repos=(
-        "PaddlePaddle/PP-DocLayoutV3_safetensors"
+        "PaddlePaddle/PP-DocLayoutV4_safetensors"
         "Qwen/Qwen3.8-27B"
-        "PaddlePaddle/PaddleOCR-VL-1.6"
+        "PaddlePaddle/PaddleOCR-VL-1.8"
         "LGAI-EXAONE/EXAONE-4.5-33B"
       )
       ;;
