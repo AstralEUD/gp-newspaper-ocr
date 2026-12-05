@@ -40,10 +40,10 @@ gpu-win = [
     "onnxruntime-directml>=1.20.0",
 ]
 v2-gpu = [
-    "vllm>=0.34.0",
-    "transformers>=5.25.0",
-    "torch",
-    "torchvision",
+    "vllm==0.34.0",
+    "transformers>=5.16.1,<5.23.0",
+    "torch==2.14.0",
+    "torchvision==0.29.0",
     "opencv-python-headless>=4.8.0",
     "safetensors>=0.4.0",
     "accelerate>=0.27.0",
