@@ -245,6 +245,7 @@ class V2SequentialBatchOrchestrator:
             mock_mode=self.mock_mode,
             hf_home=hf_home,
             daemon_url=daemon_url,
+            startup_timeout_sec=float(os.getenv("V2_VLLM_STARTUP_TIMEOUT_SEC", "900")),
         )
         self._search_engine: Optional[Any] = None
         self._fallback_v2_phase: Dict[str, str] = {}

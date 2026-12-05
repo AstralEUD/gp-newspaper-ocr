@@ -213,6 +213,13 @@ class VLLMPhaseLifecycleManager:
         env: Dict[str, str] = {"CUDA_VISIBLE_DEVICES": cuda_visible_devices}
         if self.hf_home:
             env["HF_HOME"] = str(self.hf_home)
+        # flashinfer 샘플러는 첫 기동 시 CUDA 커널을 JIT 컴파일하므로
+        # 신규 컨테이너(특히 Colab)에서 기동이 매우 느리거나 타임아웃될 수 있다.
+        # 기본적으로 비활성화하고, 필요 시 V2_VLLM_USE_FLASHINFER_SAMPLER=1 로 켠다.
+        env["VLLM_USE_FLASHINFER_SAMPLER"] = os.getenv(
+            "V2_VLLM_USE_FLASHINFER_SAMPLER",
+            os.getenv("VLLM_USE_FLASHINFER_SAMPLER", "0"),
+        )
         return env
 
     @staticmethod
